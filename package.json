@@ -58,9 +58,9 @@
     ]
   },
   "dependencies": {
-    "@exvorn/serbian-transliteration": "^1.0.0",
-    "pg": "^8.23.0",
-    "transliterate-any-to-any": "^1.0.4"
+    "@baxvis/serbian-transliteration": "^1.0.0",
+    "pg": "^8.23.1",
+    "transliterate-any-to-any": "^1.4.57"
   },
   "devDependencies": {
     "@eslint/eslintrc": "^3.3.6",
