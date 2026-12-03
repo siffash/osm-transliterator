@@ -78,20 +78,28 @@ Known limit, accepted (do not try to prevent it): the chain holds only the bound
 
   The checkpoint stores only the flags, so nothing detects a change. If an input does change, the features before and after the saved position are planned from different data. For example, if a boundary's `default_language` changes from `en` to `fr`, features of one region get different source languages and copy-backs. Neither resuming nor deleting the row repairs that, because guarded writes never replace what the earlier part wrote. To regenerate under changed inputs, start again from a fresh import of `features` (deleting the row, as above).
 
-**Failures.** Any failure stops the whole run, with no retry and no skipping:
+**Failures.** These stop the whole run, with no retry and no skipping:
 - a Nominatim error or timeout (Section 7.1);
-- a `transliterate()` call that throws, or returns the wrong number of results (Section 3.3);
-- a failed database write.
+- a failed database write;
+- a failed worker pool: a worker that crashes, exits or cannot be started (Section 7, `adapter/transliteration-pool`);
+- any other error, such as a lost connection, or an error thrown by `planFeature`.
 
-Restarting is cheap, thanks to the checkpoint. A failure caused by one particular record comes back at the same feature on every restart. That is intended (nothing is silently left unfilled). Instead of skipping the record, the error must make it easy to find:
+Restarting is cheap, thanks to the checkpoint. Skipping instead would move the checkpoint past features that were never properly handled: a Nominatim outage, for one, would skip every feature until it ended. A failure of this kind that one particular record causes comes back at the same feature on every restart. Instead of skipping the record, the error must make it easy to find:
 
 **What the error says.**
 - An error from the Nominatim call or from `planFeature`, while one feature is being handled: `cli` puts that feature's type letter and ID in front of the message (e.g. `W123456: …`).
-- A failed `transliterate()` batch: the error names the language pair, the feature and the text to blame, or says that no single text is to blame (culprit search, Section 3.3).
 - A failed database write: the error names the tag key and the number of entries in the batch (`adapter/postgres`, Section 7).
+- A failed worker pool: the error says that a worker failed, not a text, and carries what Node reported: the worker's error (e.g. a worker file that could not be found) or its exit code (`adapter/transliteration-pool`, Section 7).
 - Any other error (a lost connection, say): its own message, unchanged.
 
 In every case the checkpoint stays as the last successful flush left it.
+
+**A failing `transliterate()` call never stops the run**, unless the worker pool behind it has failed (above). When a call throws, or returns the wrong number of results, the flush retries its batch one text at a time, writes the result of every text that works on its own, and skips each text whose own call fails (Section 3.3, "Flushing a bucket"). Each such skip is counted per language pair in the summary (Section 5) and reported on stderr as it happens (up to a limit per pair, Section 3.3), so none is silent. Why this differs from the failures above:
+- The tool rules out the library's documented failures before every call: the text passes `validateLanguage(from, text)` (Section 3.3 step 4), and `from` is never `to`. What is left is the library failing on one particular text (a bug in its rules), or on whole language pairs (rules or a dictionary that fail to load). A passing glitch is already covered by the one-text-at-a-time retry.
+- What still fails depends only on the library build and the text, so it comes back on every restart: a run that stopped for it would stop at the same place every time. And every way out would mean rerunning from the beginning: a fixed library is a changed input ("Frozen inputs", above), and leaving the language out through `--target-langs` no longer matches the checkpoint's flags.
+- A skip costs one name in one language. A later run with a fixed library, started once this one has finished, fills those names in and leaves everything already written as it is.
+
+Known limit, accepted (do not add a threshold that stops the run): a language pair that fails for every text is skipped for every feature. It shows on stderr at its first flush, and as a large count in the summary. Stopping the run is then the operator's call, and killing the process is always safe (below).
 
 **Killing the process** at any moment is as safe for the data as a failure. The checkpoint is saved only after the writes it covers are complete, and the write order of Section 3.3 protects the one overwrite. No signal handling is needed.
 
@@ -248,12 +256,17 @@ A feature adds at most one entry per bucket, so a bucket reaches `--batch-size` 
 
 **Flushing a bucket.**
 1. Call `transliterate(texts, { from, to, spelling: 'established' })` once for the whole batch. (Every `transliterate()` call the tool makes passes `from` and `spelling: 'established'`.)
-2. Check the reply before writing anything. If the call throws, or returns a different number of results than texts, the run stops: pairing results with targets by index would otherwise put values on the wrong features. Before stopping, find the culprit: call `transliterate([text], { from, to, spelling: 'established' })` for the batch's texts one at a time, in batch order, until a call throws or does not return exactly one result. The error message:
-   - culprit found: names the language pair, the feature (type letter + ID) and its text (only the first 200 characters if longer);
-   - no culprit: names the language pair only, and says the batch failed as a whole although no single text did;
-   - in both cases, ends with the original failure's message (for a count mismatch: how many results came back for how many texts), so that a failure with another cause (a dead worker, say) is not mistaken for a bad text.
-   The single-text calls only find the culprit: their results are never written, and the run stops in every case.
-3. Drop every blank `results[i]` and count it as an "empty result" skip. Write the rest in one statement. If nothing is left, make no write.
+2. Check the reply before writing anything. If the call throws, or returns a different number of results than texts, none of its results is used: pairing them with targets by index could put values on the wrong features. Instead, retry the batch one text at a time: call `transliterate([text], { from, to, spelling: 'established' })` for every text of the batch, in batch order, each call finishing before the next one starts.
+   - A call that returns exactly one result: that result stands for its text, as if the batch call had returned it.
+   - A call that throws, or does not return exactly one result: the text is skipped, as a "transliteration error" skip counted under the bucket's language pair (Section 5). Nothing is written for it, and the run goes on (Section 3, "Failures").
+   - The exception is a rejection with a `TransliteratorUnavailableError`: it says that the worker pool has failed, not the text (Section 7.1). It is never retried or skipped: as soon as the batch call or a single-text call gets it, the flush rejects with it (no further single-text call is made), nothing from the bucket is written, and the run stops.
+
+   Each failure is reported on stderr as it happens, through `warn` (Section 7.1), one line each:
+   - a failed batch call: the language pair, the number of texts, and the failure (the error's message; for a count mismatch, how many results came back for how many texts);
+   - a skipped text: the language pair, the feature (type letter + ID), the text (only its first 200 characters if longer), and its own call's failure, in the same form.
+
+   Each language pair gets at most 10 such lines over the whole run, both kinds together. At its next failure, one last line says instead that its further failures are only counted. The summary has every count (Section 5).
+3. Drop every skipped text and every blank result, counting each blank result as an "empty result" skip. Write the rest in one statement. If nothing is left, make no write.
 
 ```sql
 UPDATE features f SET tags = tags || jsonb_build_object($3::text, u.v)
@@ -419,16 +432,16 @@ A single command, no subcommands:
 - `--batch-size` and `--concurrency` must be whole numbers of at least 1. Anything else (`0`, a negative number, a decimal, text) is a startup error that names the flag, before the database is touched.
 - Unknown flags and stray positional arguments are errors.
 - Error messages go to stderr.
-- Exit code 0 after a clean finish and after `--help`. Exit code 1 after any error: invalid flags, a flag mismatch with the saved checkpoint, or any failure that stops the run (Section 3).
+- Exit code 0 after a clean finish and after `--help`. Exit code 1 after any error: invalid flags, a flag mismatch with the saved checkpoint, or any failure that stops the run (Section 3). Skips never change the exit code: a run that skipped names for transliteration errors still finishes cleanly (Section 3, "Failures").
 
 **End-of-run summary** (stdout):
 - **Names filled per language.** Each total is the sum of the actual affected-row counts of that language's statements, not the number of entries queued or attempted. A guarded write can silently skip a row whose key was filled in the meantime, e.g. by an interrupted run's flush that succeeded after its last checkpoint.
   - This includes `sr` (from `name:sr` / `name:sr-Latn:x-translit`), copy-backs, and as-is copies, each under its own language and added to that language's fills.
   - The `name:sr-Cyrl` backup counts for nothing: it preserves a value, it doesn't fill a language.
   - Every statement writes one key, so each statement's count goes to exactly one language (a bucket's `toLanguage`, a direct-write group's `countsFor`).
-- **Skips per reason**: failed validation; no usable source (whole-feature skip, counted even when Section 3.4 filled the feature's `name:sr`); empty transliteration result (the call worked but gave nothing to write, Section 3.3).
+- **Skips per reason**: failed validation; no usable source (whole-feature skip, counted even when Section 3.4 filled the feature's `name:sr`); empty transliteration result (the call worked but gave nothing to write, Section 3.3); transliteration error (the text's own `transliterate()` call failed, Section 3.3). Transliteration errors are also listed per language pair (e.g. `zh → ka: 3`), only if there are any: those are the pairs to look at in the library.
 - **Only if there are any**: the administrative entries ignored for lacking an OSM ID or a usable `admin_level`, per `admin_level` (Section 7.1 step 3); and, under the name "country", the features for which no country boundary could be read (Section 7.1 step 5).
-- Skips are not logged one by one during the run; only these counts are reported.
+- Skips are not logged one by one during the run, except transliteration errors: each is reported on stderr as it happens (Section 3.3, at most 10 lines per language pair). Otherwise only these counts are reported.
 - The counters live in memory only, not in the checkpoint. After a resumed run, the summary covers only the work done since the resume, and says so at the top.
 
 ## 6. Architecture & Tech Stack
@@ -481,7 +494,7 @@ What each module owns. The algorithms are in Section 3; the shapes passed betwee
   3. the copy-back write (Section 3.2), as a guarded direct write, never beside an existing `name:L:x-translit` marker;
   4. the per-script source map (Section 3.5), used for every fill except Section 3.4 step 4's `sr` fill, which always uses the primary source; and, for a detected Latin-script source, the as-is copies into `az`, `lt`, `lv`, `sq` and `sr` (Section 3.3, Section 3.4 step 4), as guarded direct writes instead of fills;
   5. every final tag key (including the `--prefixed` variants and Serbian's special keys), and each direct write's `countsFor`.
-- **`core/transliteration-engine`**: all the stateful parts of Section 3.3, applied to `planFeature`'s results: `normalizeText` on each fill's text; the `validateLanguage` check, once per fill when it is handed in (never at flush time), each failure counted; the buckets (the step-4 `(…, 'sr')` bucket included) and the direct-write queue; the two size-based flush triggers (the every-`--batch-size`-features flush is `cli`'s call to flush everything); result checks, culprit search, empty-result drops; grouping by key and guard flag; write order; strictly sequential `write` calls. No database or worker code: `transliterate` and `write` are injected (Section 7.1). It credits each `write`'s row count to its language and reports the totals and skip counts (validation; empty result).
+- **`core/transliteration-engine`**: all the stateful parts of Section 3.3, applied to `planFeature`'s results: `normalizeText` on each fill's text; the `validateLanguage` check, once per fill when it is handed in (never at flush time), each failure counted; the buckets (the step-4 `(…, 'sr')` bucket included) and the direct-write queue; the two size-based flush triggers (the every-`--batch-size`-features flush is `cli`'s call to flush everything); result checks, the one-text-at-a-time retry of a failed batch, transliteration-error skips and their reports, empty-result drops; grouping by key and guard flag; write order; strictly sequential `write` calls. No database or worker code: `transliterate`, `write` and `warn` are injected (Section 7.1). It exports `TransliteratorUnavailableError`, the error an injected `transliterate` rejects with when it can no longer work at all (Section 7.1). It credits each `write`'s row count to its language and reports the totals and skip counts (validation; empty result; transliteration error, per language pair).
 - **`adapter/postgres`**:
   - **Read**: the in-scope features (Section 4), in Section 3's order, in pages, resumable from a saved position. Each row carries a point for Nominatim (a point feature's own point, a point on a line, or a point inside a shape). `geom` is already in 4326. The point is computed inline in the query as:
     ```sql
@@ -521,17 +534,18 @@ What each module owns. The algorithms are in Section 3; the shapes passed betwee
   - Runs `transliterate()` calls on a pool of that many worker threads, and exposes a function with the same signature as the library's `transliterate`, which `cli` hands to the engine in its place (Section 7.1).
   - Takes an optional `workerPath`. By default it uses the built worker file, `transliteration-worker.mjs`, next to the file that is running (in the built `dist/` folder; Section 6's named tsdown entries put it there). Tests run the pool from `src/`, so they pass the path of the built file explicitly (plan Task 17).
   - Offers `close()` to shut the workers down; `cli` calls it when the run ends, whether it finished or failed.
+  - Tells a failing text from a failing worker. An error the library throws inside a worker is caught there and passed on as an ordinary error with the library's message, as the library's own `transliterate` would throw it; the worker goes on working. A worker that fails itself (it crashes, exits, or cannot be started, e.g. because its file is missing) makes the function reject the calls that worker was running, and every later call, with a `TransliteratorUnavailableError` (exported by `core/transliteration-engine`) that says a worker failed and carries what Node reported (the worker's error, or its exit code). The pool never replaces a failed worker: the run stops (Section 3, "Failures"), and a restart starts a new pool.
   - Workers only compute: they never open a database connection or touch a queue. The module stays outside `core/`, which knows nothing about worker threads.
 - **`cli`**: two files, so that tests can import the code without starting the program.
   - `src/cli.ts` is only the entry file, the one `package.json`'s `bin` points to once built. Its whole content: the `#!/usr/bin/env node` line, an import of `main` from `./main`, and a call to `main()`.
   - `src/main.ts` exports `run`, `main`, the flag parser and `formatSummary`, and does nothing when imported. Tests import this file, never the entry file.
   - Flag parsing uses `util.parseArgs`, including the `--target-langs` normalization (Section 5).
   - `main()` only parses the arguments, builds the real `deps`, calls `run`, prints the summary or the error, closes the database pool and any worker pool it created (whether `run` finished or failed), and sets the exit code.
-  - `run(options, deps)`: everything the run talks to (the Nominatim adapter, the Postgres adapter, the source of the `transliterate` function) arrives in `deps`, so tests can replace it. `run`:
+  - `run(options, deps)`: everything the run talks to (the Nominatim adapter, the Postgres adapter, the source of the `transliterate` function, and the `warn` function, which prints a line on stderr) arrives in `deps`, so tests can replace it. `run`:
     - makes sure the checkpoint table exists before reading it, and compares this run's flags with a saved checkpoint's (Section 3), without implementing the table's SQL itself;
-    - creates the engine with the real `write` and the right `transliterate` (the library's own at `--concurrency` 1, a pool-backed one above 1);
+    - creates the engine with the real `write`, the right `transliterate` (the library's own at `--concurrency` 1, a pool-backed one above 1) and `warn`;
     - for each feature: skips the Nominatim call when the feature has no coordinates (using `{ chain: [] }`), calls `planFeature`, counts whole-feature skips, and hands the result to the engine;
-    - puts the feature's type letter and ID in front of the message of any error that the Nominatim call or `planFeature` throws for it. Engine and database errors are left as they are: they already say where they happened, and they can concern many features;
+    - puts the feature's type letter and ID in front of the message of any error that the Nominatim call or `planFeature` throws for it. Errors that come out of the engine (a failed database write, a failed worker pool) are left as they are: they already say what failed, and they can concern many features;
     - decides when to flush and checkpoint: every `--batch-size` features and once at the end, each time one full flush of every bucket and the direct-write queue, completed before the checkpoint is saved. After a clean finish it deletes the checkpoint;
     - produces the summary (Section 5) from the engine's totals and skip counts, the loop's whole-feature-skip count, and the Nominatim adapter's counts of ignored boundary entries and of features without a country boundary.
   - On any failure: the error goes to stderr, the checkpoint row stays as the last successful flush left it, and the exit code is 1.
@@ -622,19 +636,21 @@ type PipelineResult = { fills: Fill[]; directWrites: DirectWrite[]; noPrimarySou
 
 `osmId` is a JavaScript `number` everywhere in the tool (OSM IDs are far below 2^53). `pg` returns `bigint` columns as strings, so `adapter/postgres` converts them when it reads, for features and the checkpoint alike (plan Tasks 12 and 13). The read query also returns each feature's `lat` and `lon`, each `number | null`. (`OsmType` above is only shorthand for the literal union; the exported type names are the seven listed in Section 6.)
 
-**The engine's two injected functions.** `core/transliteration-engine` receives them from `cli` when it is created; unit tests pass fakes.
+**The engine's three injected functions.** `core/transliteration-engine` receives them from `cli` when it is created; unit tests pass fakes.
 - `transliterate(texts, { from, to, spelling })`: the library's signature and result order (one result per input text).
   - The engine always passes `from` and `spelling: 'established'`. Whatever stands in for the library (the worker pool, a test fake) must pass all three options on unchanged.
-  - A call that throws, or returns a different number of results than texts, makes the flush reject, which stops the run. Before rejecting, the engine calls the function again one text at a time to find the text to blame (Section 3.3), so the function must also work for a single text.
+  - A call that throws, or returns a different number of results than texts, does not stop the run: the engine retries the batch one text at a time, and skips and reports each text whose own call fails (Section 3.3). So the function must also work for a single text.
+  - The one exception is `TransliteratorUnavailableError`, exported by `core/transliteration-engine`. A rejection with it says that the function itself can no longer work, not that a text failed. The engine never retries it or skips for it: the flush rejects with it, which stops the run. The library's own `transliterate` never throws it; the pool rejects with it when a worker fails (Section 7).
   - A blank result is not an error: the engine drops that entry and counts it as a skip.
   - `cli` passes the library's `transliterate` directly at `--concurrency` 1, and a function backed by `adapter/transliteration-pool` above 1.
-  - The engine may start several `transliterate` calls at once during a flush; how many really run in parallel is the pool's business.
+  - The engine may start several `transliterate` calls at once during a flush; how many really run in parallel is the pool's business. The single-text calls that retry one batch are made one at a time.
 - `write(batch)`: takes one tag key per call, `batch = { key, guarded, entries: [{ osmType, osmId, value }, …] }`, with each feature at most once.
   - It returns (as a promise) the number of rows the statement actually changed. If the database rejects the statement, the promise rejects with an error that starts with the tag key and the number of entries (Section 7).
   - `cli` passes `adapter/postgres`'s write function.
   - The engine sends one batch at a time and waits for each to finish before sending the next (Section 3.3). It credits each returned number to the language the batch belongs to: a bucket's `toLanguage`, or a direct-write group's `countsFor` (none for `name:sr-Cyrl`).
+- `warn(message)`: prints `message` as one line on stderr. The engine calls it only for the transliteration-error reports of Section 3.3. It returns nothing, and the engine doesn't wait for it. `cli` passes a function that writes to stderr.
 
 **What the engine offers `cli`**:
 - take one feature's pipeline result (asynchronous, because a threshold flush can happen inside it);
 - flush everything (every bucket and the direct-write queue), finishing only when every write has completed;
-- report the per-language totals and the skip counts (failed validation; empty transliteration result).
+- report the per-language totals and the skip counts (failed validation; empty transliteration result; transliteration error, in total and per language pair).
