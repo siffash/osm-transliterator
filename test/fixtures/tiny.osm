@@ -1,0 +1,123 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<osm version="0.6" generator="hand-written">
+  <node id="1" version="1" lat="45.5000" lon="-73.6000">
+    <tag k="place" v="hamlet"/>
+    <tag k="name" v="Tiny Hamlet"/>
+  </node>
+
+  <node id="11" version="1" lat="45.5100" lon="-73.6100"/>
+  <node id="12" version="1" lat="45.5100" lon="-73.6000"/>
+  <node id="13" version="1" lat="45.5200" lon="-73.6000"/>
+  <node id="14" version="1" lat="45.5200" lon="-73.6100"/>
+
+  <node id="21" version="1" lat="45.5300" lon="-73.6100"/>
+  <node id="22" version="1" lat="45.5300" lon="-73.6000"/>
+  <node id="23" version="1" lat="45.5400" lon="-73.6000"/>
+  <node id="24" version="1" lat="45.5400" lon="-73.6100"/>
+
+  <node id="31" version="1" lat="45.5500" lon="-73.6100"/>
+  <node id="32" version="1" lat="45.5500" lon="-73.6000"/>
+  <node id="33" version="1" lat="45.5600" lon="-73.6000"/>
+  <node id="34" version="1" lat="45.5600" lon="-73.6100"/>
+
+  <node id="41" version="1" lat="45.5700" lon="-73.6100"/>
+  <node id="42" version="1" lat="45.5700" lon="-73.6000"/>
+  <node id="43" version="1" lat="45.5800" lon="-73.6000"/>
+  <node id="44" version="1" lat="45.5800" lon="-73.6100"/>
+
+  <node id="51" version="1" lat="45.4000" lon="-73.8000"/>
+  <node id="52" version="1" lat="45.4000" lon="-73.4000"/>
+  <node id="53" version="1" lat="45.7000" lon="-73.4000"/>
+  <node id="54" version="1" lat="45.7000" lon="-73.8000"/>
+
+  <node id="61" version="1" lat="0.0000" lon="-80.0000"/>
+  <node id="62" version="1" lat="60.0000" lon="-70.0000"/>
+  <node id="63" version="1" lat="60.0000" lon="-90.0000"/>
+  <node id="64" version="1" lat="32.0000" lon="-74.8000"/>
+  <node id="65" version="1" lat="0.0000" lon="-90.0000"/>
+
+  <node id="71" version="1" lat="45.5900" lon="-73.6100"/>
+  <node id="72" version="1" lat="45.5900" lon="-73.6000"/>
+  <node id="73" version="1" lat="45.6000" lon="-73.6000"/>
+  <node id="74" version="1" lat="45.6000" lon="-73.6100"/>
+
+  <way id="101" version="1">
+    <nd ref="11"/>
+    <nd ref="12"/>
+    <nd ref="13"/>
+    <nd ref="14"/>
+    <nd ref="11"/>
+    <tag k="railway" v="rail"/>
+    <tag k="area" v="no"/>
+    <tag k="name" v="Loop Line With Area No"/>
+  </way>
+
+  <way id="102" version="1">
+    <nd ref="21"/>
+    <nd ref="22"/>
+    <nd ref="23"/>
+    <nd ref="24"/>
+    <nd ref="21"/>
+    <tag k="railway" v="rail"/>
+    <tag k="name" v="Loop Line"/>
+  </way>
+
+  <way id="103" version="1">
+    <nd ref="31"/>
+    <nd ref="32"/>
+    <nd ref="33"/>
+    <nd ref="34"/>
+    <nd ref="31"/>
+    <tag k="highway" v="pedestrian"/>
+    <tag k="area" v="yes"/>
+    <tag k="name" v="Tiny Square"/>
+  </way>
+
+  <way id="104" version="1">
+    <nd ref="41"/>
+    <nd ref="42"/>
+    <nd ref="43"/>
+    <nd ref="44"/>
+    <nd ref="41"/>
+    <tag k="natural" v="water"/>
+    <tag k="name" v="Tiny Lake"/>
+  </way>
+
+  <way id="105" version="1">
+    <nd ref="51"/>
+    <nd ref="52"/>
+    <nd ref="53"/>
+    <nd ref="54"/>
+    <nd ref="51"/>
+    <tag k="boundary" v="administrative"/>
+    <tag k="admin_level" v="8"/>
+    <tag k="name" v="Tiny Town"/>
+  </way>
+
+  <way id="106" version="1">
+    <nd ref="61"/>
+    <nd ref="62"/>
+    <nd ref="63"/>
+    <nd ref="64"/>
+    <nd ref="65"/>
+    <nd ref="61"/>
+    <tag k="natural" v="water"/>
+    <tag k="name" v="Slanted Lake"/>
+    <tag k="name:fr" v="Lac Penché"/>
+  </way>
+
+  <way id="107" version="1">
+    <nd ref="71"/>
+    <nd ref="72"/>
+    <nd ref="73"/>
+    <nd ref="74"/>
+    <nd ref="71"/>
+  </way>
+
+  <relation id="201" version="1">
+    <member type="way" ref="107" role="outer"/>
+    <tag k="type" v="multipolygon"/>
+    <tag k="natural" v="wood"/>
+    <tag k="name" v="Tiny Wood"/>
+  </relation>
+</osm>
