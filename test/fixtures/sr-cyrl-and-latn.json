@@ -1,0 +1,31 @@
+{
+  "fixture": "sr-cyrl-and-latn",
+  "covers": "Plan 3.1: real Teočak-Krstac node. name:sr and name:sr-Cyrl are both Cyrillic and fail validateLanguage('sr', ...) because the library's sr is Latin-script; name:sr-Latn is Latin and passes, so it is the only survivor. name:bs and name:hr repeat the Latin form. Delete name:sr-Latn from a copy to get the every-sr-candidate-fails case.",
+  "provenance": {
+    "status": "verified",
+    "detail": "Tags copied verbatim from Overpass. Re-run scripts/fetch-fixtures.mjs to refresh; they drift as OSM is edited.",
+    "source": "https://overpass-api.de/api/interpreter",
+    "query": "[out:json][timeout:90];\nnwr[\"name:sr-Cyrl\"][\"name:sr-Latn\"][\"name\"](40.5,13.0,47.5,24.0);\nout tags 50;",
+    "retrievedAt": "2026-09-20T09:38:26.935Z"
+  },
+  "feature": {
+    "type": "node",
+    "id": 2635720846,
+    "tags": {
+      "name": "Teočak-Krstac",
+      "name:bs": "Teočak-Krstac",
+      "name:hr": "Teočak-Krstac",
+      "name:sr": "Теочак-Крстац",
+      "name:sr-Cyrl": "Теочак-Крстац",
+      "name:sr-Latn": "Teočak-Krstac",
+      "old_name": "Krstac",
+      "place": "village",
+      "population": "2763",
+      "short_name": "Teočak",
+      "wikidata": "Q1273202",
+      "wikimedia_commons": "Category:Teočak",
+      "wikipedia": "bs:Teočak-Krstac"
+    }
+  },
+  "boundaryChain": []
+}

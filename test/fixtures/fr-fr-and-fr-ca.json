@@ -1,0 +1,22 @@
+{
+  "fixture": "fr-fr-and-fr-ca",
+  "covers": "Plan 3.1 tie-break: same base code, same script, different values, no bare name:fr. `name` equals the fr-FR value, so tie-break step 'match name' picks fr-FR. Delete `name` from a copy to reach the alphabetical step, which picks fr-CA (C < F). The two rules deliberately disagree so a test can tell them apart.",
+  "provenance": {
+    "status": "constructed",
+    "detail": "Hand-constructed. An Overpass search on 2026-09-20 found no real feature with this tag pattern (0 candidate(s) returned, none passed the check). Negative ids mark synthetic objects.",
+    "source": "https://overpass-api.de/api/interpreter",
+    "query": "[out:json][timeout:180];\nnwr[\"name:fr-FR\"][\"name:fr-CA\"];\nout tags 50;",
+    "retrievedAt": "2026-09-20T10:03:30.492Z"
+  },
+  "feature": {
+    "type": "way",
+    "id": -1,
+    "tags": {
+      "leisure": "park",
+      "name": "Parc de la Fontaine",
+      "name:fr-CA": "Parc La Fontaine",
+      "name:fr-FR": "Parc de la Fontaine"
+    }
+  },
+  "boundaryChain": []
+}

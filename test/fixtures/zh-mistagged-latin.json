@@ -1,0 +1,22 @@
+{
+  "fixture": "zh-mistagged-latin",
+  "covers": "Plan 3.1 step 2 / 3.3: a name:zh whose value is Latin pinyin instead of Han characters, so validateLanguage('zh', ...) is false and zh counts as missing while the key name:zh already exists. Exercises the existing-key case: an existing tag that fails validation.",
+  "provenance": {
+    "status": "constructed",
+    "detail": "Hand-constructed on purpose (the guide allows this for the mistagged-script case). Negative ids mark synthetic objects.",
+    "source": null,
+    "query": null,
+    "retrievedAt": null
+  },
+  "feature": {
+    "type": "node",
+    "id": -1,
+    "tags": {
+      "place": "city",
+      "name": "上海",
+      "name:en": "Shanghai",
+      "name:zh": "Shànghǎi"
+    }
+  },
+  "boundaryChain": []
+}

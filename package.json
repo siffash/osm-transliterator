@@ -22,32 +22,32 @@
   "license": "Apache-2.0",
   "author": "Anton Sivashtenko",
   "type": "module",
-  "types": "dist/index.d.ts",
-  "main": "dist/index.js",
+  "types": "dist/index.d.mts",
+  "main": "dist/index.mjs",
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "default": "./dist/index.js"
+      "types": "./dist/index.d.mts",
+      "default": "./dist/index.mjs"
     }
   },
   "files": [
     "dist",
-    "README.md",
-    "LICENSE"
+    "import"
   ],
   "bin": {
-    "osm-transliterator": "./dist/cli.js"
+    "osm-transliterator": "dist/cli.mjs"
   },
   "scripts": {
     "dev": "tsx watch --include ./src src/index.ts",
     "build": "rimraf dist && tsdown",
-    "type-check": "tsc --noEmit --pretty",
+    "typecheck": "tsc",
     "lint": "eslint src --max-warnings=0",
     "lint:fix": "eslint --fix src",
     "format": "prettier --write src --config ./.prettierrc",
     "format:check": "prettier --check src --config ./.prettierrc",
     "test": "vitest",
     "test:run": "vitest run",
+    "test:integration": "tsdown && vitest run --mode integration",
     "prepare": "husky || true",
     "prepublishOnly": "npm run build"
   },
@@ -66,10 +66,10 @@
     "@eslint/eslintrc": "^3.3.6",
     "@eslint/js": "^10.0.1",
     "@types/node": "^26.6.2",
+    "@types/pg": "^8.23.1",
     "@typescript-eslint/eslint-plugin": "^8.65.0",
     "@typescript-eslint/parser": "^8.65.0",
     "@typescript/native": "npm:typescript@7.0.2",
-    "@typescript/typescript6": "^6.0.2",
     "eslint": "^10.8.0",
     "eslint-config-prettier": "^10.1.8",
     "eslint-plugin-no-only-tests": "^3.4.0",

@@ -1,22 +1,12 @@
 {
   "compilerOptions": {
     "target": "ES2022",
-    "module": "nodenext",
-    "types": ["node"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
     "strict": true,
-    "esModuleInterop": true,
+    "types": ["node"],
     "skipLibCheck": true,
-    "declaration": true,
-    "noEmit": false,
-    "outDir": "dist",
-    "rootDir": "src",
-    "paths": {
-      "*": ["./src/*"],
-      "adapter/*": ["./src/adapter/*"],
-      "core/*": ["./src/core/*"]
-    }
+    "noEmit": true
   },
-  "include": ["src/**/*"],
-  "exclude": ["node_modules", "dist"],
-  "typeRoots": ["node_modules/@types", "src/types"]
+  "include": ["src", "tsdown.config.ts", "vitest.config.ts"]
 }

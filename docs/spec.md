@@ -448,7 +448,9 @@ A single command, no subcommands:
 
 ## 6. Architecture & Tech Stack
 
-- **Language**: TypeScript 6 (`typescript@6`), not 7: with TypeScript 7, tsdown warns that its support is still experimental. Neither tsdown nor vitest checks types, so type checking is its own step: `tsc`, run as `npm run typecheck` (plan Task 1).
+- **Language**: TypeScript, two versions side by side (plan Task 1):
+  - TypeScript 6 is the `typescript` package (an alias of `@typescript/typescript6`), which tsdown uses to build the type declarations.
+  - TypeScript 7 (`@typescript/native`, an alias of `typescript@7`) provides `tsc`. Neither tsdown nor vitest checks types, so type checking is its own step: `tsc`, run as `npm run typecheck`.
 - **Runtime**: Node.js, latest version, ESM.
 - **osm2pgsql**: latest version.
 - **`TESTED_WITH.md`** (repository root; written in plan Task 10 and updated whenever something changes) records the exact versions the tool is built and tested against: Node.js, osm2pgsql, PostgreSQL, PostGIS, GEOS and Nominatim, plus the import style Nominatim was built with.

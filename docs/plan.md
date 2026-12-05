@@ -10,11 +10,11 @@ Build order for `docs/spec.md`. Do the tasks in order; later tasks depend on ear
 
 ### Task 1. Project scaffolding (Sections 6, 7)
 - [ ] `npm init`; in `package.json` set `"type": "module"`.
-- [ ] `npm i -D typescript@6 tsdown vitest @types/node @types/pg`; `npm i pg transliterate-any-to-any @baxvis/serbian-transliteration`. (TypeScript 6, not 7: Section 6.)
+- [ ] `npm i -D typescript@npm:@typescript/typescript6 @typescript/native@npm:typescript@7 tsdown vitest @types/node @types/pg`; `npm i pg transliterate-any-to-any @baxvis/serbian-transliteration`. (TypeScript 6 for tsdown, 7 for `tsc`: Section 6.) Confirm `npx tsc --version` reports 7: TypeScript 6 also installs a `tsc` command.
 - [ ] `tsconfig.json`:
   - a modern `target` (e.g. `ES2023`), `module: ESNext`, `moduleResolution: Bundler` (relative imports then need no file extension);
   - `strict: true`;
-  - `types: ["node"]` (TypeScript 6 no longer loads `@types/node` by itself);
+  - `types: ["node"]`;
   - `skipLibCheck: true` (some dependencies' own type files fail to check);
   - `noEmit: true`: tsdown builds, `tsc` only checks.
   Add the script `"typecheck": "tsc"`, the only type check (Section 6).
@@ -113,7 +113,7 @@ Build order for `docs/spec.md`. Do the tasks in order; later tasks depend on ear
 - [ ] `core/country-languages` (Section 3.2, "The country table"): a plain object from lower-case ISO 3166-1 alpha-2 code to language code, plus a lookup that trims and lower-cases its input and returns nothing for a missing, blank or unknown code.
   - Build the data once, by hand or with a one-off script kept in `scripts/`, from CLDR's `supplementalData.xml` (`territoryInfo`). The same data is in the `cldr-core` npm package as `supplemental/territoryInfo.json`, with the status in `_officialStatus`.
   - Apply the entry rule of Section 3.2. Ignore every status other than `official` and `de_facto_official`.
-  - Put the CLDR version used in a comment at the top of the file. The data is part of the code; nothing is fetched at run time.
+  - The data is part of the code; nothing is fetched at run time.
 - [ ] Unit tests for the table:
   - every value is one of the 52, and every key is two lower-case letters;
   - `pl` → `pl`, `ru` → `ru`, `jp` → `ja`, `es` → `es`, `us` → `en`, `rs` → `sr`, `me` → `sr`;
@@ -361,17 +361,13 @@ local function has_tags(tags)
     return next(tags) ~= nil
 end
 
--- Values of these keys that are drawn as areas although the key is otherwise linear.
 local area_values = {
     highway = { services = true, rest_area = true },
     railway = { station = true },
     aerialway = { station = true },
     waterway = { riverbank = true, dock = true, boatyard = true },
 }
--- Keys whose closed ways are lines unless area=yes or one of area_values says otherwise.
 local linear_keys = { 'highway', 'railway', 'waterway', 'barrier', 'aerialway' }
--- Single values of otherwise area-like keys that are lines.
--- (Not natural=coastline: a closed coastline is an island, an area.)
 local linear_values = {
     natural = { cliff = true, ridge = true, arete = true, tree_row = true },
     aeroway = { runway = true, taxiway = true },
@@ -430,7 +426,6 @@ end
 ```sql
 CREATE EXTENSION IF NOT EXISTS postgis;
 
--- What import/features.lua produces (Spec Section 6).
 CREATE TABLE features (
     osm_type char(1) NOT NULL,
     osm_id   bigint  NOT NULL,

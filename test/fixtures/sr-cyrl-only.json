@@ -1,0 +1,21 @@
+{
+  "fixture": "sr-cyrl-only",
+  "covers": "Plan 3.1 Serbian fallback: only name:sr-Cyrl, no name:sr-Latn, no plain name:sr. resolveLanguageVariant('sr') returns nothing, so recoverCyrillicSerbian must fire. The digraph Lj (from the single letter Љ) makes toLatin() output easy to eyeball.",
+  "provenance": {
+    "status": "constructed",
+    "detail": "Hand-constructed. An Overpass search on 2026-09-20 found no real feature with this tag pattern (0 candidate(s) returned, none passed the check). Negative ids mark synthetic objects.",
+    "source": "https://overpass-api.de/api/interpreter",
+    "query": "[out:json][timeout:180];\nnwr[\"name:sr-Cyrl\"][!\"name:sr-Latn\"][!\"name:sr\"][\"name\"];\nout tags 50;",
+    "retrievedAt": "2026-09-20T10:03:16.581Z"
+  },
+  "feature": {
+    "type": "node",
+    "id": -1,
+    "tags": {
+      "place": "town",
+      "name": "Љубовија",
+      "name:sr-Cyrl": "Љубовија"
+    }
+  },
+  "boundaryChain": []
+}
