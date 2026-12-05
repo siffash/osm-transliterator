@@ -1,21 +1,54 @@
 {
   "fixture": "sr-cyrl-only",
-  "covers": "Plan 3.1 Serbian fallback: only name:sr-Cyrl, no name:sr-Latn, no plain name:sr. resolveLanguageVariant('sr') returns nothing, so recoverCyrillicSerbian must fire. The digraph Lj (from the single letter Љ) makes toLatin() output easy to eyeball.",
+  "covers": "Section 3.1 Serbian lookups with only name:sr-Cyrl (no name:sr-Latn, no plain name:sr). resolveLanguageVariant(feature, 'sr') returns nothing (the value is Cyrillic); findSerbianVariant(feature) → { latin: 'Spomenik Vukadinu J. Ćamarčiću', cyrillic: 'Споменик Вукадину Ј. Ћамарчићу' }, which equals the mapper's own removed name:sr-Latn. Real location: Kotor, Montenegro, with no default_language anywhere in the chain, and countryCode me, which Task 5's country table maps to sr. So Tier 1's country fallback gives L = sr; no region language was found, so attempt (b) is made: findSerbianVariant(feature, name) picks the name:sr-Cyrl tag → { language: 'sr', text: 'Spomenik Vukadinu J. Ćamarčiću', sourceKind: 'countryBareName' }. Section 3.4: step 2 calls findSerbianVariant(feature) (the country is not a region) and finds the same value; there is no name:sr, so step 3 produces the guarded name:sr-Cyrl backup (the key exists, so its row is skipped) and the unguarded name:sr = the Latin text. Without countryCode, Tier 1 finds nothing and Tier 2 matches sr through its Cyrillic spelling (`name` is the same text as name:sr-Cyrl), with the same text, sourceKind 'tag'. detectLanguage(name) is undefined (ћ). subject:sr-Latn is not a language tag (Section 3.1 never collects it).",
   "provenance": {
-    "status": "constructed",
-    "detail": "Hand-constructed. An Overpass search on 2026-09-20 found no real feature with this tag pattern (0 candidate(s) returned, none passed the check). Negative ids mark synthetic objects.",
-    "source": "https://overpass-api.de/api/interpreter",
-    "query": "[out:json][timeout:180];\nnwr[\"name:sr-Cyrl\"][!\"name:sr-Latn\"][!\"name:sr\"][\"name\"];\nout tags 50;",
-    "retrievedAt": "2026-09-20T10:03:16.581Z"
+    "status": "derived",
+    "detail": "Derived from a real feature: name:sr-Latn removed, every other tag verbatim. On 2026-12-05 taginfo and Overpass found name:sr-Cyrl on 9 objects worldwide, and every one also had name:sr or name:sr-Latn, so no real feature has this pattern. Tags copied from node/14201334617 on openstreetmap.org via Overpass; they drift as OSM is edited. Refresh with `node scripts/fetch-fixtures.mjs sr-cyrl-only`. location approximates what adapter/nominatim builds (Section 7.1): every administrative relation with a numeric admin_level that contains the feature's position (Overpass is_in), nearest first; countryCode from the admin_level 2 relation's ISO3166-1 tag.",
+    "foundBy": "nwr[\"name:sr-Cyrl\"]; (all 9 objects worldwide with this key, 2026-12-05)",
+    "source": "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+    "queries": [
+      "[out:json][timeout:90];\nnode(14201334617);\nout center;",
+      "[out:json][timeout:90];\nis_in(42.6071905,18.6783932)->.a;\nrel(pivot.a)[\"boundary\"=\"administrative\"];\nout tags;"
+    ],
+    "retrievedAt": "2026-12-05T14:47:59.152Z",
+    "boundaries": [
+      {
+        "id": "R2319532",
+        "name": "Opština Kotor",
+        "adminLevel": 6
+      },
+      {
+        "id": "R53296",
+        "name": "Crna Gora / Црна Гора",
+        "adminLevel": 2
+      }
+    ]
   },
   "feature": {
-    "type": "node",
-    "id": -1,
+    "osmType": "N",
+    "osmId": 14201334617,
     "tags": {
-      "place": "town",
-      "name": "Љубовија",
-      "name:sr-Cyrl": "Љубовија"
+      "historic": "memorial",
+      "inscription": "Овдје су 28.IV.1942. на звјерски начин домаћи издајници убили Вукадина Ј. Ћамарчића, храброг командира Кривошијске чете Арјенског партизанског батаљона.",
+      "material": "stone",
+      "memorial": "stele",
+      "name": "Споменик Вукадину Ј. Ћамарчићу",
+      "name:sr-Cyrl": "Споменик Вукадину Ј. Ћамарчићу",
+      "start_date": "1942-04-28",
+      "subject": "Вукадин Ј. Ћамарчић",
+      "subject:sr-Latn": "Vukadin J. Ćamarčić",
+      "war_memorial": "yes"
     }
   },
-  "boundaryChain": []
+  "location": {
+    "chain": [
+      {
+        "id": "R2319532"
+      },
+      {
+        "id": "R53296"
+      }
+    ],
+    "countryCode": "me"
+  }
 }

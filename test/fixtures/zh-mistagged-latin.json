@@ -1,22 +1,74 @@
 {
   "fixture": "zh-mistagged-latin",
-  "covers": "Plan 3.1 step 2 / 3.3: a name:zh whose value is Latin pinyin instead of Han characters, so validateLanguage('zh', ...) is false and zh counts as missing while the key name:zh already exists. Exercises the existing-key case: an existing tag that fails validation.",
+  "covers": "Section 3.1 step 2 with a mistagged script. Real road: `name` 吉祥路 (Han), name:zh Jíxiáng lù (pinyin, fails validateLanguage('zh', …); detectLanguage places it as vi), name:en Jixiang Road. resolveLanguageVariant(feature, 'zh') returns nothing, so zh counts as missing although the key name:zh exists. Real chain: four boundaries in Tibet without default_language, then 中国 R270056 default_language=zh (countryCode cn): a single-language region, so Tier 1 attempt (b) takes the bare `name` → { language: 'zh', text: '吉祥路', sourceKind: 'regionBareName' }. Section 3, \"Wrong-script values\": the only name:zh entry is that guarded copy-back (key name:zh:x-translit under --prefixed); in default mode the feature already has name:zh, so the guard skips the row and the pinyin value stays.",
   "provenance": {
-    "status": "constructed",
-    "detail": "Hand-constructed on purpose (the guide allows this for the mistagged-script case). Negative ids mark synthetic objects.",
-    "source": null,
-    "query": null,
-    "retrievedAt": null
+    "status": "verified",
+    "detail": "Tags copied from way/154210572 on openstreetmap.org via Overpass; they drift as OSM is edited. Refresh with `node scripts/fetch-fixtures.mjs zh-mistagged-latin`. location approximates what adapter/nominatim builds (Section 7.1): every administrative relation with a numeric admin_level that contains the feature's position (Overpass is_in), nearest first; countryCode from the admin_level 2 relation's ISO3166-1 tag.",
+    "foundBy": "taginfo values of name:zh in Latin script, then nwr[\"name:zh\"=\"Jíxiáng lù\"]; (2026-12-05)",
+    "source": "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+    "queries": [
+      "[out:json][timeout:90];\nway(154210572);\nout center;",
+      "[out:json][timeout:90];\nis_in(32.5019496,80.0906059)->.a;\nrel(pivot.a)[\"boundary\"=\"administrative\"];\nout tags;"
+    ],
+    "retrievedAt": "2026-12-05T14:59:01.431Z",
+    "boundaries": [
+      {
+        "id": "R7697594",
+        "name": "狮泉河镇",
+        "adminLevel": 8
+      },
+      {
+        "id": "R1997909",
+        "name": "噶尔县 སྒར་རྫོང་།",
+        "adminLevel": 6
+      },
+      {
+        "id": "R1997914",
+        "name": "阿里地区 མངའ་རིས་ས་ཁུལ་",
+        "adminLevel": 5
+      },
+      {
+        "id": "R153292",
+        "name": "西藏自治区 བོད་རང་སྐྱོང་ལྗོངས།",
+        "adminLevel": 4
+      },
+      {
+        "id": "R270056",
+        "name": "中国",
+        "adminLevel": 2
+      }
+    ]
   },
   "feature": {
-    "type": "node",
-    "id": -1,
+    "osmType": "W",
+    "osmId": 154210572,
     "tags": {
-      "place": "city",
-      "name": "上海",
-      "name:en": "Shanghai",
-      "name:zh": "Shànghǎi"
+      "highway": "tertiary",
+      "name": "吉祥路",
+      "name:en": "Jixiang Road",
+      "name:zh": "Jíxiáng lù",
+      "source": "bing"
     }
   },
-  "boundaryChain": []
+  "location": {
+    "chain": [
+      {
+        "id": "R7697594"
+      },
+      {
+        "id": "R1997909"
+      },
+      {
+        "id": "R1997914"
+      },
+      {
+        "id": "R153292"
+      },
+      {
+        "id": "R270056",
+        "defaultLanguage": "zh"
+      }
+    ],
+    "countryCode": "cn"
+  }
 }

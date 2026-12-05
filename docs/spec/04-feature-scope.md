@@ -3,6 +3,7 @@
 **Named**: the feature has a `name` key, or any key that starts with `name:` (`name:etymology` included), or both. This is a plain test of which keys are present, whatever their values (blank too).
 
 `key=*` below means "the key is present, with any value". In scope by default: named features with at least one of these:
+
 - `place=*`
 - `boundary=administrative` (this exact value; other `boundary` values don't qualify)
 - `natural=*`

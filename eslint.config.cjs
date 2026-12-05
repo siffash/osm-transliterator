@@ -8,7 +8,7 @@ const eslintConfigPrettier = require("eslint-config-prettier");
 module.exports = [
   js.configs.recommended,
   {
-    files: ["**/*.{ts,tsx,js,jsx}"],
+    files: ["**/*.{ts,tsx,js,jsx,mjs}"],
     plugins: {
       "@typescript-eslint": typescriptEslint,
       "no-only-tests": pluginNoOnlyTests,

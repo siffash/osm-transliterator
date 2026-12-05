@@ -10,7 +10,7 @@ Spec: [3.1 Language variants](../spec/03.1-language-variants.md), [3.2 Source la
   - every value is one of the 52, and every key is two lower-case letters;
   - `pl` → `pl`, `ru` → `ru`, `jp` → `ja`, `es` → `es`, `us` → `en`, `rs` → `sr`, `me` → `sr`;
   - no entry for `be`, `ch`, `ca`, `fi` and `no`;
-  - the lookup accepts ` PL `, and returns nothing for `xx`, a blank string and `undefined`.
+  - the lookup accepts `PL`, and returns nothing for `xx`, a blank string and `undefined`.
 - [ ] `core/language-resolver`: the four-tier cascade of Section 3.2, exactly.
   - Inputs: the feature; the chain's raw `default_language` found by Task 4 (Task 8 hands it over; this module still checks the feature's own `default_language` first); the feature's `countryCode`.
   - Output: `{ language, text, sourceKind }`, with `sourceKind` one of `'regionBareName'`, `'countryBareName'`, `'detected'` and `'tag'` (Section 3.2), or nothing when all four tiers fail. It is a pure function with no counters: the caller counts each "nothing" as a whole-feature skip (Task 8 passes it on as a flag, Task 15 adds the flags up).
@@ -37,7 +37,7 @@ Spec: [3.1 Language variants](../spec/03.1-language-variants.md), [3.2 Source la
     - with `countryCode` `rs` (→ `sr`) and a Cyrillic bare `name`, no `name:sr*` → `findSerbianVariant` is called without the extra candidate, so Tier 1 finds nothing. With a Cyrillic `name:sr` tag instead → Tier 1 resolves `sr` from that tag.
   - [ ] Country fallback with `countryCode` `rs` (→ `sr`), no `default_language` anywhere, and a Cyrillic bare `name` → `findSerbianVariant(feature, name)` is called; its `.latin` value is the text; `language` is `sr`; `sourceKind` is `'countryBareName'`.
   - [ ] Tier 2 finds a single match.
-  - [ ] Tier 2 finds several matches → nothing from Tier 2. Fixture `copies` → the result does *not* come from Tier 2 and is not `fi`: it comes from Tier 3, with `sourceKind: 'detected'` and the bare `name` as text.
+  - [ ] Tier 2 finds several matches → nothing from Tier 2. Fixture `copies` → the result does _not_ come from Tier 2 and is not `fi`: it comes from Tier 3, with `sourceKind: 'detected'` and the bare `name` as text.
   - [ ] Tier 3: no region, no country, `name=Москва` and a non-matching `name:en=Moscow` → `{ language: <what detectLanguage returns: ru>, text: 'Москва', sourceKind: 'detected' }`; `name:en` is not used (Tier 4 is never reached).
   - [ ] Tier 3 finds nothing when `detectLanguage` returns `undefined` (a `name` with no letters, e.g. `123`) or throws (mixed scripts, e.g. `Иван Ivan`); no error escapes. With a `name:de` tag on the same feature, Tier 4 then resolves `de`.
   - [ ] Tier 4 picks the first (shallowest) language in list order that validates (a feature with no `name`).

@@ -1,0 +1,25 @@
+{
+  "fixture": "hr-mixed",
+  "covers": "Sections 3.2 and 3.4 in one feature. Region default_language=hr (single-language), Latin bare `name` Gračac (valid hr), no name:hr, Cyrillic bare name:sr Грачац. Tier 1 attempt (b) → { language: 'hr', text: 'Gračac', sourceKind: 'regionBareName' } → guarded name:hr copy-back. sr is not in the region list, so Section 3.4 step 2 calls findSerbianVariant(feature) → { latin: 'Gračac', cyrillic: 'Грачац' } from the name:sr tag; no name:sr-Cyrl key yet, so kept = Грачац = old → guarded name:sr-Cyrl = Грачац (listed first), then unguarded name:sr = Gračac. `č` decomposes under NFD, so the canonical-equivalence tests change real text.",
+  "provenance": {
+    "status": "constructed",
+    "detail": "Hand-constructed for Task 2; not OSM data. Negative ids mark synthetic objects. Library results quoted here were checked with transliterate-any-to-any 1.4.58 and @baxvis/serbian-transliteration on 2026-12-05."
+  },
+  "feature": {
+    "osmType": "N",
+    "osmId": -3,
+    "tags": {
+      "place": "town",
+      "name": "Gračac",
+      "name:sr": "Грачац"
+    }
+  },
+  "location": {
+    "chain": [
+      {
+        "id": "R-103",
+        "defaultLanguage": "hr"
+      }
+    ]
+  }
+}

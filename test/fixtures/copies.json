@@ -1,0 +1,21 @@
+{
+  "fixture": "copies",
+  "covers": "Section 3.2 Tier 2 with several matches. Location { chain: [] }: no region, no country code, so Tier 1 finds nothing. `name` Brzeg equals name:pl, name:fi and name:tr; all three pass validateLanguage, so Tier 2 sees three matches and finds nothing (the source is not fi, though fi is first in Tier 4 order). Tier 3: detectLanguage('Brzeg') → 'en' → { language: 'en', text: 'Brzeg', sourceKind: 'detected' }. With spelling 'established', en → fr/de/lt gives Brzeg unchanged.",
+  "provenance": {
+    "status": "constructed",
+    "detail": "Hand-constructed for Task 2; not OSM data. Negative ids mark synthetic objects. Library results quoted here were checked with transliterate-any-to-any 1.4.58 and @baxvis/serbian-transliteration on 2026-12-05."
+  },
+  "feature": {
+    "osmType": "N",
+    "osmId": -6,
+    "tags": {
+      "name": "Brzeg",
+      "name:pl": "Brzeg",
+      "name:fi": "Brzeg",
+      "name:tr": "Brzeg"
+    }
+  },
+  "location": {
+    "chain": []
+  }
+}

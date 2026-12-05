@@ -35,7 +35,7 @@ Spec: [3 Algorithm](../spec/03-algorithm.md), [4 Feature scope](../spec/04-featu
     - The same rectangle split correctly at ±180° into a two-part multipolygon, `MULTIPOLYGON(((179 -16, 180 -16, 180 -18, 179 -18, 179 -16)), ((-180 -16, -179 -16, -179 -18, -180 -18, -180 -16)))` → the same bounds.
     - A polygon across 0° longitude (e.g. 1°W to 1°E) → the same point as the plain `ST_PointOnSurface`.
   - [ ] `findCountryBoundary`:
-    - a relation with `boundary=administrative`, `admin_level=2`, `ISO3166-1:alpha2=CA` and `default_language=en` → `{ id: 'R<its id>', defaultLanguage: 'en' }` for `ca`, ` CA ` and `Ca`;
+    - a relation with `boundary=administrative`, `admin_level=2`, `ISO3166-1:alpha2=CA` and `default_language=en` → `{ id: 'R<its id>', defaultLanguage: 'en' }` for `ca`, `CA` and `Ca`;
     - the same matched through `ISO3166-1=CA` alone;
     - found with a NULL `geom` too;
     - without `default_language` → no `defaultLanguage` field; with a blank one → returned exactly as stored;

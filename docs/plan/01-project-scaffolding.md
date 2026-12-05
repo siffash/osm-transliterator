@@ -10,7 +10,7 @@ Spec: [6 Architecture](../spec/06-architecture.md), [7 Modules](../spec/07-modul
   - `types: ["node"]`;
   - `skipLibCheck: true` (some dependencies' own type files fail to check);
   - `noEmit: true`: tsdown builds, `tsc` only checks.
-  Add the script `"typecheck": "tsc"`, the only type check (Section 6).
+    Add the script `"typecheck": "tsc"`, the only type check (Section 6).
 - [ ] `tsdown.config.ts`: named entries `entry: { index: 'src/index.ts', cli: 'src/cli.ts' }` (library and executable), ESM output, `dts: true`. Use names, not a list of files (Section 6, Build). tsdown builds `dist/index.mjs` and `dist/cli.mjs` plus shared chunks. If it names them differently, use its names wherever this plan says `dist/cli.mjs`, `dist/index.mjs` or `dist/transliteration-worker.mjs`. Task 17 adds the third entry, `'transliteration-worker': 'src/adapter/transliteration-worker.ts'`, once that file exists.
 - [ ] `package.json`:
   - `"bin": { "osm-transliterator": "dist/cli.mjs" }`, the path `npx tsdown` really produces for `src/cli.ts`;
@@ -27,5 +27,5 @@ Spec: [6 Architecture](../spec/06-architecture.md), [7 Modules](../spec/07-modul
   - `src/adapter/postgres.ts`, `src/adapter/nominatim.ts`;
   - `src/main.ts` (flag parsing, `run`, `main`, `formatSummary`; Tasks 14–15; this is what tests import);
   - `src/cli.ts` (the entry file: only the `#!` line, an import of `main` and a call to it; Task 14).
-  The pool files `src/adapter/transliteration-pool.ts` and `src/adapter/transliteration-worker.ts` come later, in Task 17. Put each `*.test.ts` next to its source file.
+    The pool files `src/adapter/transliteration-pool.ts` and `src/adapter/transliteration-worker.ts` come later, in Task 17. Put each `*.test.ts` next to its source file.
 - [ ] Confirm `npx tsdown`, `npm run typecheck` and `npx vitest run` all succeed on the empty scaffold before writing real code.

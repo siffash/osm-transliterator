@@ -1,0 +1,24 @@
+{
+  "fixture": "hu-sr-latin",
+  "covers": "Section 3.2 multilingual region with a Latin `name`. Region default_language=hu;sr, `name` Szeged, no name:* tags. validateLanguage('sr', 'Szeged') and validateLanguage('hu', …) are both true, but attempt (b) is not made (multilingual) and attempt (c) is not made (`name` is not isCyrillicScript). Tier 2 has no tags. Tier 3: detectLanguage('Szeged') → 'en', so { language: 'en', text: 'Szeged', sourceKind: 'detected' }. No name:hu copy-back; no Serbian entry at all (Section 3.4 step 2 does not pass the Latin `name`, and step 4 skips a detected Latin-script source).",
+  "provenance": {
+    "status": "constructed",
+    "detail": "Hand-constructed for Task 2; not OSM data. Negative ids mark synthetic objects. Library results quoted here were checked with transliterate-any-to-any 1.4.58 and @baxvis/serbian-transliteration on 2026-12-05."
+  },
+  "feature": {
+    "osmType": "N",
+    "osmId": -4,
+    "tags": {
+      "place": "city",
+      "name": "Szeged"
+    }
+  },
+  "location": {
+    "chain": [
+      {
+        "id": "R-104",
+        "defaultLanguage": "hu;sr"
+      }
+    ]
+  }
+}

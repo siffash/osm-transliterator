@@ -1,16 +1,13 @@
 {
   "fixture": "fr-fr-and-fr-ca",
-  "covers": "Plan 3.1 tie-break: same base code, same script, different values, no bare name:fr. `name` equals the fr-FR value, so tie-break step 'match name' picks fr-FR. Delete `name` from a copy to reach the alphabetical step, which picks fr-CA (C < F). The two rules deliberately disagree so a test can tell them apart.",
+  "covers": "Section 3.1 tie-break: two region variants of one base code, same script, different values, no bare name:fr. Both pass validateLanguage('fr', …). `name` equals the fr-FR value, so step 2 (match `name`) picks name:fr-FR. Without `name` (delete it from a copy), steps 1–3 keep both and step 4 (plain character-code order of the full key) picks name:fr-CA ('C' < 'F'). The two steps deliberately disagree so a test can tell them apart.",
   "provenance": {
     "status": "constructed",
-    "detail": "Hand-constructed. An Overpass search on 2026-09-20 found no real feature with this tag pattern (0 candidate(s) returned, none passed the check). Negative ids mark synthetic objects.",
-    "source": "https://overpass-api.de/api/interpreter",
-    "query": "[out:json][timeout:180];\nnwr[\"name:fr-FR\"][\"name:fr-CA\"];\nout tags 50;",
-    "retrievedAt": "2026-09-20T10:03:30.492Z"
+    "detail": "Hand-constructed: no real feature has this pattern. On 2026-12-05 taginfo counted 0 objects with name:fr-CA and 7 with name:fr-FR. Hand-constructed for Task 2; not OSM data. Negative ids mark synthetic objects. Library results quoted here were checked with transliterate-any-to-any 1.4.58 and @baxvis/serbian-transliteration on 2026-12-05."
   },
   "feature": {
-    "type": "way",
-    "id": -1,
+    "osmType": "W",
+    "osmId": -1,
     "tags": {
       "leisure": "park",
       "name": "Parc de la Fontaine",
@@ -18,5 +15,7 @@
       "name:fr-FR": "Parc de la Fontaine"
     }
   },
-  "boundaryChain": []
+  "location": {
+    "chain": []
+  }
 }

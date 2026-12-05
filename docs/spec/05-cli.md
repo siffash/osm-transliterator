@@ -2,30 +2,33 @@
 
 A single command, no subcommands:
 
-| Flag | Purpose | Default |
-|---|---|---|
-| `--db-url <connection-string>` | PostgreSQL connection string | required |
-| `--nominatim-url <url>` | Base URL of the self-hosted Nominatim instance | required |
-| `--include-poi` | Also process POI classes (Section 4) | off |
-| `--target-langs <comma-separated list>` | Restrict output to a subset of the 52 | all 52 |
-| `--prefixed` | Write `name:<lang>:x-translit` instead of `name:<lang>` | off |
-| `--batch-size <n>` | Entries per bucket, and in the direct-write queue, before flushing (Section 3.3); also the number of features between checkpoints (Section 3) | 500 |
-| `--concurrency <n>` | Worker threads for transliteration only; database writes are always one at a time (Section 3.3). `1` = no worker threads | `os.availableParallelism()` |
-| `--help` | Print a short usage of these flags and exit immediately, before any flag validation | — |
+| Flag                                    | Purpose                                                                                                                                       | Default                     |
+| --------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------- |
+| `--db-url <connection-string>`          | PostgreSQL connection string                                                                                                                  | required                    |
+| `--nominatim-url <url>`                 | Base URL of the self-hosted Nominatim instance                                                                                                | required                    |
+| `--include-poi`                         | Also process POI classes (Section 4)                                                                                                          | off                         |
+| `--target-langs <comma-separated list>` | Restrict output to a subset of the 52                                                                                                         | all 52                      |
+| `--prefixed`                            | Write `name:<lang>:x-translit` instead of `name:<lang>`                                                                                       | off                         |
+| `--batch-size <n>`                      | Entries per bucket, and in the direct-write queue, before flushing (Section 3.3); also the number of features between checkpoints (Section 3) | 500                         |
+| `--concurrency <n>`                     | Worker threads for transliteration only; database writes are always one at a time (Section 3.3). `1` = no worker threads                      | `os.availableParallelism()` |
+| `--help`                                | Print a short usage of these flags and exit immediately, before any flag validation                                                           | —                           |
 
 **`--target-langs`**: base codes separated by commas, e.g. `fr,de,sr`.
+
 - Normalize before doing anything else with it: trim and lower-case each item, drop repeated codes, sort alphabetically.
 - An empty list, or any item that isn't one of the 52 (including a code with a suffix, such as `sr-Cyrl`), is a startup error that names the offending item(s). The tool stops before touching the database.
 - Only the normalized list is used afterwards, and it is what the checkpoint stores and compares.
 - A list that names all 52 counts as not giving the flag at all (both mean "all 52").
 
 **Other validation, errors and exit codes.**
+
 - `--batch-size` and `--concurrency` must be whole numbers of at least 1. Anything else is a startup error that names the flag, before the database is touched.
 - Unknown flags and stray positional arguments are errors.
 - Error messages go to stderr.
 - Exit code 0 after a clean finish and after `--help`. Exit code 1 after any error: invalid flags, a flag mismatch with the saved checkpoint, or any failure that stops the run (Section 3). Skips never change the exit code.
 
 **End-of-run summary** (stdout):
+
 - **Names filled per language.** Each total is the sum of the actual affected-row counts of that language's statements, not the number of entries queued or attempted.
   - This includes `sr` (from `name:sr` / `name:sr-Latn:x-translit`), copy-backs, and as-is copies, each under its own language and added to that language's fills.
   - The `name:sr-Cyrl` backup counts for nothing: it preserves a value, it doesn't fill a language.

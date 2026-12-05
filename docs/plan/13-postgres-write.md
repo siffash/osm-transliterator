@@ -12,6 +12,7 @@ Spec: [3 Algorithm](../spec/03-algorithm.md), [3.3 Fill missing languages](../sp
   - No `--prefixed` logic here: the function writes exactly the key it is given (Task 6 decides every key).
   - Writes go to the `osm2pgsql` database from Task 10, never to the Nominatim instance.
 - [ ] Define `osm_transliterator_checkpoint` (Section 3) with exactly this statement. It is the table's one and only definition, deliberately not part of `test/setup.sql` (Task 9), so that tests can start from a database without it:
+
 ```sql
 CREATE TABLE IF NOT EXISTS osm_transliterator_checkpoint (
     id         smallint    PRIMARY KEY DEFAULT 1 CHECK (id = 1),
@@ -21,11 +22,12 @@ CREATE TABLE IF NOT EXISTS osm_transliterator_checkpoint (
     updated_at timestamptz NOT NULL DEFAULT now()
 );
 ```
-  - The `id` column makes the database itself enforce "one row only".
-  - Provide functions to: create the table if missing (this statement); read the current row (`osmId` as a number, as in Task 12); overwrite it with a new position and the current run's flags; delete it.
-  - Overwrite with `INSERT … ON CONFLICT (id) DO UPDATE`, setting `updated_at = now()`, so the old row is replaced: never merged, never duplicated.
-  - `flags` is a JSON object `{ includePoi, prefixed, targetLangs }` in canonical form. `targetLangs` is the normalized, sorted list (Task 14), or `null` when the flag wasn't given or named all 52 languages (both mean "all 52", Section 5). Compare parsed values, not text.
-  - Don't store `--batch-size` or `--concurrency` (Section 3).
+
+- The `id` column makes the database itself enforce "one row only".
+- Provide functions to: create the table if missing (this statement); read the current row (`osmId` as a number, as in Task 12); overwrite it with a new position and the current run's flags; delete it.
+- Overwrite with `INSERT … ON CONFLICT (id) DO UPDATE`, setting `updated_at = now()`, so the old row is replaced: never merged, never duplicated.
+- `flags` is a JSON object `{ includePoi, prefixed, targetLangs }` in canonical form. `targetLangs` is the normalized, sorted list (Task 14), or `null` when the flag wasn't given or named all 52 languages (both mean "all 52", Section 5). Compare parsed values, not text.
+- Don't store `--batch-size` or `--concurrency` (Section 3).
 - [ ] Integration tests (a test that needs the checkpoint table calls the create function first; `test/setup.sql` doesn't make it):
   - [ ] Write a batch keyed `name:<lang>`, read the row back: that key is set correctly and nothing else on the row changed.
   - [ ] The same with key `name:<lang>:x-translit`: exactly that key is set (the function writes the key it is given).

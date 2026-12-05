@@ -1,16 +1,47 @@
 {
   "fixture": "sr-cyrl-and-latn",
-  "covers": "Plan 3.1: real Teočak-Krstac node. name:sr and name:sr-Cyrl are both Cyrillic and fail validateLanguage('sr', ...) because the library's sr is Latin-script; name:sr-Latn is Latin and passes, so it is the only survivor. name:bs and name:hr repeat the Latin form. Delete name:sr-Latn from a copy to get the every-sr-candidate-fails case.",
+  "covers": "Section 3.1 with both script variants. Real Teočak-Krstac node: name:sr and name:sr-Cyrl are both Теочак-Крстац and fail validateLanguage('sr', …) (the library's sr is Latin-script); name:sr-Latn Teočak-Krstac passes, so resolveLanguageVariant(feature, 'sr') → Teočak-Krstac (the only survivor; no tie-break), and Section 3.4 step 1 stops ('already done'). Real chain: four boundaries without default_language, then Bosna i Hercegovina R2528142 default_language=bs (countryCode ba), so Tier 1 attempt (a) finds name:bs → { language: 'bs', text: 'Teočak-Krstac', sourceKind: 'tag' }. Without that region (and without countryCode), Tier 2 would find nothing: `name` equals name:bs, name:hr and the Latin sr spelling, three matches. Delete name:sr-Latn from a copy to get the case where every sr candidate fails validation.",
   "provenance": {
     "status": "verified",
-    "detail": "Tags copied verbatim from Overpass. Re-run scripts/fetch-fixtures.mjs to refresh; they drift as OSM is edited.",
+    "detail": "Tags copied from node/2635720846 on openstreetmap.org via Overpass; they drift as OSM is edited. Refresh with `node scripts/fetch-fixtures.mjs sr-cyrl-and-latn`. location approximates what adapter/nominatim builds (Section 7.1): every administrative relation with a numeric admin_level that contains the feature's position (Overpass is_in), nearest first; countryCode from the admin_level 2 relation's ISO3166-1 tag.",
+    "foundBy": "nwr[\"name:sr-Cyrl\"]; (all 9 objects worldwide with this key, 2026-12-05)",
     "source": "https://overpass-api.de/api/interpreter",
-    "query": "[out:json][timeout:90];\nnwr[\"name:sr-Cyrl\"][\"name:sr-Latn\"][\"name\"](40.5,13.0,47.5,24.0);\nout tags 50;",
-    "retrievedAt": "2026-09-20T09:38:26.935Z"
+    "queries": [
+      "[out:json][timeout:90];\nnode(2635720846);\nout center;",
+      "[out:json][timeout:90];\nis_in(44.6028294,18.9853597)->.a;\nrel(pivot.a)[\"boundary\"=\"administrative\"];\nout tags;"
+    ],
+    "retrievedAt": "2026-12-05T14:53:38.419Z",
+    "boundaries": [
+      {
+        "id": "R11919319",
+        "name": "Teočak-Krstac",
+        "adminLevel": 9
+      },
+      {
+        "id": "R2528272",
+        "name": "Općina Teočak",
+        "adminLevel": 7
+      },
+      {
+        "id": "R2528152",
+        "name": "Tuzlanski kanton",
+        "adminLevel": 5
+      },
+      {
+        "id": "R2528144",
+        "name": "Federacija Bosne i Hercegovine",
+        "adminLevel": 4
+      },
+      {
+        "id": "R2528142",
+        "name": "Bosna i Hercegovina / Босна и Херцеговина",
+        "adminLevel": 2
+      }
+    ]
   },
   "feature": {
-    "type": "node",
-    "id": 2635720846,
+    "osmType": "N",
+    "osmId": 2635720846,
     "tags": {
       "name": "Teočak-Krstac",
       "name:bs": "Teočak-Krstac",
@@ -27,5 +58,25 @@
       "wikipedia": "bs:Teočak-Krstac"
     }
   },
-  "boundaryChain": []
+  "location": {
+    "chain": [
+      {
+        "id": "R11919319"
+      },
+      {
+        "id": "R2528272"
+      },
+      {
+        "id": "R2528152"
+      },
+      {
+        "id": "R2528144"
+      },
+      {
+        "id": "R2528142",
+        "defaultLanguage": "bs"
+      }
+    ],
+    "countryCode": "ba"
+  }
 }
