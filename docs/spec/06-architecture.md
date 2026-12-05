@@ -1,0 +1,36 @@
+# 6. Architecture & Tech Stack
+
+- **Language**: TypeScript, two versions side by side (plan Task 1):
+  - TypeScript 6 is the `typescript` package (an alias of `@typescript/typescript6`), which tsdown uses to build the type declarations.
+  - TypeScript 7 (`@typescript/native`, an alias of `typescript@7`) provides `tsc`. Neither tsdown nor vitest checks types, so type checking is its own step: `tsc`, run as `npm run typecheck`.
+- **Runtime**: Node.js, latest version, ESM.
+- **osm2pgsql**: latest version.
+- **`TESTED_WITH.md`** (repository root; written in plan Task 10 and updated whenever something changes) records the exact versions the tool is built and tested against: Node.js, osm2pgsql, PostgreSQL, PostGIS, GEOS and Nominatim, plus the import style Nominatim was built with.
+- **Nominatim**: the latest version that passes the plan's contract test (Task 11), recorded in `TESTED_WITH.md`. The test exists because `/details`, which `adapter/nominatim` reads, is a debugging endpoint whose output may change. There is deliberately no startup version check: a changed output format makes the next request fail through Section 7.1's normal-reply rules.
+- **Nominatim must be imported with the `extratags` style**, which keeps each boundary's `default_language` in the `extratags` of `/lookup?…&extratags=1` (Tier 1 relies on it). With another style nothing fails, but no region is ever found. The style is recorded in `TESTED_WITH.md`; plan Tasks 10 and 11 check it.
+- **CLI argument parsing**: Node's built-in `util.parseArgs`; no CLI framework.
+- **HTTP**: Node's built-in `fetch`; no HTTP client.
+- **Database**: the `pg` package. PostGIS must be enabled before the `osm2pgsql` import.
+- **Database schema contract**: a single table, `features`, produced by an `osm2pgsql` flex import. The flex config is in the plan (Task 9, `import/features.lua`, which also ships in the published package). This spec depends only on the table's shape, not on how it is produced:
+  - `osm_type char(1)` (one of `N`/`W`/`R`), `osm_id bigint`, `tags jsonb`, and `geom geometry` with a declared SRID of **4326** (plain longitude/latitude, set with `projection = 4326` in the config; not the flex default 3857). The point Nominatim needs is then read directly, with no `ST_Transform`.
+  - Why not 3857: for a non-point geometry column whose SRID is not 4326, `osm2pgsql` adds an import trigger that silently drops every row whose `ST_IsValid(geom)` is false, and a ring valid in 4326 can become invalid in 3857. In 4326 no such trigger is created, and a broken shape is the read query's business (Section 7, `adapter/postgres`). Plan Task 10's smoke test checks that such a row survives.
+  - `geom` may be NULL: `osm2pgsql` leaves it NULL when it can't build the shape. The config deliberately keeps such rows, because they may be boundary relations carrying their own `default_language`.
+  - Every feature in the extract that the config imports is a row. No import step may drop a row because of its geometry.
+  - A closed way is stored as a polygon only when it is an area. An explicit `area=yes` or `area=no` decides first. Without one, tag rules decide: roads, railways, rivers and other linear classes stay lines, and every other in-scope class is an area (the rules are in plan Task 9). The point sent to Nominatim must lie on the feature itself, which a linear feature stored as a polygon can't guarantee; an area stored as a line is the smaller error.
+  - The table's only index is on `(osm_type, osm_id)`, forced with `create_index = 'always'` (without it, an import with `--slim --drop`, as the plan's, builds none).
+  - osm2pgsql's default GIST index on `geom` is switched off (`indexes = {}`): nothing searches by shape.
+- **Transliteration**: `transliterate-any-to-any` (Section 1).
+- **Serbian Cyrillic→Latin**: `@baxvis/serbian-transliteration`, latest version, for `SerbianTransliteration.toLatin` only (Sections 3.1 and 3.4). Its `isCyrillic` is not used. The script tests are the tool's own (Section 3.4, "Script tests").
+- **Text normalization** (`core/normalize`):
+  - `normalizeText(text)`: Unicode NFC + trim leading/trailing whitespace. Applied to every `name` and `name:<tag>` value as it is read, and to every Serbian conversion (Section 3.4), before any check (Section 3, "Normalized on reading"), and again, as a no-op safety net, in the engine's normalization of each fill's text (Section 7, `core/transliteration-engine`). Also used on the values Section 3.4 step 3 writes, and by its "nothing may be lost" comparison.
+  - `normalizeForComparison(text)`: `normalizeText` + `.toLowerCase()`. Used only for comparisons (Section 3.1's tie-break, Tier 2), never on text sent to `transliterate()`.
+- **Build**: [`tsdown`](https://github.com/rolldown/tsdown), with three *named* entries (plan Tasks 1 and 17), so that the built files sit flat in `dist/`: `dist/index.mjs` (library), `dist/cli.mjs` (executable) and `dist/transliteration-worker.mjs` (worker), plus shared chunks next to them. With a plain list of files instead of names, the worker would land in `dist/adapter/`, where the pool's default path cannot find it.
+- **Testing**: [`vitest`](https://vitest.dev).
+  - `core/` works on plain objects and needs no database, network or worker thread (the engine is handed `transliterate`, `write` and `warn`, Section 7.1), so it is unit-tested with no setup or teardown.
+  - `adapter/postgres` is integration-tested against a disposable database built from the plan's `test/setup.sql` (a smoke test checks that file against a real `osm2pgsql` import, plan Task 10).
+  - Tests that need the built files in `dist/` (the worker-pool tests and the CLI's child-process tests) run only after a build, as integration tests (plan Tasks 1, 15, 17).
+- **Library exports** (`src/index.ts`):
+  - `planFeature` (Section 7.1): a single pure function that runs Section 3's per-feature algorithm, up to the script check (below). It takes a feature; its already-resolved location (boundary chain, possibly empty; country code, possibly absent); and the two options that change its output (`--prefixed`, `--target-langs`). It returns the fills, the direct writes, and the whole-feature-skip flag. It queues nothing and touches no database, network or state.
+  - The types `Feature`, `FeatureLocation`, `BoundaryChainItem`, `PipelineOptions`, `PipelineResult`, `Fill` and `DirectWrite`, each exactly as in Section 7.1.
+  - Its fills are *before* Section 3.3's script check, which belongs to the non-public engine. A library user who wants only the fills that would really be queued must filter them with `validateLanguage(fill.fromLanguage, fill.text)`.
+  - `adapter/postgres`, `adapter/nominatim` and `adapter/transliteration-pool` are not part of the public surface; the CLI is their only consumer.

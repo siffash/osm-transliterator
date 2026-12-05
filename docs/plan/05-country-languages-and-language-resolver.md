@@ -1,0 +1,71 @@
+# Task 5. `core/country-languages` and `core/language-resolver` (Section 3.2)
+
+Spec: [3.1 Language variants](../spec/03.1-language-variants.md), [3.2 Source language](../spec/03.2-source-language.md), [3.4 Serbian output](../spec/03.4-serbian-output.md), [7 Modules](../spec/07-modules.md)
+
+- [ ] `core/country-languages` (Section 3.2, "The country table"): a plain object from lower-case ISO 3166-1 alpha-2 code to language code, plus a lookup that trims and lower-cases its input and returns nothing for a missing, blank or unknown code.
+  - Build the data once, by hand or with a one-off script kept in `scripts/`, from CLDR's `supplementalData.xml` (`territoryInfo`). The same data is in the `cldr-core` npm package as `supplemental/territoryInfo.json`, with the status in `_officialStatus`.
+  - Apply the entry rule of Section 3.2. Ignore every status other than `official` and `de_facto_official`.
+  - The data is part of the code; nothing is fetched at run time.
+- [ ] Unit tests for the table:
+  - every value is one of the 52, and every key is two lower-case letters;
+  - `pl` → `pl`, `ru` → `ru`, `jp` → `ja`, `es` → `es`, `us` → `en`, `rs` → `sr`, `me` → `sr`;
+  - no entry for `be`, `ch`, `ca`, `fi` and `no`;
+  - the lookup accepts ` PL `, and returns nothing for `xx`, a blank string and `undefined`.
+- [ ] `core/language-resolver`: the four-tier cascade of Section 3.2, exactly.
+  - Inputs: the feature; the chain's raw `default_language` found by Task 4 (Task 8 hands it over; this module still checks the feature's own `default_language` first); the feature's `countryCode`.
+  - Output: `{ language, text, sourceKind }`, with `sourceKind` one of `'regionBareName'`, `'countryBareName'`, `'detected'` and `'tag'` (Section 3.2), or nothing when all four tiers fail. It is a pure function with no counters: the caller counts each "nothing" as a whole-feature skip (Task 8 passes it on as a flag, Task 15 adds the flags up).
+  - Points that are easy to get wrong:
+    - Tier 1 tries only `L` (it is not a loop over the list), plus `sr` through attempt (c) when `sr` is a later item and `name` is `isCyrillicScript`. Attempt (c) comes only after `L`'s attempt (a), and its source's `language` is `sr`, not `L`.
+    - In a multilingual region the bare `name` is tried only as Serbian: when `sr` is in the list (as `L`, attempt (b); later, attempt (c)) and `name` is `isCyrillicScript` (Task 3), through `findSerbianVariant(feature, name)`. Never as any other language, and never for a Latin or mixed-script `name`.
+    - Export the region clean-up (`L`, the cleaned list, the single-language test) and the test for taking the bare `name` as Serbian (a `name`, `sr` in the list, and a single-language region or an `isCyrillicScript` `name`), and use them for Tier 1. Task 6 calls the same functions for Section 3.4 step 2 (Section 7).
+    - The country fallback runs only when the region gives no `L`, and never gives `sourceKind: 'regionBareName'`; its bare-`name` success gives `'countryBareName'` instead. It tries the bare `name` only when no non-blank `default_language` was found at all; under a region whose languages are all unsupported it tries tagged variants only.
+    - Tier 2 accepts exactly one matching tag, never more.
+    - Tier 2 compares `name` with both Serbian spellings: the Latin value from `resolveLanguageVariant(feature, 'sr')`, and `findSerbianVariant(feature)`'s `.cyrillic`. It calls `findSerbianVariant` even when a Latin tag exists. `sr` counts once, and its text is always the Latin one (Section 3.1, Serbian lookup 2).
+    - Tier 3 catches what `detectLanguage` throws.
+- [ ] Unit tests, one per branch:
+  - [ ] Tier 1 succeeds via `name:<L>`.
+  - [ ] Tier 1 succeeds via the bare `name` (single-language region; no `name:<L>` tag; `name` validates for `L`).
+  - [ ] Multilingual region: fixture `aoraki` (`mi;en`, `name=Aoraki`) → Tier 1's `L` is `en`, but the bare `name` is not tried; the result comes from Tier 3 (`en`, `sourceKind: 'detected'`). The same region with a `name:en=Aoraki` tag → Tier 1 succeeds via attempt (a), `sourceKind: 'tag'`. And `default_language=sr-Cyrl;sr-Latn` (one distinct code) counts as single-language: a Latin bare `name` valid for `sr`, no `name:sr*` tag → `{ language: 'sr', text: <the bare name>, sourceKind: 'regionBareName' }`. `default_language=fr;` (a blank item) is single-language too.
+  - [ ] `sourceKind` follows the attempt that found the source: `'regionBareName'` only from Tier 1's bare-`name` attempt with a region `L`, or from attempt (c)'s `findSerbianVariant(feature, name)` call; `'countryBareName'` only from the bare-`name` attempt with a country `L`; `'detected'` only from Tier 3; `'tag'` from every other success (Tier 1's attempt (a), with a region or a country `L`; attempt (c)'s `resolveLanguageVariant(feature, 'sr')`; Tiers 2 and 4).
+  - [ ] The region's `default_language` names a real language outside the 52, and there is no country code → falls through to Tier 2.
+  - [ ] The region's `L` is supported but nothing validates → falls through to Tier 2, even when the country code maps to a language that would validate.
+  - [ ] No `default_language` anywhere and no country code → falls through to Tier 2.
+  - [ ] Country fallback: no `default_language` anywhere, `countryCode` `pl`, a Latin bare `name`, no `name:pl` → `{ language: 'pl', text: <the bare name>, sourceKind: 'countryBareName' }`. The same with a `name:pl` tag → its value is used, with `sourceKind: 'tag'`. The same with `countryCode` `be` (no table entry) → falls through to Tier 2.
+  - [ ] Country fallback under a region whose languages are all unsupported (`default_language=xx`, and once `xx;yy`), `countryCode` `pl`:
+    - with a `name:pl` tag → the country fallback is used through it (`language` `pl`, `sourceKind: 'tag'`), as with no `default_language` at all;
+    - with a Latin bare `name` and no `name:pl` → Tier 1 finds nothing, even though `name` would validate for `pl`; the result comes from a later tier (not `pl` from the bare `name`);
+    - with `countryCode` `rs` (→ `sr`) and a Cyrillic bare `name`, no `name:sr*` → `findSerbianVariant` is called without the extra candidate, so Tier 1 finds nothing. With a Cyrillic `name:sr` tag instead → Tier 1 resolves `sr` from that tag.
+  - [ ] Country fallback with `countryCode` `rs` (→ `sr`), no `default_language` anywhere, and a Cyrillic bare `name` → `findSerbianVariant(feature, name)` is called; its `.latin` value is the text; `language` is `sr`; `sourceKind` is `'countryBareName'`.
+  - [ ] Tier 2 finds a single match.
+  - [ ] Tier 2 finds several matches → nothing from Tier 2. Fixture `copies` → the result does *not* come from Tier 2 and is not `fi`: it comes from Tier 3, with `sourceKind: 'detected'` and the bare `name` as text.
+  - [ ] Tier 3: no region, no country, `name=Москва` and a non-matching `name:en=Moscow` → `{ language: <what detectLanguage returns: ru>, text: 'Москва', sourceKind: 'detected' }`; `name:en` is not used (Tier 4 is never reached).
+  - [ ] Tier 3 finds nothing when `detectLanguage` returns `undefined` (a `name` with no letters, e.g. `123`) or throws (mixed scripts, e.g. `Иван Ivan`); no error escapes. With a `name:de` tag on the same feature, Tier 4 then resolves `de`.
+  - [ ] Tier 4 picks the first (shallowest) language in list order that validates (a feature with no `name`).
+  - [ ] The Tier 4 list holds exactly the keys of the library's `languages` object, each once, so this test fails when a library update adds a language.
+  - [ ] Nothing validates anywhere → nothing.
+  - [ ] Fixture `hu-sr-cyrillic` → `{ language: 'sr', text: 'Đurđevo', sourceKind: 'regionBareName' }`, from Tier 1's attempt (c). The same feature with region `default_language=hu` (no `sr`) → nothing, a whole-feature skip.
+  - [ ] The returned text is NFC-normalized and trimmed.
+  - [ ] Normalization comes before the language checks: region `default_language=pl`, `name='Montre\u0301al'` (decomposed) → the same result as `name='Montréal'` (neither may be selected as Polish). The same for a decomposed `name:pl` tag (Tier 1 (a), Tier 2, Tier 4). Spy on `validateLanguage` and `detectLanguage`, as in Task 3, and assert that every text they were given during these cases equals its own `normalizeText`.
+  - [ ] Tier 2: a Cyrillic `name` equal to a Cyrillic-only `name:sr` → `sr` matches, by comparing against `findSerbianVariant`'s `.cyrillic`, not `.latin`.
+  - [ ] Tier 2: adding a correct Latin tag keeps the source Serbian (Section 3.1, Serbian lookup 2).
+    - No region, no country code, `name=Нови Сад`, `name:sr-Cyrl=Нови Сад` → `{ language: 'sr', text: 'Novi Sad', sourceKind: 'tag' }`. Add `name:sr-Latn=Novi Sad`, and the result is exactly the same, not Tier 3's `ru`. The same with region `default_language=hu`, where Tier 1 finds nothing. With region `default_language=hu;sr`, Tier 1's attempt (c) finds `sr`, `Novi Sad` before Tier 2 is reached: `sourceKind` `'regionBareName'` with only the Cyrillic tag (through `findSerbianVariant`), `'tag'` once the Latin tag is there (through `resolveLanguageVariant`).
+    - The text is the Latin tag's value when there is one: `name:sr-Latn=Neoplanta` instead → `sr`, text `Neoplanta`.
+    - With both tags and `name=Novi Sad` → `sr` as well, through the Latin spelling. With only `name:sr-Cyrl=Нови Сад` and `name=Novi Sad` → not `sr`: no converted value is compared, so Tier 2 finds nothing, and the result is Tier 3's `en`.
+  - [ ] Tier 4: no `name`, nothing else validates, and the only usable value is a Cyrillic-only `name:sr` → `sr` is selected via `findSerbianVariant`.
+  - [ ] Tier 1's bare-`name` attempt: `default_language=sr`, no `name:sr*` tag, a Cyrillic `name` → `findSerbianVariant(feature, name)` is called and its result used.
+  - [ ] A `boundary=administrative` feature with its own `default_language` → uses its own value directly; the chain value is never consulted.
+  - [ ] The feature's own `default_language` has a suffix (`sr-Cyrl`) → reduced to `sr`, as for a parent boundary.
+  - [ ] `default_language=sr-Cyrl`, a Latin bare `name` valid for `sr`, no `name:sr*` tag → `L` is `sr` (suffix stripped), single-language, so the result is `{ language: 'sr', text: <the bare name>, sourceKind: 'regionBareName' }`.
+  - [ ] `default_language=sr-Cyrl;en`, the same Latin bare `name`, a `name:en` tag with a different value, no `name:sr*` tag → `L` is `sr`, but the region is multilingual, so Tier 1 finds nothing (it never tries the bare `name`, and never tries `en`); the result comes from a later tier, so `sourceKind` is not `'regionBareName'`.
+  - [ ] The all-Cyrillic `sr` exception (Section 3.2, Tier 1). Region `default_language=sr;hu`, `name=Нови Сад`, no tags → `{ language: 'sr', text: 'Novi Sad', sourceKind: 'regionBareName' }`, not Tier 3's `ru`. The same with `name=Зрењанин` → `sr`, `Zrenjanin`, and with region `sr-Cyrl;en`.
+    - It doesn't need `L` to be `sr`: region `hu;sr` gives the same results, through attempt (c).
+    - `L`'s own tags still come first: region `hu;sr`, `name=Нови Сад`, `name:hu=Újvidék` → `{ language: 'hu', text: 'Újvidék', sourceKind: 'tag' }` (attempt (a)). The same tags in region `sr;hu` → `sr`, `Novi Sad` (there `L` is `sr`).
+    - It needs a valid conversion: region `sr;hu`, and once `hu;sr`, with `name=София` → Tier 1 finds nothing, and the result is Tier 3's `ru`.
+    - It needs a fully Cyrillic `name`: region `sr;hu`, and once `hu;sr`, with `name=Бачка Топола / Topolya` → no source from any tier. Fixture `hu-sr-latin` (a Latin `name`, `Szeged`, valid for `sr`) → not `sr`: Tier 1 finds nothing, and the result is Tier 3's `en`, `sourceKind: 'detected'`.
+  - [ ] `default_language=xx;en` (`xx` isn't one of the 52) and a `name:en` tag → `L` is `en`: `{ language: 'en', text: <the name:en value>, sourceKind: 'tag' }`.
+  - [ ] `default_language=" FR ;en"` and a `name:fr` tag → `fr`.
+  - [ ] No `name` at all, only `name:fr`, region `default_language=fr` → Tier 1 succeeds via `name:fr`. The same feature with `name:de` instead of `name:fr` → no error is raised; Tier 1's bare-`name` attempt and all of Tiers 2 and 3 find nothing (there is no bare name); Tier 4 resolves `de`.
+  - [ ] `default_language=sr`, no `name`, a Cyrillic `name:sr` → Tier 1 still resolves `sr`: `findSerbianVariant` runs without its extra candidate and finds the tag.
+  - [ ] `name=London`, `name:EN=London`, no region information → Tier 2 resolves `en` (case-insensitive code).
+  - [ ] A blank `name` behaves exactly like no `name`.
+  - [ ] A blank own `default_language` counts as not set → Tier 1 uses the chain value, as for a feature without the tag.

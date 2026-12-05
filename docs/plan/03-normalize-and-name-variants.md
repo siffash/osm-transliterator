@@ -1,0 +1,43 @@
+# Task 3. `core/normalize` and `core/name-variants` (Sections 3.1, 3.4, 6)
+
+Spec: [3 Algorithm](../spec/03-algorithm.md), [3.1 Language variants](../spec/03.1-language-variants.md), [3.4 Serbian output](../spec/03.4-serbian-output.md), [6 Architecture](../spec/06-architecture.md)
+
+- [ ] `core/normalize`: `normalizeText` and `normalizeForComparison` (Section 6). Every reader of `name`/`name:<tag>` values normalizes them as it reads them, before any check (Section 3, "Normalized on reading"); the simplest way is one helper that reads a feature's name tags already normalized, used by all of Tasks 3, 5 and 6. `findSerbianVariant` also normalizes each conversion (`toLatin`'s output) before checking it (Section 3.4).
+- [ ] `resolveLanguageVariant(feature, baseLangCode)` (Section 3.1). Unit tests:
+  - [ ] No `name:<code>*` tag at all → nothing.
+  - [ ] Exactly one candidate, valid script → its value.
+  - [ ] `sr-Cyrl` + `sr-Latn` → only the one passing `validateLanguage('sr', …)`.
+  - [ ] Both candidates fail validation → nothing.
+  - [ ] `fr-FR` + `fr-CA` with different values, no bare `name:fr` → the tie-break picks the one matching `name`.
+  - [ ] Same, but neither matches `name` → alphabetical by full key.
+  - [ ] A bare `name:<code>` next to suffixed variants → the bare one always wins the tie-break.
+  - [ ] `name:sr_Cyrl` (underscore) groups the same as `name:sr-Cyrl`.
+  - [ ] `name:ca:x-translit` is never a candidate: the `:` stops the match, even though the key also contains a `-` further along.
+  - [ ] `name:sr-Latn:x-translit` is never a candidate for `sr`: a hyphen, not a colon, follows `sr`, but the `:x-translit` part still rules it out.
+  - [ ] `name:fr-CA:foo` is never a candidate: a `:` anywhere after the language part rules the key out.
+  - [ ] A blank `name:fr` (empty or only whitespace) is never a candidate.
+  - [ ] Case-insensitive code: `name:EN` is a candidate for `en`.
+  - [ ] `name:en` and `name:EN`, both valid, different values, neither equal to `name` → `name:en` (the lowercase step comes before the alphabetical one).
+  - [ ] `fr-FR` + `fr-CA` whose values both equal `name` (they differ only in case) → both survive the `name` step, and the alphabetical step (plain character-code order) picks `name:fr-CA`.
+  - [ ] Values are normalized before they are checked: a `name:sr-Latn` holding a decomposed `Čačak` (`C` + U+030C + `ac` + U+030C + `ak`) → the NFC `Čačak`; one holding a decomposed `Montréal` (`e` + U+0301) → nothing, the same as its NFC form. The results alone can't show that normalizing came first, so the test file also wraps `validateLanguage` in a spy that calls the real function (`vi.mock('transliterate-any-to-any', …)` with `importOriginal`), and this test asserts that every text it was given during the test equals its own `normalizeText`.
+- [ ] `findSerbianVariant(feature, extraCandidate?)` (Section 3.4), exported from `core/name-variants`. It breaks ties among Cyrillic candidates with the same function as `resolveLanguageVariant`'s item 5: write that function once and call it from both. Unit tests:
+  - [ ] Only a bare Cyrillic `name:sr` → converted, `cyrillic` set.
+  - [ ] Only a `name:sr-Cyrl` → converted, `cyrillic` set.
+  - [ ] A bare Cyrillic `name:sr` and a `name:sr-Cyrl` with different Cyrillic text → the bare tag wins the tie-break, gets converted, and its value is what ends up in `cyrillic`, not `name:sr-Cyrl`'s.
+  - [ ] `name:SR` and `name:sr`, both Cyrillic, different text, neither equal to `name` → `name:sr` wins (lowercase preferred, as in `resolveLanguageVariant`).
+  - [ ] Nothing `sr`-related and no `extraCandidate` → nothing.
+  - [ ] A Cyrillic `extraCandidate` and no `name:sr*` tags → `extraCandidate` is converted and used.
+  - [ ] A Latin `extraCandidate` and no `name:sr*` tags → used directly, no `cyrillic` field.
+  - [ ] A Cyrillic `name:sr-Cyrl` tag and an `extraCandidate` → the tag wins.
+  - [ ] Latin tags are never its candidates: `name:sr-Cyrl=Нови Сад` next to a valid `name:sr-Latn=Neoplanta` (deliberately a different name) → `{ latin: 'Novi Sad', cyrillic: 'Нови Сад' }`, from the Cyrillic tag.
+  - [ ] An `extraCandidate` that is neither Latin nor Cyrillic Serbian → nothing.
+  - [ ] Only `name:sr-Latn:x-translit`, no `extraCandidate` → never a candidate; nothing.
+  - [ ] A blank `name:sr` is ignored.
+  - [ ] A Cyrillic candidate whose conversion is not valid Serbian Latin is dropped: only `name:sr-Cyrl=София` (`toLatin` gives `Sofiя`) → nothing. The same with `extraCandidate` `София` and no tags → nothing. `name:sr=София` next to `name:sr-Cyrl=Софија` → the valid one wins (`Sofija`, `cyrillic` `Софија`). Every `.latin` returned in this test file passes `validateLanguage('sr', …)` and equals its own `normalizeText`.
+  - [ ] A conversion is normalized before it is checked (Section 3.4): a hand-built `name:sr-Cyrl` = `ц` + U+030C + `а` (already NFC; `toLatin` gives `c` + U+030C + `a`) → `latin` `ča`, with `č` as the single code point U+010D, and `cyrillic` the tag's value. `name:sr-Cyrl=Бео́град` (`о` + U+0301) → nothing: its conversion `Beógrad` fails `validateLanguage('sr', …)`. With the spy from the `resolveLanguageVariant` normalization test, assert that every text `validateLanguage` was given during the test equals its own `normalizeText`.
+  - [ ] Only whole-Cyrillic text is converted: `name:sr=Бачка Топола / Topolya` alone → nothing, though `SerbianTransliteration.isCyrillic` says `true`; the same text as `extraCandidate` → nothing.
+- [ ] The script tests (Section 3.4, "Script tests"). Unit tests:
+  - `isCyrillicScript`: `Нови Сад`, `Яя` → `true`; `Бачка Топола / Topolya`, `Sofiя`, `Montréal`, `123` and a blank string → `false`.
+  - `hasLatinLetter`: `Montréal`, `Novi Sad`, `Đakovo`, `ʻŌmaʻo`, `Sofiя` and `Бачка Топола / Topolya` → `true`; `Монреал`, `Яя`, `Αθήνα`, `123` and a blank string → `false`.
+  - `hasCyrillicLetter`: `Яя`, `Монреал`, `Sofiя` → `true`; `Montréal`, `Αθήνα`, `123` and a blank string → `false`.
+  - None of them calls `SerbianTransliteration.isCyrillic`: `Яя` (`isCyrillic` → `false`) must give the results above.
