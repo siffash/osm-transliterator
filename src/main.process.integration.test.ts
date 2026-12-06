@@ -20,6 +20,9 @@ type Reply = { status: number; body: unknown };
 const FAILING_TRANSLITERATE = fileURLToPath(
   new URL("../test/fixtures/failing-transliterate/register.mjs", import.meta.url),
 );
+const WORKER_EXITS = fileURLToPath(
+  new URL("../test/fixtures/worker-exits/register.mjs", import.meta.url),
+);
 const PROMPT_EXIT_MS = 3_000;
 
 type CliResult = {
@@ -142,6 +145,58 @@ describe("the built CLI as a child process", () => {
       expect(result.stdout).toContain("  de: 1\n");
       expect(result.stdout).toContain("  ru: 1\n");
       expect((await readAllTags(db.client)).N1["name:de"]).toBe("Lakeview");
+      expect(await readCheckpointRows(db.client)).toEqual([]);
+    },
+    PROCESS_TIMEOUT_MS + 10_000,
+  );
+
+  it(
+    "closes its worker pool and exits by itself with code 0 at --concurrency 2",
+    async () => {
+      reply = path =>
+        path === "/reverse" ? NO_DATA : { status: 404, body: { error: "unexpected request" } };
+      const result = await runCli([...cliArgs(), "--concurrency", "2"]);
+      expect(result.stderr).toBe("");
+      expect(result.signal).toBeNull();
+      expect(result.code).toBe(0);
+      expect(result.msFromLastOutputToExit).toBeLessThan(PROMPT_EXIT_MS);
+      expect(result.stdout).toContain("  de: 1\n");
+      expect(result.stdout).toContain("  ru: 1\n");
+      expect((await readAllTags(db.client)).N1["name:ru"]).toBe("Лейквью");
+      expect(await readCheckpointRows(db.client)).toEqual([]);
+    },
+    PROCESS_TIMEOUT_MS + 10_000,
+  );
+
+  it(
+    "uses no worker thread at --concurrency 1",
+    async () => {
+      reply = path =>
+        path === "/reverse" ? NO_DATA : { status: 404, body: { error: "unexpected request" } };
+      const result = await runCli([...cliArgs(), "--concurrency", "1"], ["--import", WORKER_EXITS]);
+      expect(result.stderr).toBe("");
+      expect(result.signal).toBeNull();
+      expect(result.code).toBe(0);
+      expect(result.stdout).toContain("  ru: 1\n");
+      expect((await readAllTags(db.client)).N1["name:ru"]).toBe("Лейквью");
+    },
+    PROCESS_TIMEOUT_MS + 10_000,
+  );
+
+  it(
+    "stops with code 1 when a worker fails, and still closes the pool",
+    async () => {
+      reply = path =>
+        path === "/reverse" ? NO_DATA : { status: 404, body: { error: "unexpected request" } };
+      const result = await runCli([...cliArgs(), "--concurrency", "4"], ["--import", WORKER_EXITS]);
+      expect(result.signal).toBeNull();
+      expect(result.code).toBe(1);
+      expect(result.msFromLastOutputToExit).toBeLessThan(PROMPT_EXIT_MS);
+      expect(result.stderr).toBe("Error: A transliteration worker failed: it exited with code 3\n");
+      expect(result.stdout).toBe("");
+      const tags = (await readAllTags(db.client)).N1;
+      expect(tags["name:de"]).toBeUndefined();
+      expect(tags["name:ru"]).toBeUndefined();
       expect(await readCheckpointRows(db.client)).toEqual([]);
     },
     PROCESS_TIMEOUT_MS + 10_000,

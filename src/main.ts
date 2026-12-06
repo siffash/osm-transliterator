@@ -8,6 +8,10 @@ import {
   type FeaturePosition,
   type PostgresAdapter,
 } from "./adapter/postgres";
+import {
+  createTransliterationPool,
+  type TransliterationPool,
+} from "./adapter/transliteration-pool";
 import { SUPPORTED_LANGUAGES } from "./core/language-resolver";
 import {
   createTransliterationEngine,
@@ -378,6 +382,7 @@ export const main = async (
     return;
   }
   let postgres: PostgresAdapter | undefined;
+  let pool: TransliterationPool | undefined;
   try {
     postgres = createPostgresAdapter({ dbUrl: options.dbUrl });
     postgres.pool.on("error", () => undefined);
@@ -388,7 +393,11 @@ export const main = async (
     const summary = await run(options, {
       nominatim,
       postgres,
-      getTransliterate: () => libraryTransliterateFunction,
+      getTransliterate: concurrency => {
+        if (concurrency <= 1) return libraryTransliterateFunction;
+        pool = createTransliterationPool({ concurrency });
+        return pool.transliterate;
+      },
       warn: line => io.stderr(`${line}\n`),
     });
     io.stdout(formatSummary(summary));
@@ -397,6 +406,7 @@ export const main = async (
     io.stderr(`Error: ${errorMessage(error)}\n`);
     io.setExitCode(1);
   } finally {
+    await pool?.close().catch(() => undefined);
     await postgres?.close().catch(() => undefined);
   }
 };
