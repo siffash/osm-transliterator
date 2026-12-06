@@ -60,7 +60,7 @@
   "dependencies": {
     "@baxvis/serbian-transliteration": "^1.0.0",
     "pg": "^8.23.1",
-    "transliterate-any-to-any": "^1.4.58"
+    "transliterate-any-to-any": "^1.4.60"
   },
   "devDependencies": {
     "@eslint/eslintrc": "^3.3.6",

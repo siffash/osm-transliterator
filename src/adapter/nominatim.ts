@@ -67,6 +67,28 @@ const describeError = (error: unknown): string =>
     ? `error code ${describeValue(error.code)}: ${describeValue(error.message)}`
     : `error ${JSON.stringify(error)}`;
 
+const describeThrown = (thrown: unknown, seen: Set<unknown> = new Set()): string => {
+  if (!(thrown instanceof Error)) return String(thrown);
+  seen.add(thrown);
+  const message = thrown.message.trim();
+  const code = (thrown as { code?: unknown }).code;
+  const head = [
+    typeof code === "string" && code !== "" && !message.includes(code) ? code : "",
+    message,
+  ]
+    .filter(part => part !== "")
+    .join(": ");
+  const inner =
+    thrown instanceof AggregateError
+      ? thrown.errors.filter(error => !seen.has(error)).map(error => describeThrown(error, seen))
+      : [];
+  const text = [head, ...inner].filter(part => part !== "").join("; ") || thrown.name;
+  const { cause } = thrown;
+  return cause === undefined || cause === null || seen.has(cause)
+    ? text
+    : `${text} (cause: ${describeThrown(cause, seen)})`;
+};
+
 const readCountryCode = (value: unknown): string | undefined => {
   if (typeof value !== "string") return undefined;
   const code = value.trim().toLowerCase();
@@ -143,8 +165,7 @@ export const createNominatimAdapter = ({
           { cause: error },
         );
       }
-      const reason = error instanceof Error ? error.message : String(error);
-      throw new Error(`${label}: request failed: ${reason}`, { cause: error });
+      throw new Error(`${label}: request failed: ${describeThrown(error)}`, { cause: error });
     } finally {
       clearTimeout(timer);
     }

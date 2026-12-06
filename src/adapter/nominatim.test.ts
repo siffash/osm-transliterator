@@ -1,3 +1,5 @@
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { findChainDefaultLanguage } from "../core/boundary-index";
 import {
@@ -214,6 +216,70 @@ describe("timeout", () => {
       },
     });
     await expect(adapter.locate(1, 2)).rejects.toThrow(/\/reverse\?.*fetch failed/);
+  });
+});
+
+describe("the cause of a failed fetch", () => {
+  const failingWith = (thrown: unknown) =>
+    createNominatimAdapter({
+      nominatimUrl: BASE_URL,
+      findCountryBoundary: fakeCountries(),
+      fetch: async () => {
+        throw thrown;
+      },
+    });
+
+  it("names the cause of a failed fetch, with its code", async () => {
+    const socketError = Object.assign(new Error("other side closed"), { code: "UND_ERR_SOCKET" });
+    const adapter = failingWith(new TypeError("fetch failed", { cause: socketError }));
+    await expect(adapter.locate(1, 2)).rejects.toThrow(
+      /\/reverse\?.*: request failed: fetch failed \(cause: UND_ERR_SOCKET: other side closed\)$/,
+    );
+  });
+
+  it("names each error of an aggregate cause", async () => {
+    const refused = (address: string) =>
+      Object.assign(new Error(`connect ECONNREFUSED ${address}`), { code: "ECONNREFUSED" });
+    const aggregate = Object.assign(
+      new AggregateError([refused("::1:8080"), refused("127.0.0.1:8080")]),
+      { code: "ECONNREFUSED" },
+    );
+    const adapter = failingWith(new TypeError("fetch failed", { cause: aggregate }));
+    await expect(adapter.locate(1, 2)).rejects.toThrow(
+      "fetch failed (cause: ECONNREFUSED; connect ECONNREFUSED ::1:8080; connect ECONNREFUSED 127.0.0.1:8080)",
+    );
+  });
+
+  it("does not repeat a code the message already holds, and stops at a cause cycle", async () => {
+    const looped = Object.assign(new Error("connect ECONNRESET"), { code: "ECONNRESET" });
+    const outer = new TypeError("fetch failed", { cause: looped });
+    looped.cause = outer;
+    await expect(failingWith(outer).locate(1, 2)).rejects.toThrow(
+      /request failed: fetch failed \(cause: connect ECONNRESET\)$/,
+    );
+  });
+
+  it("keeps the thrown error as the cause, and handles a thrown non-error", async () => {
+    const thrown = new TypeError("fetch failed");
+    const error = await failingWith(thrown)
+      .locate(1, 2)
+      .catch((caught: unknown) => caught);
+    expect((error as Error).cause).toBe(thrown);
+    await expect(failingWith("boom").locate(1, 2)).rejects.toThrow(/request failed: boom$/);
+  });
+
+  it("names the real cause when nothing listens at the URL", async () => {
+    const server = createServer();
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    const adapter = createNominatimAdapter({
+      nominatimUrl: `http://127.0.0.1:${port}`,
+      findCountryBoundary: fakeCountries(),
+    });
+    await expect(adapter.locate(1, 2)).rejects.toThrow(
+      /request failed: fetch failed \(cause: .*ECONNREFUSED/,
+    );
   });
 });
 
