@@ -1,0 +1,41 @@
+import { describe, expect, it, vi } from "vitest";
+import { type CountryBoundary, createNominatimAdapter } from "./nominatim";
+
+const NOMINATIM_URL = process.env.NOMINATIM_URL;
+if (!NOMINATIM_URL) throw new Error("Set NOMINATIM_URL to the Task 10 Nominatim instance");
+
+const MONTREAL = { lat: 45.5017, lon: -73.5673 };
+const OPEN_WATER = { lat: 30, lon: -40 };
+const QUEBEC = "R61549";
+const CANADA = { id: "R1428125", defaultLanguage: "en" };
+
+const adapterWith = (countries: Record<string, CountryBoundary> = {}) => {
+  const findCountryBoundary = vi.fn(async (code: string) => countries[code]);
+  const adapter = createNominatimAdapter({ nominatimUrl: NOMINATIM_URL, findCountryBoundary });
+  return { adapter, findCountryBoundary };
+};
+
+describe("adapter/nominatim against the real instance", () => {
+  it("finds Quebec's boundary, with default_language fr, and country code ca for Montreal", async () => {
+    const { adapter } = adapterWith();
+    const location = await adapter.locate(MONTREAL.lat, MONTREAL.lon);
+    console.log("Montreal chain:", JSON.stringify(location.chain));
+    expect(location.chain).toContainEqual({ id: QUEBEC, defaultLanguage: "fr" });
+    expect(location.chain.every(item => /^[NWR]\d+$/.test(item.id))).toBe(true);
+    expect(location.countryCode).toBe("ca");
+  });
+
+  it("takes the country from findCountryBoundary, not from Nominatim", async () => {
+    const { adapter, findCountryBoundary } = adapterWith({ ca: CANADA });
+    const location = await adapter.locate(MONTREAL.lat, MONTREAL.lon);
+    expect(location.chain.at(-1)).toStrictEqual(CANADA);
+    expect(findCountryBoundary).toHaveBeenCalledTimes(1);
+    expect(findCountryBoundary).toHaveBeenCalledWith("ca");
+  });
+
+  it("gives no hierarchy for open water", async () => {
+    const { adapter, findCountryBoundary } = adapterWith({ ca: CANADA });
+    expect(await adapter.locate(OPEN_WATER.lat, OPEN_WATER.lon)).toStrictEqual({ chain: [] });
+    expect(findCountryBoundary).not.toHaveBeenCalled();
+  });
+});

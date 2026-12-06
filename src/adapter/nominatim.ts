@@ -1,0 +1,314 @@
+import type { BoundaryChainItem } from "../core/boundary-index";
+import type { FeatureLocation } from "../index";
+
+export type CountryBoundary = { id: string; defaultLanguage?: string };
+
+export type FindCountryBoundary = (
+  countryCode: string,
+) => Promise<CountryBoundary | undefined | null>;
+
+export type Fetch = (
+  url: string,
+  init: { signal: AbortSignal },
+) => Promise<Pick<Response, "status" | "text">>;
+
+export type NominatimAdapterOptions = {
+  nominatimUrl: string;
+  findCountryBoundary: FindCountryBoundary;
+  fetch?: Fetch;
+};
+
+export type NominatimAdapter = {
+  locate: (lat: number, lon: number) => Promise<FeatureLocation>;
+  ignoredEntryCounts: () => Record<string, number>;
+};
+
+export const REQUEST_TIMEOUT_MS = 60_000;
+
+const NO_DATA_ERROR = "Unable to geocode";
+const LOOKUP_BATCH_SIZE = 50;
+const EXCERPT_LENGTH = 300;
+
+const OSM_TYPE_LETTERS = new Map([
+  ["n", "N"],
+  ["node", "N"],
+  ["w", "W"],
+  ["way", "W"],
+  ["r", "R"],
+  ["relation", "R"],
+]);
+
+type Boundary = { id: string; level: number };
+
+type DetailsData = { boundaries: Boundary[]; ignoredKeys: string[]; countryCode?: string };
+
+type ReverseResult =
+  | { kind: "noData" }
+  | { kind: "place"; placeId: string }
+  | { kind: "country"; countryCode?: string };
+
+type Reply = { label: string; body: unknown };
+
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const isAbsent = (value: unknown): boolean => value === undefined || value === null || value === "";
+
+const excerpt = (text: string): string => {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > EXCERPT_LENGTH ? `${flat.slice(0, EXCERPT_LENGTH)}…` : flat;
+};
+
+const describeValue = (value: unknown): string =>
+  typeof value === "string" || typeof value === "number" ? String(value) : JSON.stringify(value);
+
+const describeError = (error: unknown): string =>
+  isObject(error)
+    ? `error code ${describeValue(error.code)}: ${describeValue(error.message)}`
+    : `error ${JSON.stringify(error)}`;
+
+const readCountryCode = (value: unknown): string | undefined => {
+  if (typeof value !== "string") return undefined;
+  const code = value.trim().toLowerCase();
+  return code === "" ? undefined : code;
+};
+
+const readAdminLevel = (value: unknown): number | undefined => {
+  if (typeof value === "number") return Number.isFinite(value) ? value : undefined;
+  if (typeof value === "string" && /^-?\d+(\.\d+)?$/.test(value.trim())) return Number(value);
+  return undefined;
+};
+
+const readOsmId = (value: unknown): string | undefined => {
+  if (typeof value === "number") {
+    return Number.isSafeInteger(value) && value > 0 ? String(value) : undefined;
+  }
+  if (typeof value === "string" && /^\d+$/.test(value.trim())) {
+    const id = Number(value.trim());
+    return Number.isSafeInteger(id) && id > 0 ? String(id) : undefined;
+  }
+  return undefined;
+};
+
+const chainId = (osmType: unknown, osmId: unknown): string | undefined => {
+  const letter =
+    typeof osmType === "string" ? OSM_TYPE_LETTERS.get(osmType.trim().toLowerCase()) : undefined;
+  const id = readOsmId(osmId);
+  return letter === undefined || id === undefined ? undefined : `${letter}${id}`;
+};
+
+const isSyntheticCountryResult = (body: Record<string, unknown>): boolean =>
+  isAbsent(body.place_id) &&
+  isAbsent(body.osm_type) &&
+  isAbsent(body.osm_id) &&
+  body.category === "place" &&
+  body.type === "country";
+
+export const createNominatimAdapter = ({
+  nominatimUrl,
+  findCountryBoundary,
+  fetch: fetchFn = fetch,
+}: NominatimAdapterOptions): NominatimAdapter => {
+  const baseUrl = nominatimUrl.replace(/\/+$/, "");
+  const detailsCache = new Map<string, DetailsData>();
+  const defaultLanguages = new Map<string, string | null>();
+  const countryBoundaries = new Map<string, BoundaryChainItem | null>();
+  const counts = new Map<string, number>();
+
+  const get = async (path: string, query: string): Promise<Reply> => {
+    const url = `${baseUrl}${path}?${query}`;
+    const label = `Nominatim GET ${url}`;
+    const controller = new AbortController();
+    let rejectOnTimeout: (error: Error) => void = () => {};
+    const timedOut = new Promise<never>((_, reject) => {
+      rejectOnTimeout = reject;
+    });
+    const timer = setTimeout(() => {
+      rejectOnTimeout(new Error("timed out"));
+      controller.abort();
+    }, REQUEST_TIMEOUT_MS);
+    let status: number;
+    let text: string;
+    try {
+      const exchange = (async () => {
+        const response = await fetchFn(url, { signal: controller.signal });
+        return { status: response.status, text: await response.text() };
+      })();
+      exchange.catch(() => {});
+      ({ status, text } = await Promise.race([exchange, timedOut]));
+    } catch (error) {
+      if (controller.signal.aborted) {
+        throw new Error(
+          `${label}: no complete reply within ${REQUEST_TIMEOUT_MS / 1000} seconds (timed out)`,
+          { cause: error },
+        );
+      }
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new Error(`${label}: request failed: ${reason}`, { cause: error });
+    } finally {
+      clearTimeout(timer);
+    }
+    let body: unknown;
+    let isJson = true;
+    try {
+      body = JSON.parse(text);
+    } catch {
+      isJson = false;
+    }
+    if (status !== 200) {
+      const detail =
+        isJson && isObject(body) && "error" in body ? describeError(body.error) : excerpt(text);
+      throw new Error(`${label}: HTTP ${status}: ${detail}`);
+    }
+    if (!isJson) throw new Error(`${label}: the reply is not valid JSON: ${excerpt(text)}`);
+    return { label, body };
+  };
+
+  const reverse = async (lat: number, lon: number): Promise<ReverseResult> => {
+    const { label, body } = await get(
+      "/reverse",
+      `lat=${encodeURIComponent(String(lat))}&lon=${encodeURIComponent(String(lon))}&zoom=15&layer=address&format=jsonv2`,
+    );
+    if (!isObject(body)) throw new Error(`${label}: the reply is not a JSON object`);
+    if ("error" in body) {
+      if (body.error === NO_DATA_ERROR) return { kind: "noData" };
+      throw new Error(`${label}: ${describeError(body.error)}`);
+    }
+    if (
+      typeof body.place_id === "number" ||
+      (typeof body.place_id === "string" && body.place_id !== "")
+    ) {
+      return { kind: "place", placeId: String(body.place_id) };
+    }
+    if (isSyntheticCountryResult(body)) {
+      const address = isObject(body.address) ? body.address : {};
+      return { kind: "country", countryCode: readCountryCode(address.country_code) };
+    }
+    throw new Error(
+      `${label}: the reply has no place_id and is not the synthetic country result: ${excerpt(JSON.stringify(body))}`,
+    );
+  };
+
+  const readBoundaries = (label: string, address: unknown[]): Omit<DetailsData, "countryCode"> => {
+    const boundaries: Boundary[] = [];
+    const ignoredKeys: string[] = [];
+    address.forEach((entry, index) => {
+      if (!isObject(entry) || typeof entry.isaddress !== "boolean") {
+        throw new Error(`${label}: address entry ${index} has no boolean isaddress`);
+      }
+      if (!entry.isaddress) return;
+      if (entry.class !== "boundary" || entry.type !== "administrative") return;
+      const level = readAdminLevel(entry.admin_level);
+      if (isAbsent(entry.osm_id)) {
+        if (level !== 2) ignoredKeys.push(level === undefined ? "unknown" : String(level));
+        return;
+      }
+      if (level === undefined) {
+        ignoredKeys.push("unknown");
+        return;
+      }
+      const id = chainId(entry.osm_type, entry.osm_id);
+      if (id === undefined) {
+        throw new Error(
+          `${label}: address entry ${index} has an unusable osm_type ${JSON.stringify(entry.osm_type)} or osm_id ${JSON.stringify(entry.osm_id)}`,
+        );
+      }
+      boundaries.push({ id, level });
+    });
+    boundaries.sort((a, b) => b.level - a.level);
+    return { boundaries, ignoredKeys };
+  };
+
+  const details = async (placeId: string): Promise<DetailsData> => {
+    const cached = detailsCache.get(placeId);
+    if (cached) return cached;
+    const { label, body } = await get(
+      "/details",
+      `place_id=${encodeURIComponent(placeId)}&addressdetails=1&format=json`,
+    );
+    if (!isObject(body)) throw new Error(`${label}: the reply is not a JSON object`);
+    if ("error" in body) throw new Error(`${label}: ${describeError(body.error)}`);
+    if (!Array.isArray(body.address)) throw new Error(`${label}: the reply has no address list`);
+    const data: DetailsData = {
+      ...readBoundaries(label, body.address),
+      countryCode: readCountryCode(body.country_code),
+    };
+    detailsCache.set(placeId, data);
+    return data;
+  };
+
+  const countryBoundary = async (countryCode: string): Promise<BoundaryChainItem | null> => {
+    const cached = countryBoundaries.get(countryCode);
+    if (cached !== undefined) return cached;
+    const found = await findCountryBoundary(countryCode);
+    const item: BoundaryChainItem | null = found
+      ? found.defaultLanguage === undefined
+        ? { id: found.id }
+        : { id: found.id, defaultLanguage: found.defaultLanguage }
+      : null;
+    countryBoundaries.set(countryCode, item);
+    if (item) defaultLanguages.set(item.id, item.defaultLanguage ?? null);
+    return item;
+  };
+
+  const lookUpDefaultLanguages = async (ids: string[]): Promise<void> => {
+    const uncached = [...new Set(ids)].filter(id => !defaultLanguages.has(id));
+    for (let start = 0; start < uncached.length; start += LOOKUP_BATCH_SIZE) {
+      const batch = uncached.slice(start, start + LOOKUP_BATCH_SIZE);
+      const { label, body } = await get(
+        "/lookup",
+        `osm_ids=${batch.join(",")}&extratags=1&format=jsonv2`,
+      );
+      if (!Array.isArray(body)) {
+        throw new Error(
+          isObject(body) && "error" in body
+            ? `${label}: ${describeError(body.error)}`
+            : `${label}: the reply is not a JSON array`,
+        );
+      }
+      const wanted = new Set(batch);
+      const found = new Map<string, string | null>();
+      body.forEach((result, index) => {
+        const id = isObject(result) ? chainId(result.osm_type, result.osm_id) : undefined;
+        if (id === undefined) {
+          throw new Error(`${label}: result ${index} has no usable osm_type and osm_id`);
+        }
+        if (!wanted.has(id)) return;
+        const extratags = isObject(result) && isObject(result.extratags) ? result.extratags : {};
+        const value = extratags.default_language;
+        found.set(id, typeof value === "string" ? value : null);
+      });
+      for (const id of batch) defaultLanguages.set(id, found.get(id) ?? null);
+    }
+  };
+
+  const locate = async (lat: number, lon: number): Promise<FeatureLocation> => {
+    const reverseResult = await reverse(lat, lon);
+    if (reverseResult.kind === "noData") return { chain: [] };
+    const { boundaries, ignoredKeys, countryCode } =
+      reverseResult.kind === "place"
+        ? await details(reverseResult.placeId)
+        : { boundaries: [], ignoredKeys: [], countryCode: reverseResult.countryCode };
+    const countKeys = [...ignoredKeys];
+    const ids = boundaries.map(boundary => boundary.id);
+    if (!boundaries.some(boundary => boundary.level === 2)) {
+      const country = countryCode === undefined ? null : await countryBoundary(countryCode);
+      if (country) ids.push(country.id);
+      else countKeys.push("country");
+    }
+    await lookUpDefaultLanguages(ids);
+    for (const key of countKeys) counts.set(key, (counts.get(key) ?? 0) + 1);
+    const chain = ids.map(id => {
+      const defaultLanguage = defaultLanguages.get(id);
+      return defaultLanguage === null || defaultLanguage === undefined
+        ? { id }
+        : { id, defaultLanguage };
+    });
+    return countryCode === undefined ? { chain } : { chain, countryCode };
+  };
+
+  return {
+    locate,
+    ignoredEntryCounts: () => Object.fromEntries(counts),
+  };
+};
