@@ -1,6 +1,20 @@
 import os from "node:os";
 import { parseArgs } from "node:util";
+import { transliterate as libraryTransliterate } from "transliterate-any-to-any";
+import { createNominatimAdapter, type NominatimAdapter } from "./adapter/nominatim";
+import {
+  type CheckpointFlags,
+  createPostgresAdapter,
+  type FeaturePosition,
+  type PostgresAdapter,
+} from "./adapter/postgres";
 import { SUPPORTED_LANGUAGES } from "./core/language-resolver";
+import {
+  createTransliterationEngine,
+  type Transliterate,
+  type Warn,
+} from "./core/transliteration-engine";
+import { type Feature, type FeatureLocation, planFeature, type PipelineResult } from "./index";
 
 export type CliOptions = {
   dbUrl: string;
@@ -126,7 +140,216 @@ export const parseFlags = (args: readonly string[]): ParsedArgs => {
   return { help: false, options };
 };
 
-const errorMessage = (error: unknown) => (error instanceof Error ? error.message : String(error));
+export type RunOptions = Pick<
+  CliOptions,
+  "includePoi" | "targetLangs" | "prefixed" | "batchSize" | "concurrency"
+>;
+
+export type RunDeps = {
+  nominatim: Pick<NominatimAdapter, "locate" | "ignoredEntryCounts">;
+  postgres: Pick<
+    PostgresAdapter,
+    | "readFeatures"
+    | "write"
+    | "createCheckpointTable"
+    | "readCheckpoint"
+    | "saveCheckpoint"
+    | "deleteCheckpoint"
+  >;
+  getTransliterate: (concurrency: number) => Transliterate;
+  warn: Warn;
+};
+
+export type RunSkips = {
+  wholeFeature: number;
+  validation: number;
+  emptyResult: number;
+  transliterationError: number;
+};
+
+export type RunSummary = {
+  resumed: boolean;
+  totals: Record<string, number>;
+  skips: RunSkips;
+  transliterationErrorsByPair: Record<string, number>;
+  ignoredEntries: Record<string, number>;
+};
+
+export const CHECKPOINT_TABLE = "osm_transliterator_checkpoint";
+
+export const libraryTransliterateFunction: Transliterate = (texts, options) =>
+  libraryTransliterate(texts, options);
+
+const errorMessage = (error: unknown): string => {
+  if (error instanceof AggregateError && error.message.trim() === "" && error.errors.length > 0) {
+    return error.errors.map(errorMessage).join("; ");
+  }
+  if (error instanceof Error) {
+    if (error.message.trim() !== "") return error.message;
+    const code = (error as { code?: unknown }).code;
+    return typeof code === "string" && code !== "" ? code : error.name;
+  }
+  return String(error);
+};
+
+const checkpointFlagsOf = ({ includePoi, prefixed, targetLangs }: RunOptions): CheckpointFlags => ({
+  includePoi,
+  prefixed,
+  targetLangs: targetLangs ?? null,
+});
+
+const sameTargetLangs = (saved: unknown, current: readonly string[] | null): boolean =>
+  current === null
+    ? saved === null || saved === undefined
+    : Array.isArray(saved) &&
+      saved.length === current.length &&
+      saved.every((code, index) => code === current[index]);
+
+const sameFlags = (saved: CheckpointFlags, current: CheckpointFlags): boolean =>
+  saved.includePoi === current.includePoi &&
+  saved.prefixed === current.prefixed &&
+  sameTargetLangs(saved.targetLangs, current.targetLangs);
+
+const describeTargetLangs = (targetLangs: unknown): string => {
+  if (targetLangs === null || targetLangs === undefined) return "no --target-langs (all 52)";
+  return Array.isArray(targetLangs)
+    ? `--target-langs ${targetLangs.join(",")}`
+    : `--target-langs ${JSON.stringify(targetLangs)}`;
+};
+
+const describeFlags = ({ includePoi, prefixed, targetLangs }: CheckpointFlags): string =>
+  [
+    includePoi === true ? "--include-poi" : "no --include-poi",
+    describeTargetLangs(targetLangs),
+    prefixed === true ? "--prefixed" : "no --prefixed",
+  ].join(", ");
+
+const flagMismatchError = (
+  position: FeaturePosition,
+  saved: CheckpointFlags,
+  current: CheckpointFlags,
+): Error =>
+  new Error(
+    `The saved checkpoint in ${CHECKPOINT_TABLE} (at ${position.osmType}${position.osmId}) was made with different flags.\n` +
+      `  Saved:    ${describeFlags(saved)}\n` +
+      `  This run: ${describeFlags(current)}\n` +
+      `Either rerun with the original flags to resume, or delete the checkpoint row ` +
+      `(DELETE FROM ${CHECKPOINT_TABLE};) to start from the beginning.`,
+  );
+
+const featureError = ({ osmType, osmId }: Feature, error: unknown): Error =>
+  new Error(`${osmType}${osmId}: ${errorMessage(error)}`, { cause: error });
+
+const NO_LOCATION: FeatureLocation = { chain: [] };
+
+export const run = async (options: RunOptions, deps: RunDeps): Promise<RunSummary> => {
+  const { nominatim, postgres } = deps;
+  const flags = checkpointFlagsOf(options);
+  await postgres.createCheckpointTable();
+  const checkpoint = await postgres.readCheckpoint();
+  if (checkpoint && !sameFlags(checkpoint.flags, flags)) {
+    throw flagMismatchError(checkpoint.position, checkpoint.flags, flags);
+  }
+  const engine = createTransliterationEngine({
+    batchSize: options.batchSize,
+    transliterate: deps.getTransliterate(options.concurrency),
+    write: postgres.write,
+    warn: deps.warn,
+  });
+  const pipelineOptions = { prefixed: options.prefixed, targetLangs: options.targetLangs };
+  let processed = 0;
+  let wholeFeatureSkips = 0;
+  for await (const row of postgres.readFeatures({
+    includePoi: options.includePoi,
+    after: checkpoint?.position,
+  })) {
+    const feature: Feature = { osmType: row.osmType, osmId: row.osmId, tags: row.tags };
+    let plan: PipelineResult;
+    try {
+      const location =
+        row.lat === null || row.lon === null
+          ? NO_LOCATION
+          : await nominatim.locate(row.lat, row.lon);
+      plan = planFeature(feature, location, pipelineOptions);
+    } catch (error) {
+      throw featureError(feature, error);
+    }
+    if (plan.noPrimarySource) wholeFeatureSkips++;
+    await engine.addFeature(plan);
+    processed++;
+    if (processed % options.batchSize === 0) {
+      await engine.flushAll();
+      await postgres.saveCheckpoint({ osmType: feature.osmType, osmId: feature.osmId }, flags);
+    }
+  }
+  await engine.flushAll();
+  await postgres.deleteCheckpoint();
+  const skips = engine.getSkipCounts();
+  const totals: Record<string, number> = Object.fromEntries(
+    (options.targetLangs ?? SUPPORTED_LANGUAGES).map(language => [language, 0]),
+  );
+  for (const [language, count] of Object.entries(engine.getTotals())) {
+    totals[language] = (totals[language] ?? 0) + count;
+  }
+  return {
+    resumed: checkpoint !== undefined,
+    totals,
+    skips: {
+      wholeFeature: wholeFeatureSkips,
+      validation: skips.validation,
+      emptyResult: skips.emptyResult,
+      transliterationError: skips.transliterationError,
+    },
+    transliterationErrorsByPair: skips.transliterationErrorsByPair,
+    ignoredEntries: nominatim.ignoredEntryCounts(),
+  };
+};
+
+const ignoredKeyRank = (key: string): [number, number] => {
+  if (key === "country") return [2, 0];
+  if (key === "unknown") return [1, 0];
+  const level = Number(key);
+  return Number.isFinite(level) ? [0, level] : [1, 0];
+};
+
+const compareIgnoredKeys = (a: string, b: string): number => {
+  const [groupA, levelA] = ignoredKeyRank(a);
+  const [groupB, levelB] = ignoredKeyRank(b);
+  return groupA - groupB || levelA - levelB || a.localeCompare(b);
+};
+
+export const RESUMED_NOTE =
+  "Resumed run: the counts below cover only the work done since the resume " +
+  "(the counters are not saved in the checkpoint).";
+
+export const formatSummary = (summary: RunSummary): string => {
+  const lines: string[] = [];
+  if (summary.resumed) lines.push(RESUMED_NOTE);
+  lines.push("Names filled per language:");
+  const languages = Object.keys(summary.totals).sort();
+  if (languages.length === 0) lines.push("  (none)");
+  for (const language of languages) lines.push(`  ${language}: ${summary.totals[language]}`);
+  lines.push(
+    "Skips:",
+    `  failed validation: ${summary.skips.validation}`,
+    `  no usable source (whole feature): ${summary.skips.wholeFeature}`,
+    `  empty transliteration result: ${summary.skips.emptyResult}`,
+    `  transliteration error: ${summary.skips.transliterationError}`,
+  );
+  const pairs = Object.keys(summary.transliterationErrorsByPair).sort();
+  if (pairs.length > 0) {
+    lines.push("Transliteration errors per language pair:");
+    for (const pair of pairs) lines.push(`  ${pair}: ${summary.transliterationErrorsByPair[pair]}`);
+  }
+  const ignored = Object.keys(summary.ignoredEntries).sort(compareIgnoredKeys);
+  if (ignored.length > 0) {
+    lines.push(
+      "Ignored boundary entries per admin_level, and features without a country boundary " +
+        `(under country): ${ignored.map(key => `${key}: ${summary.ignoredEntries[key]}`).join(", ")}`,
+    );
+  }
+  return `${lines.join("\n")}\n`;
+};
 
 const processIo: MainIo = {
   stdout: text => process.stdout.write(text),
@@ -140,6 +363,7 @@ export const main = async (
   args: readonly string[] = process.argv.slice(2),
   io: MainIo = processIo,
 ): Promise<void> => {
+  let options: CliOptions;
   try {
     const parsed = parseFlags(args);
     if (parsed.help) {
@@ -147,9 +371,32 @@ export const main = async (
       io.setExitCode(0);
       return;
     }
-    io.setExitCode(0);
+    options = parsed.options;
   } catch (error) {
     io.stderr(`Error: ${errorMessage(error)}\nRun with --help to see the usage.\n`);
     io.setExitCode(1);
+    return;
+  }
+  let postgres: PostgresAdapter | undefined;
+  try {
+    postgres = createPostgresAdapter({ dbUrl: options.dbUrl });
+    postgres.pool.on("error", () => undefined);
+    const nominatim = createNominatimAdapter({
+      nominatimUrl: options.nominatimUrl,
+      findCountryBoundary: postgres.findCountryBoundary,
+    });
+    const summary = await run(options, {
+      nominatim,
+      postgres,
+      getTransliterate: () => libraryTransliterateFunction,
+      warn: line => io.stderr(`${line}\n`),
+    });
+    io.stdout(formatSummary(summary));
+    io.setExitCode(0);
+  } catch (error) {
+    io.stderr(`Error: ${errorMessage(error)}\n`);
+    io.setExitCode(1);
+  } finally {
+    await postgres?.close().catch(() => undefined);
   }
 };

@@ -4,10 +4,13 @@ import { SUPPORTED_LANGUAGES } from "./core/language-resolver";
 import {
   type CliOptions,
   DEFAULT_BATCH_SIZE,
+  formatSummary,
   main,
   type MainIo,
   normalizeTargetLangs,
   parseFlags,
+  RESUMED_NOTE,
+  type RunSummary,
   USAGE,
 } from "./main";
 
@@ -286,10 +289,82 @@ describe("--help", () => {
 });
 
 describe("a valid command line", () => {
-  it("prints no error and leaves the exit code at 0", async () => {
-    const result = await runMain([...REQUIRED, "--target-langs", "fr,de"]);
-    expect(result.stderr).toBe("");
-    expect(result.exitCodes).toEqual([0]);
+  it("goes on to the run: an unreachable database is an error on stderr and exit code 1", async () => {
+    const result = await runMain([
+      "--db-url",
+      "postgresql://127.0.0.1:1/osm",
+      "--nominatim-url",
+      "http://127.0.0.1:1",
+      "--target-langs",
+      "fr,de",
+    ]);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toMatch(/^Error: \S.*ECONNREFUSED/);
+    expect(result.stderr).not.toContain("--help");
+    expect(result.stderr).not.toMatch(/^\s+at /m);
+    expect(result.exitCodes).toEqual([1]);
+  });
+});
+
+const summaryOf = (extra: Partial<RunSummary> = {}): RunSummary => ({
+  resumed: false,
+  totals: { fr: 12, de: 3, sr: 0 },
+  skips: { wholeFeature: 4, validation: 1, emptyResult: 2, transliterationError: 0 },
+  transliterationErrorsByPair: {},
+  ignoredEntries: {},
+  ...extra,
+});
+
+describe("formatSummary", () => {
+  it("lists the totals per language and the four skip counts", () => {
+    expect(formatSummary(summaryOf())).toBe(
+      [
+        "Names filled per language:",
+        "  de: 3",
+        "  fr: 12",
+        "  sr: 0",
+        "Skips:",
+        "  failed validation: 1",
+        "  no usable source (whole feature): 4",
+        "  empty transliteration result: 2",
+        "  transliteration error: 0",
+        "",
+      ].join("\n"),
+    );
+  });
+
+  it("says so when nothing was filled", () => {
+    expect(formatSummary(summaryOf({ totals: {} }))).toContain(
+      "Names filled per language:\n  (none)\nSkips:",
+    );
+  });
+
+  it("lists the transliteration errors per language pair only when there are any", () => {
+    const text = formatSummary(
+      summaryOf({
+        skips: { wholeFeature: 0, validation: 0, emptyResult: 0, transliterationError: 3 },
+        transliterationErrorsByPair: { "ru->lt": 1, "en->fr": 2 },
+      }),
+    );
+    expect(text).toContain(
+      "  transliteration error: 3\nTransliteration errors per language pair:\n  en->fr: 2\n  ru->lt: 1\n",
+    );
+    expect(formatSummary(summaryOf())).not.toContain("per language pair");
+  });
+
+  it("prints one line of ignored boundary entries, levels in order, then unknown and country", () => {
+    const text = formatSummary(
+      summaryOf({ ignoredEntries: { country: 3, unknown: 1, "10": 4, "6": 2 } }),
+    );
+    const lines = text.split("\n").filter(line => line.includes("admin_level"));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/: 6: 2, 10: 4, unknown: 1, country: 3$/);
+    expect(formatSummary(summaryOf())).not.toContain("admin_level");
+  });
+
+  it("puts the resume note at the top of a resumed run only", () => {
+    expect(formatSummary(summaryOf({ resumed: true })).split("\n")[0]).toBe(RESUMED_NOTE);
+    expect(formatSummary(summaryOf())).not.toContain(RESUMED_NOTE);
   });
 });
 
