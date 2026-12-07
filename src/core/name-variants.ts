@@ -29,12 +29,15 @@ export const collectVariantCandidates = (
     .map(([key, value]) => ({ key, value }));
 };
 
+export const compareKeys = (a: VariantCandidate, b: VariantCandidate): number =>
+  a.key < b.key ? -1 : a.key > b.key ? 1 : 0;
+
 const narrow = <T>(items: T[], keep: (item: T) => boolean): T[] => {
   const kept = items.filter(keep);
   return kept.length > 0 ? kept : items;
 };
 
-export const tieBreak = <T extends VariantCandidate>(
+const tieBreak = <T extends VariantCandidate>(
   feature: TaggedFeature,
   baseLangCode: string,
   candidates: T[],
@@ -52,7 +55,7 @@ export const tieBreak = <T extends VariantCandidate>(
     if (remaining.length <= 1) break;
     remaining = narrow(remaining, step);
   }
-  return [...remaining].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))[0];
+  return [...remaining].sort(compareKeys)[0];
 };
 
 export const resolveLanguageVariant = (
@@ -86,7 +89,6 @@ export const findSerbianVariant = (
 
   if (extraCandidate === undefined) return undefined;
   const extra = normalizeText(extraCandidate);
-  if (extra === "") return undefined;
   if (validateLanguage("sr", extra)) return { latin: extra };
   const latin = convertSerbian(extra);
   return latin === undefined ? undefined : { latin, cyrillic: extra };

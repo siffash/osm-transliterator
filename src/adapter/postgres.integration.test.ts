@@ -166,8 +166,20 @@ const shuffled = <T>(items: T[]): T[] =>
     .sort((a, b) => a.key - b.key)
     .map(({ item }) => item);
 
+const collect = async (
+  rows: AsyncIterable<FeatureRow>,
+  limit = Number.POSITIVE_INFINITY,
+): Promise<FeatureRow[]> => {
+  const collected: FeatureRow[] = [];
+  for await (const row of rows) {
+    collected.push(row);
+    if (collected.length === limit) break;
+  }
+  return collected;
+};
+
 const readAll = (adapter: PostgresAdapter, includePoi: boolean): Promise<FeatureRow[]> =>
-  adapter.readPage({ includePoi, limit: 10_000 });
+  collect(adapter.readFeatures({ includePoi }));
 
 beforeAll(async () => {
   admin = new pg.Client({ database: "postgres" });
@@ -271,26 +283,27 @@ describe("adapter/postgres read query", () => {
     it("resumes right after a checkpoint position, not from the start", async () => {
       const expected = [...IN_SCOPE].sort(compareRows);
       const index = expected.findIndex(row => idOf(row) === "R31");
-      const rows = await db.adapter.readPage({
-        includePoi: false,
-        after: { osmType: "R", osmId: 31 },
-        limit: 10_000,
-      });
+      const rows = await collect(
+        db.adapter.readFeatures({ includePoi: false, after: { osmType: "R", osmId: 31 } }),
+      );
       expect(rows.map(idOf)).toEqual(expected.slice(index + 1).map(idOf));
     });
 
     it("resumes after a position that is not itself in scope", async () => {
-      const rows = await db.adapter.readPage({
-        includePoi: false,
-        after: { osmType: "N", osmId: 50 },
-        limit: 10_000,
-      });
-      expect(rows[0] && idOf(rows[0])).toBe("N100");
+      const rows = await collect(
+        db.adapter.readFeatures({ includePoi: false, after: { osmType: "N", osmId: 50 } }),
+        1,
+      );
+      expect(rows.map(idOf)).toEqual(["N100"]);
     });
 
     it("limits each page to the page size", async () => {
-      const rows = await db.adapter.readPage({ includePoi: false, limit: 3 });
-      expect(rows.map(idOf)).toEqual(withoutPoi.slice(0, 3).map(idOf));
+      const { rows } = await db.client.query<{ osm_type: OsmType; osm_id: string }>(
+        buildPageQuery({ includePoi: false, limit: 3 }),
+      );
+      expect(rows.map(row => idOf({ osmType: row.osm_type, osmId: Number(row.osm_id) }))).toEqual(
+        withoutPoi.slice(0, 3).map(idOf),
+      );
     });
 
     it("reads everything in pages, in the same order as one big page", async () => {
@@ -365,11 +378,14 @@ describe("adapter/postgres read query", () => {
       );
       expect(rows).toEqual([{ valid: false, is_null: false }]);
 
-      const page = await db.adapter.readPage({
-        includePoi: false,
-        after: { osmType: "W", osmId: 201 },
-        limit: 4,
-      });
+      const page = await collect(
+        db.adapter.readFeatures({
+          includePoi: false,
+          after: { osmType: "W", osmId: 201 },
+          pageSize: 4,
+        }),
+        4,
+      );
       expect(page.map(idOf)).toEqual(["W202", "W204", "W205", "W206"]);
       expect(page[2]).toMatchObject({ lat: null, lon: null });
       for (const neighbour of [page[0], page[3]]) {

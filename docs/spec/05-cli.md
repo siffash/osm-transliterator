@@ -16,7 +16,7 @@ A single command, no subcommands:
 **`--target-langs`**: base codes separated by commas, e.g. `fr,de,sr`.
 
 - Normalize before doing anything else with it: trim and lower-case each item, drop repeated codes, sort alphabetically.
-- An empty list, or any item that isn't one of the 52 (including a code with a suffix, such as `sr-Cyrl`), is a startup error that names the offending item(s). The tool stops before touching the database.
+- An empty list, an empty item (`fr,,de`, or a comma at either end), or any item that isn't one of the 52 (including a code with a suffix, such as `sr-Cyrl`), is a startup error that names the offending item(s); for an empty item it quotes the whole list. The tool stops before touching the database.
 - Only the normalized list is used afterwards, and it is what the checkpoint stores and compares.
 - A list that names all 52 counts as not giving the flag at all (both mean "all 52").
 
@@ -30,7 +30,7 @@ A single command, no subcommands:
 **End-of-run summary** (stdout):
 
 - **Names filled per language.** Each total is the sum of the actual affected-row counts of that language's statements, not the number of entries queued or attempted.
-  - This includes `sr` (from `name:sr` / `name:sr-Latn:x-translit`), copy-backs, and as-is copies, each under its own language and added to that language's fills.
+  - This includes `sr` (from `name:sr` / `name:sr-Latn:x-translit`) and copy-backs, each under its own language and added to that language's fills.
   - The `name:sr-Cyrl` backup counts for nothing: it preserves a value, it doesn't fill a language.
   - Every statement writes one key, so each statement's count goes to one language at most (a bucket's `toLanguage`, a direct-write group's `countsFor`).
 - **Skips per reason**: failed validation; no usable source (whole-feature skip: such a feature gets no write at all, Section 3.3); empty transliteration result (the call worked but gave nothing to write, Section 3.3); transliteration error (the text's own `transliterate()` call failed, Section 3.3). Transliteration errors are also listed per language pair, only if there are any.

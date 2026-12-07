@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 export const FIXTURE_NAMES = [
   "aoraki",
   "copies",
+  "en-accented-only",
   "fr-fr-and-fr-ca",
   "hr-mixed",
   "hu-sr-cyrillic",

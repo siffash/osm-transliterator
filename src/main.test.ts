@@ -104,6 +104,15 @@ describe("--target-langs", () => {
     expect(parseError([...REQUIRED, `--target-langs=${value}`])).toMatch(/--target-langs.*empty/);
   });
 
+  it.each(["fr,,de", "fr,", ",fr", "fr, ,de"])(
+    "fails on an empty item in %j, quoting the list",
+    value => {
+      expect(parseError([...REQUIRED, `--target-langs=${value}`])).toContain(
+        `--target-langs ${JSON.stringify(value)} has an empty item`,
+      );
+    },
+  );
+
   it("means all 52 when left out", () => {
     expect(SUPPORTED_LANGUAGES).toHaveLength(52);
     expect(new Set(SUPPORTED_LANGUAGES).size).toBe(52);
@@ -206,6 +215,11 @@ describe("startup errors", () => {
     ["--target-langs xx", [...REQUIRED, "--target-langs", "xx"], "xx"],
     ["--target-langs sr-Cyrl", [...REQUIRED, "--target-langs", "sr-Cyrl"], "sr-Cyrl"],
     ["an empty --target-langs", [...REQUIRED, "--target-langs="], "--target-langs"],
+    [
+      "an empty item in --target-langs",
+      [...REQUIRED, "--target-langs", "fr,,de"],
+      "has an empty item",
+    ],
     ["no --db-url", ["--nominatim-url", "http://localhost:8080"], "--db-url"],
     ["no --nominatim-url", ["--db-url", "postgres://localhost/osm"], "--nominatim-url"],
     ["a blank --db-url", ["--db-url=", "--nominatim-url", "http://localhost:8080"], "--db-url"],

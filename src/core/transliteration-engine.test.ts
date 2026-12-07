@@ -1,10 +1,11 @@
 import { transliterate as libraryTransliterate, validateLanguage } from "transliterate-any-to-any";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import { FIXTURE_NAMES, loadFixture } from "../../test/fixtures";
 import { findChainDefaultLanguage } from "./boundary-index";
 import { analyzeGaps, type DirectWrite, type Fill, type OsmType } from "./gap-analyzer";
 import { resolveSourceLanguage } from "./language-resolver";
 import {
+  type BucketTarget,
   createTransliterationEngine,
   type FeaturePlan,
   type Transliterate,
@@ -202,35 +203,6 @@ describe("buckets", () => {
     await t.engine.addFeature(plan([fill(1, "hr", "ru", "Zagreb"), fill(1, "hr", "de", "Zagreb")]));
     await t.engine.addFeature(plan([fill(2, "hr", "ru", "Split"), fill(2, "pl", "ru", "Kraków")]));
     await t.engine.addFeature(plan([fill(3, "hr", "de", "Rijeka")]));
-    expect(t.engine.getPendingBuckets()).toEqual([
-      {
-        fromLanguage: "hr",
-        toLanguage: "ru",
-        key: "name:ru",
-        texts: ["Zagreb", "Split"],
-        targets: [
-          { osmType: "N", osmId: 1 },
-          { osmType: "N", osmId: 2 },
-        ],
-      },
-      {
-        fromLanguage: "hr",
-        toLanguage: "de",
-        key: "name:de",
-        texts: ["Zagreb", "Rijeka"],
-        targets: [
-          { osmType: "N", osmId: 1 },
-          { osmType: "N", osmId: 3 },
-        ],
-      },
-      {
-        fromLanguage: "pl",
-        toLanguage: "ru",
-        key: "name:ru",
-        texts: ["Kraków"],
-        targets: [{ osmType: "N", osmId: 2 }],
-      },
-    ]);
     expect(t.transliterate).not.toHaveBeenCalled();
     await t.engine.flushAll();
     expect(t.calls).toEqual([
@@ -238,7 +210,13 @@ describe("buckets", () => {
       { texts: ["Zagreb", "Rijeka"], options: { from: "hr", to: "de", spelling: "established" } },
       { texts: ["Kraków"], options: { from: "pl", to: "ru", spelling: "established" } },
     ]);
-    expect(t.engine.getPendingBuckets()).toEqual([]);
+    expect(t.writes.map(batch => [batch.key, idsOf(batch)])).toEqual([
+      ["name:ru", [1, 2]],
+      ["name:de", [1, 3]],
+      ["name:ru", [2]],
+    ]);
+    await t.engine.flushAll();
+    expect(t.transliterate).toHaveBeenCalledTimes(3);
   });
 
   it("flushes a bucket by itself the instant it reaches the batch size", async () => {
@@ -260,8 +238,10 @@ describe("buckets", () => {
         ],
       },
     ]);
-    expect(t.engine.getPendingBuckets().map(b => [b.fromLanguage, b.toLanguage])).toEqual([
-      ["hr", "de"],
+    await t.engine.flushAll();
+    expect(t.calls.map(call => [call.options.from, call.options.to, call.texts])).toEqual([
+      ["hr", "ru", ["Zagreb", "Split"]],
+      ["hr", "de", ["Zagreb"]],
     ]);
   });
 
@@ -298,9 +278,8 @@ describe("buckets", () => {
       { key: "name:sr", guarded: false },
     ]);
     expect(t.completed).toHaveLength(6);
-    expect(t.engine.getPendingBuckets()).toEqual([]);
-    expect(t.engine.getPendingDirectWrites()).toEqual([]);
     await t.engine.flushAll();
+    expect(t.transliterate).toHaveBeenCalledTimes(3);
     expect(t.write).toHaveBeenCalledTimes(6);
   });
 
@@ -336,12 +315,9 @@ describe("buckets", () => {
   });
 
   it("stores bucket targets as { osmType, osmId } only, and writes entries without a language", async () => {
+    expectTypeOf<BucketTarget>().toEqualTypeOf<{ osmType: OsmType; osmId: number }>();
     const t = setup();
     await t.engine.addFeature(plan([fill(1, "hr", "ru", "Zagreb", "name:ru", "W")]));
-    const [bucket] = t.engine.getPendingBuckets();
-    expect(bucket.targets.map(target => Object.keys(target).sort())).toEqual([
-      ["osmId", "osmType"],
-    ]);
     await t.engine.flushAll();
     expect(t.writes[0].entries).toEqual([{ osmType: "W", osmId: 1, value: "Zagreb@ru" }]);
     expect(Object.keys(t.writes[0].entries[0]).sort()).toEqual(["osmId", "osmType", "value"]);
@@ -352,16 +328,6 @@ describe("buckets", () => {
     await t.engine.addFeature(
       plan([fill(1, "en", "de", "Lakeview"), fill(1, "ru", "bg", "Москва")]),
     );
-    expect(
-      t.engine.getPendingBuckets().map(({ fromLanguage, toLanguage, texts }) => ({
-        fromLanguage,
-        toLanguage,
-        texts,
-      })),
-    ).toEqual([
-      { fromLanguage: "en", toLanguage: "de", texts: ["Lakeview"] },
-      { fromLanguage: "ru", toLanguage: "bg", texts: ["Москва"] },
-    ]);
     await t.engine.flushAll();
     expect(t.calls.map(({ texts, options }) => [texts, options.from, options.to])).toEqual([
       [["Lakeview"], "en", "de"],
@@ -373,10 +339,6 @@ describe("buckets", () => {
     const t = setup();
     await t.engine.addFeature(plan([fill(1, "hr", "sr", "Zagreb", "name:sr")]));
     await t.engine.addFeature(plan([fill(2, "hr", "sr", "Split", "name:sr")]));
-    expect(t.engine.getPendingDirectWrites()).toEqual([]);
-    expect(t.engine.getPendingBuckets().map(b => [b.fromLanguage, b.toLanguage, b.key])).toEqual([
-      ["hr", "sr", "name:sr"],
-    ]);
     await t.engine.flushAll();
     expect(t.calls).toEqual([
       { texts: ["Zagreb", "Split"], options: { from: "hr", to: "sr", spelling: "established" } },
@@ -413,9 +375,6 @@ describe("validation at hand-in", () => {
       ["hr", "Zagreb"],
     ]);
     expect(t.engine.getSkipCounts().validation).toBe(2);
-    expect(t.engine.getPendingBuckets().map(b => [b.fromLanguage, b.toLanguage])).toEqual([
-      ["hr", "de"],
-    ]);
     await t.engine.flushAll();
     expect(validateSpy).toHaveBeenCalledTimes(3);
     expect(t.calls.map(call => [call.options.from, call.options.to])).toEqual([["hr", "de"]]);
@@ -463,6 +422,26 @@ describe("result checks", () => {
     expect(t.warnings).toEqual([]);
   });
 
+  it.each([
+    ["an undefined", undefined],
+    ["a null", null],
+  ] as const)(
+    "drops and counts %s result in a batch reply as an empty result",
+    async (_, blank) => {
+      const t = setup({
+        transliterate: async (texts, options) =>
+          texts.map(text => (text === "Split" ? blank : tag(text, options))) as string[],
+      });
+      for (const [index, name] of ["Zagreb", "Split", "Rijeka"].entries()) {
+        await t.engine.addFeature(plan([fill(index + 1, "hr", "ru", name)]));
+      }
+      await t.engine.flushAll();
+      expect(idsOf(t.writes[0])).toEqual([1, 3]);
+      expect(t.engine.getSkipCounts()).toMatchObject({ emptyResult: 1, transliterationError: 0 });
+      expect(t.warnings).toEqual([]);
+    },
+  );
+
   it("makes no write for a bucket whose results are all blank", async () => {
     const t = setup({
       transliterate: async (texts, options) =>
@@ -493,6 +472,11 @@ describe("result checks", () => {
       "returns more results",
       async texts => [...texts, "x"].map(() => "BAD"),
       "returned 4 results for 3 texts",
+    ],
+    [
+      "returns no list",
+      async texts => texts.join("|") as unknown as string[],
+      "returned no list of results for 3 texts",
     ],
   ];
 
@@ -553,6 +537,11 @@ describe("result checks", () => {
     ],
     ["returns no result", () => [], "returned 0 results for 1 text"],
     ["returns two results", text => [text, text], "returned 2 results for 1 text"],
+    [
+      "returns no list",
+      text => text as unknown as string[],
+      "returned no list of results for 1 text",
+    ],
   ];
 
   it.each(singleFailures)(
@@ -611,20 +600,28 @@ describe("result checks", () => {
     expect(t.warnings[1]).toContain("too long");
   });
 
-  it("counts a blank single-text result as an empty result, not a transliteration error", async () => {
-    const t = setup({
-      transliterate: async (texts, options) => {
-        if (texts.length > 1) throw new Error("batch failed");
-        return texts[0] === "Split" ? ["   "] : [tag(texts[0], options)];
-      },
-    });
-    for (const [index, name] of ["Zagreb", "Split", "Rijeka"].entries()) {
-      await t.engine.addFeature(plan([fill(index + 1, "hr", "ru", name)]));
-    }
-    await t.engine.flushAll();
-    expect(idsOf(t.writes[0])).toEqual([1, 3]);
-    expect(t.engine.getSkipCounts()).toMatchObject({ emptyResult: 1, transliterationError: 0 });
-  });
+  it.each([
+    ["a whitespace-only", "   "],
+    ["an undefined", undefined],
+    ["a null", null],
+  ] as const)(
+    "counts %s single-text result as an empty result, not a transliteration error",
+    async (_, blank) => {
+      const t = setup({
+        transliterate: async (texts, options) => {
+          if (texts.length > 1) throw new Error("batch failed");
+          return (texts[0] === "Split" ? [blank] : [tag(texts[0], options)]) as string[];
+        },
+      });
+      for (const [index, name] of ["Zagreb", "Split", "Rijeka"].entries()) {
+        await t.engine.addFeature(plan([fill(index + 1, "hr", "ru", name)]));
+      }
+      await t.engine.flushAll();
+      expect(idsOf(t.writes[0])).toEqual([1, 3]);
+      expect(t.engine.getSkipCounts()).toMatchObject({ emptyResult: 1, transliterationError: 0 });
+      expect(t.warnings).toHaveLength(1);
+    },
+  );
 
   it("skips every text of a pair that always fails, and caps its reports at 10 lines plus a last one", async () => {
     const t = setup({
@@ -716,12 +713,11 @@ describe("TransliteratorUnavailableError", () => {
 });
 
 describe("direct-write queue", () => {
-  it("flushes Serbian values, copy-backs and as-is copies at the batch size without transliterating", async () => {
+  it("flushes Serbian values and copy-backs at the batch size without transliterating", async () => {
     const t = setup({ batchSize: 4 });
     await t.engine.addFeature(plan([], serbianPair(1)));
     await t.engine.addFeature(plan([], [direct(2, "name:hr", "Zagreb", true, "hr")]));
     expect(t.write).not.toHaveBeenCalled();
-    expect(t.engine.getPendingDirectWrites()).toHaveLength(3);
     await t.engine.addFeature(plan([], [direct(3, "name:en", "Lakeview", true, "en")]));
     expect(keysOf(t.writes)).toEqual([
       { key: "name:sr-Cyrl", guarded: true },
@@ -736,7 +732,8 @@ describe("direct-write queue", () => {
       [{ osmType: "N", osmId: 1, value: "Gračac" }],
     ]);
     expect(t.transliterate).not.toHaveBeenCalled();
-    expect(t.engine.getPendingDirectWrites()).toEqual([]);
+    await t.engine.flushAll();
+    expect(t.write).toHaveBeenCalledTimes(4);
   });
 
   it("passes each entry's own guard flag through; planned direct writes are unguarded only for name:sr", async () => {
@@ -885,7 +882,6 @@ describe("write order", () => {
       { key: "name:sr-Cyrl", guarded: true },
       { key: "name:sr", guarded: false },
     ]);
-    expect(t.engine.getPendingDirectWrites()).toEqual([]);
     await t.engine.flushAll();
     expect(t.write).toHaveBeenCalledTimes(3);
   });

@@ -10,7 +10,7 @@ export type WorkerRequest = { id: number; texts: string[]; options: Transliterat
 export type WorkerResponse =
   { id: number; ok: true; results: unknown } | { id: number; ok: false; message: string };
 
-export const WORKER_FILE = "transliteration-worker.mjs";
+const WORKER_FILE = "transliteration-worker.mjs";
 
 const WORKER_FAILED = "A transliteration worker failed";
 

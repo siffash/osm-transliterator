@@ -10,7 +10,7 @@ Spec: [3 Algorithm](../spec/03-algorithm.md), [6 Architecture](../spec/06-archit
 - [ ] For every later import into the same database (a fresh extract, a changed `import/features.lua`): first delete the checkpoint with `DROP TABLE IF EXISTS osm_transliterator_checkpoint;` (the tool recreates the table when it needs it; Section 3).
 - [ ] Separately, stand up a self-hosted Nominatim instance from the same `quebec-latest.osm.pbf`, built with the `extratags` import style (Section 6). Before writing any code against it, confirm that `default_language` survives: `/lookup?osm_ids=R<Quebec's relation ID>&extratags=1&format=jsonv2`. Keep the instance frozen: don't set up Nominatim's replication updates, and don't re-import it while a run of the tool is unfinished, resumes included (Section 3, "Frozen inputs").
 - [ ] Confirm that Montreal and its containing boundaries are present in both places: as rows in `features`, and in Nominatim (a `/reverse` call at Montreal's coordinates returns a result).
-- [ ] Record the exact versions in a new file, `TESTED_WITH.md` at the repository root (Section 6), one line per tool:
+- [ ] Record the exact versions in a new file, `docs/tested-with.md` (Section 6), one line per tool:
   - Node.js: `node --version`;
   - `osm2pgsql --version`;
   - PostgreSQL: `psql -d <your-db-name> -c 'select version();'`;

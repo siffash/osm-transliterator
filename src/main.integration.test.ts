@@ -545,14 +545,23 @@ describe("run", () => {
 
   describe("a clean finish", () => {
     it("deletes the checkpoint; a second run scans everything and finds nothing new", async () => {
+      const tagOnly: SeedFeature = {
+        osmType: "N",
+        osmId: 7,
+        tags: { place: "village", "name:sr-Cyrl": "София" },
+        point: { lat: 7, lon: -7 },
+      };
       const features = [
         village(1, "Lakeview"),
         village(2, "Београд"),
         village(3, "Oakridge"),
         village(4, "Нови Сад", { "name:sr": "Нови Сад" }),
         village(5, "Riverside"),
+        village(6, "Maplewood"),
+        tagOnly,
       ];
-      const locations = { N2: SERBIA_SR, N4: SERBIA_SR };
+      const nowhere: FeatureLocation = { chain: [] };
+      const locations = { N2: SERBIA_SR, N4: SERBIA_SR, N6: nowhere, N7: nowhere };
       await seed(features);
       const options = runOptions({ targetLangs: ["de", "en", "lt", "ru", "sr"] });
 
@@ -566,6 +575,10 @@ describe("run", () => {
       expect(totalOf(first)).toBeGreaterThan(0);
       expect(await readCheckpointRows(db.client)).toEqual([]);
       const afterFirst = await readAllTags(db.client);
+      expect(afterFirst.N6["name:en"]).toBe("Maplewood");
+      expect(afterFirst.N6["name:lt"]).toBeDefined();
+      expect(afterFirst.N6["name:sr"]).toBeDefined();
+      expect(afterFirst.N7["name:ru"]).toBe("София");
 
       const writes: WriteBatch[] = [];
       const recording: PostgresAdapter = {
@@ -578,7 +591,7 @@ describe("run", () => {
       const nominatim = fakeNominatim(features, { locations });
       const second = await run(options, depsFor(recording, nominatim));
       expect(second.resumed).toBe(false);
-      expect(nominatim.calls).toEqual(["N1", "N2", "N3", "N4", "N5"]);
+      expect(nominatim.calls).toEqual(["N1", "N2", "N3", "N4", "N5", "N6", "N7"]);
       expect(writes).toEqual([]);
       expect(second.totals).toEqual({ de: 0, en: 0, lt: 0, ru: 0, sr: 0 });
       expect(await readAllTags(db.client)).toEqual(afterFirst);
@@ -598,7 +611,7 @@ describe("run", () => {
             boundary: "administrative",
             admin_level: "8",
             name: "Lakeview",
-            default_language: "en",
+            default_language: "fr",
           },
         },
       ];
@@ -615,10 +628,10 @@ describe("run", () => {
       for (const [, location] of planned) expect(location).toStrictEqual({ chain: [] });
 
       const tags = await readAllTags(db.client);
-      expect(tags.R5["name:lt"]).toBe("Leikviu");
+      expect(tags.R5["name:lt"]).toBe("Lakevjev");
       expect(tags.R5["name:de"]).toBe("Lakeview");
       expect(tags.N1["name:de"]).toBe("Lakeview");
-      expect(tags.N1["name:lt"]).toBeUndefined();
+      expect(tags.N1["name:lt"]).toBe("Leikviu");
     });
   });
 

@@ -27,7 +27,6 @@ export type Checkpoint = { position: FeaturePosition; flags: CheckpointFlags };
 
 export type PostgresAdapter = {
   pool: pg.Pool;
-  readPage: (options: PageQueryOptions) => Promise<FeatureRow[]>;
   readFeatures: (options: ReadFeaturesOptions) => AsyncGenerator<FeatureRow>;
   findCountryBoundary: (countryCode: string) => Promise<CountryBoundary | undefined>;
   write: Write;
@@ -38,7 +37,7 @@ export type PostgresAdapter = {
   close: () => Promise<void>;
 };
 
-export const DEFAULT_PAGE_SIZE = 1000;
+const DEFAULT_PAGE_SIZE = 1000;
 
 const DEFAULT_CLASS_KEYS = [
   "place",
@@ -271,7 +270,6 @@ export const createPostgresAdapter = ({ dbUrl }: PostgresAdapterOptions): Postgr
 
   return {
     pool,
-    readPage,
     readFeatures,
     findCountryBoundary,
     write,

@@ -12,7 +12,7 @@ Implementation spec, one file per section; this file holds the Terms and the ind
 - **Primary source**: Section 3.2's result. **Whole-feature skip**: Section 3.2 finds no primary source.
 - **Region**: defined in Section 3.
 - **Fill**: a value written through `transliterate()`. Its source text is queued in a `(fromLanguage, toLanguage)` bucket and transliterated when the bucket flushes.
-- **Direct write**: a value written without `transliterate()` (Serbian values, copy-backs, as-is copies). It is queued on the direct-write queue (Section 3.3).
+- **Direct write**: a value written without `transliterate()` (Serbian values, copy-backs). It is queued on the direct-write queue (Section 3.3).
 - **Guarded write**: skips any row that already has the key. **Unguarded**: overwrites. Only the plain `name:sr` write of Section 3.4 step 3 is unguarded.
 
 ## Sections

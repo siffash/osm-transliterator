@@ -1,6 +1,6 @@
 {
   "fixture": "russian-town",
-  "covers": "Section 3.5: Latin never comes from a tag. Region default_language=ru; name and name:ru Ярославль, Latin exonyms name:en Yaroslavl and name:de Jaroslawl; no name:fr, name:pl. Tier 1 attempt (a) → { language: 'ru', text: 'Ярославль', sourceKind: 'tag' }. Every missing Latin-script target is filled from ru, not from en or de: with spelling 'established', ru → fr gives Iaroslavl, → pl Jarosławl, → lt Jaroslavl, → cs Jaroslavl.",
+  "covers": "Section 3.5: Latin never comes from a tag. Region default_language=ru; name and name:ru Ярославль, Latin exonyms name:en Yaroslavl and name:de Jaroslawl; no name:fr, name:pl. Tier 1 attempt (a) → { language: 'ru', text: 'Ярославль' }. Every missing Latin-script target is filled from ru, not from en or de: with spelling 'established', ru → fr gives Iaroslavl, → pl Jarosławl, → lt Jaroslavl, → cs Jaroslavl.",
   "provenance": {
     "status": "constructed",
     "detail": "Hand-constructed for Task 2; not OSM data. Negative ids mark synthetic objects. Library results quoted here were checked with transliterate-any-to-any 1.4.58 and @baxvis/serbian-transliteration on 2026-12-05."

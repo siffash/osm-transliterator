@@ -2,7 +2,7 @@
 
 Spec: [3 Algorithm](../spec/03-algorithm.md), [6 Architecture](../spec/06-architecture.md), [7 Modules](../spec/07-modules.md), [7.1 Interfaces](../spec/07.1-interfaces.md)
 
-- [ ] Before writing code, call your Task 10 instance by hand (curl or a browser) and look at the real replies. Confirm the exact request parameters and response shapes from what you see, not from Nominatim's general docs, and note which version you saw them on (it must be the one in `TESTED_WITH.md`). The calls:
+- [ ] Before writing code, call your Task 10 instance by hand (curl or a browser) and look at the real replies. Confirm the exact request parameters and response shapes from what you see, not from Nominatim's general docs, and note which version you saw them on (it must be the one in `docs/tested-with.md`). The calls:
   - `/reverse` for Montreal with `zoom=15&layer=address&format=jsonv2`, and once more without `zoom` and `layer`, to see the difference;
   - `/details` (with `addressdetails=1`) for the `place_id` the first call returns;
   - `/lookup` (with `extratags=1`) for Quebec's boundary;

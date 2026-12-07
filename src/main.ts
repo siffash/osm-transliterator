@@ -12,7 +12,7 @@ import {
   createTransliterationPool,
   type TransliterationPool,
 } from "./adapter/transliteration-pool";
-import { SUPPORTED_LANGUAGES } from "./core/language-resolver";
+import { isSupportedLanguage, SUPPORTED_LANGUAGES } from "./core/language-resolver";
 import {
   createTransliterationEngine,
   type Transliterate,
@@ -60,19 +60,20 @@ Flags:
   --help                         Print this usage and exit
 `;
 
-const SUPPORTED_SET: ReadonlySet<string> = new Set(SUPPORTED_LANGUAGES);
-
 const ALL_LANGUAGES_KEY = [...SUPPORTED_LANGUAGES].sort().join(",");
 
 export const normalizeTargetLangs = (value: string): string[] | undefined => {
-  const items = value
-    .split(",")
-    .map(item => item.trim())
-    .filter(item => item !== "");
-  if (items.length === 0) {
+  const items = value.split(",").map(item => item.trim());
+  if (items.every(item => item === "")) {
     throw new Error("--target-langs is empty: give at least one language code, e.g. fr,de");
   }
-  const unsupported = [...new Set(items.filter(item => !SUPPORTED_SET.has(item.toLowerCase())))];
+  if (items.includes("")) {
+    throw new Error(
+      `--target-langs ${JSON.stringify(value)} has an empty item: ` +
+        "separate the codes with single commas, e.g. fr,de",
+    );
+  }
+  const unsupported = [...new Set(items.filter(item => !isSupportedLanguage(item.toLowerCase())))];
   if (unsupported.length > 0) {
     throw new Error(
       `--target-langs contains unsupported language code(s): ${unsupported.join(", ")}. ` +
@@ -179,7 +180,7 @@ export type RunSummary = {
   ignoredEntries: Record<string, number>;
 };
 
-export const CHECKPOINT_TABLE = "osm_transliterator_checkpoint";
+const CHECKPOINT_TABLE = "osm_transliterator_checkpoint";
 
 export const libraryTransliterateFunction: Transliterate = (texts, options) =>
   libraryTransliterate(texts, options);

@@ -1,6 +1,7 @@
 import SerbianTransliteration from "@baxvis/serbian-transliteration";
 import { validateLanguage } from "transliterate-any-to-any";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { loadFixture } from "../../test/fixtures";
 import {
   findSerbianVariant,
   hasCyrillicLetter,
@@ -26,6 +27,9 @@ beforeEach(() => {
 });
 
 const feature = (tags: Record<string, string>) => ({ tags });
+
+const reversed = (tags: Record<string, string>) =>
+  Object.fromEntries(Object.entries(tags).reverse());
 
 const expectValidatedTextsNormalized = () => {
   const texts = validateSpy.mock.calls.flatMap(([, text]) => (Array.isArray(text) ? text : [text]));
@@ -57,30 +61,33 @@ describe("resolveLanguageVariant", () => {
     expect(resolveLanguageVariant(feature({ "name:fr-CA": "Montréal" }), "fr")).toBe("Montréal");
   });
 
-  it("keeps only the sr candidate that passes validateLanguage", () => {
-    const f = feature({ "name:sr-Cyrl": "Нови Сад", "name:sr-Latn": "Novi Sad" });
-    expect(resolveLanguageVariant(f, "sr")).toBe("Novi Sad");
+  it("keeps only the sr candidate that passes validateLanguage (fixtures sr-cyrl-and-latn, sr-bare-cyrillic)", () => {
+    expect(resolveLanguageVariant(loadFixture("sr-cyrl-and-latn").feature, "sr")).toBe(
+      "Teočak-Krstac",
+    );
+    expect(resolveLanguageVariant(loadFixture("sr-bare-cyrillic").feature, "sr")).toBe("Trn");
   });
 
-  it("returns nothing when every candidate fails validation", () => {
-    const f = feature({ "name:sr-Cyrl": "Нови Сад", "name:sr": "Београд" });
-    expect(resolveLanguageVariant(f, "sr")).toBe(undefined);
+  it("returns nothing when every candidate fails validation (fixtures sr-cyrl-and-latn without name:sr-Latn, sr-cyrl-only)", () => {
+    const { feature: cyrillicOnly } = loadFixture("sr-cyrl-and-latn");
+    delete cyrillicOnly.tags["name:sr-Latn"];
+    expect(resolveLanguageVariant(cyrillicOnly, "sr")).toBe(undefined);
+    expect(resolveLanguageVariant(loadFixture("sr-cyrl-only").feature, "sr")).toBe(undefined);
   });
 
-  it("prefers the regional variant that matches name", () => {
-    expectAllValid("fr", ["Montréal-Ville", "Montréal"]);
-    const f = feature({
-      name: "Montréal",
-      "name:fr-CA": "Montréal-Ville",
-      "name:fr-FR": "Montréal",
-    });
-    expect(resolveLanguageVariant(f, "fr")).toBe("Montréal");
+  it("prefers the regional variant that matches name (fixture fr-fr-and-fr-ca)", () => {
+    const { feature: parc } = loadFixture("fr-fr-and-fr-ca");
+    expectAllValid("fr", [parc.tags["name:fr-CA"], parc.tags["name:fr-FR"]]);
+    expect(resolveLanguageVariant(parc, "fr")).toBe("Parc de la Fontaine");
+    expect(resolveLanguageVariant(feature(reversed(parc.tags)), "fr")).toBe("Parc de la Fontaine");
   });
 
-  it("falls back to alphabetical order by full key when none matches name", () => {
-    expectAllValid("fr", ["Montréal", "Mont-Réal"]);
-    const f = feature({ name: "Montreal", "name:fr-FR": "Montréal", "name:fr-CA": "Mont-Réal" });
-    expect(resolveLanguageVariant(f, "fr")).toBe("Mont-Réal");
+  it("falls back to plain character-code order of the full key when none matches name, whatever the order of the tags (fixture fr-fr-and-fr-ca)", () => {
+    const { tags } = loadFixture("fr-fr-and-fr-ca").feature;
+    delete tags.name;
+    for (const variant of [tags, reversed(tags), { ...tags, name: "Parc Lafontaine" }]) {
+      expect(resolveLanguageVariant(feature(variant), "fr")).toBe("Parc La Fontaine");
+    }
   });
 
   it("always prefers a bare key in the tie-break", () => {
@@ -151,10 +158,12 @@ describe("resolveLanguageVariant", () => {
 
   it("keeps every variant equal to name and picks by character-code order", () => {
     expectAllValid("fr", ["MONTRÉAL", "montréal"]);
-    const f = feature({ name: "Montréal", "name:fr-FR": "MONTRÉAL", "name:fr-CA": "montréal" });
-    expect(resolveLanguageVariant(f, "fr")).toBe("montréal");
+    const tags = { name: "Montréal", "name:fr-FR": "MONTRÉAL", "name:fr-CA": "montréal" };
+    for (const variant of [tags, reversed(tags)]) {
+      expect(resolveLanguageVariant(feature(variant), "fr")).toBe("montréal");
+    }
     expectAllValid("fr", ["Mont-Réal"]);
-    const withOther = feature({ ...f.tags, "name:fr-BE": "Mont-Réal" });
+    const withOther = feature({ ...tags, "name:fr-BE": "Mont-Réal" });
     expect(resolveLanguageVariant(withOther, "fr")).toBe("montréal");
   });
 
@@ -172,17 +181,16 @@ describe("resolveLanguageVariant", () => {
 });
 
 describe("findSerbianVariant", () => {
-  it("converts a lone bare Cyrillic name:sr", () => {
-    expect(find(feature({ "name:sr": "Нови Сад" }))).toEqual({
-      latin: "Novi Sad",
-      cyrillic: "Нови Сад",
-    });
+  it("converts a lone bare Cyrillic name:sr (fixture sr-bare-cyrillic without name:sr-Latn)", () => {
+    const { feature: tran } = loadFixture("sr-bare-cyrillic");
+    delete tran.tags["name:sr-Latn"];
+    expect(find(tran)).toEqual({ latin: "Trn", cyrillic: "Трн" });
   });
 
-  it("converts a lone name:sr-Cyrl", () => {
-    expect(find(feature({ "name:sr-Cyrl": "Београд" }))).toEqual({
-      latin: "Beograd",
-      cyrillic: "Београд",
+  it("converts a lone name:sr-Cyrl (fixture sr-cyrl-only)", () => {
+    expect(find(loadFixture("sr-cyrl-only").feature)).toEqual({
+      latin: "Spomenik Vukadinu J. Ćamarčiću",
+      cyrillic: "Споменик Вукадину Ј. Ћамарчићу",
     });
   });
 
@@ -211,6 +219,13 @@ describe("findSerbianVariant", () => {
   it("prefers a lowercase code, as resolveLanguageVariant does", () => {
     const f = feature({ name: "Beograd", "name:SR": "Земун", "name:sr": "Нови Сад" });
     expect(find(f)).toEqual({ latin: "Novi Sad", cyrillic: "Нови Сад" });
+  });
+
+  it("breaks a tie between suffixed Cyrillic tags by plain character-code order, whatever the order of the tags", () => {
+    const tags = { "name:sr_Cyrl": "Нови Сад", "name:sr-Cyrl": "Петроварадин" };
+    for (const variant of [tags, reversed(tags)]) {
+      expect(find(feature(variant))).toEqual({ latin: "Petrovaradin", cyrillic: "Петроварадин" });
+    }
   });
 
   it("returns nothing without sr tags or extraCandidate", () => {

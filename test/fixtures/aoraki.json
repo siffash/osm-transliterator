@@ -1,6 +1,6 @@
 {
   "fixture": "aoraki",
-  "covers": "Section 3.2 multilingual region whose L is supported: default_language=mi;en (mi is not among the 52, so L = en), `name` Aoraki, no name:* tags. validateLanguage('en', 'Aoraki') is true, but attempt (b) is not made in a multilingual region, so no name:en copy-back. Tier 3: detectLanguage('Aoraki') → 'en', sourceKind 'detected'; name:en gets Aoraki only as the detected language's as-is copy, and the five re-spelling targets (az, lt, lv, sq, sr) get nothing. Adding name:en=Aoraki makes Tier 1 attempt (a) succeed with sourceKind 'tag'.",
+  "covers": "Section 3.2 multilingual region whose L is supported: default_language=mi;en (mi is not among the 52, so L = en), `name` Aoraki, no name:* tags. validateLanguage('en', 'Aoraki') is true, but attempt (b) is not made in a multilingual region, so Tier 1 finds nothing. Tier 3: detectLanguage('Aoraki') → 'en'; name:en gets Aoraki only as that guess's copy-back. The guess is treated as known, so the five re-spelling targets (az, lt, lv, sq, sr) are filled from en like every other target, and none of them gets a copy of Aoraki. Adding name:en=Aoraki makes Tier 1 attempt (a) succeed instead, and en, now present, gets no copy-back.",
   "provenance": {
     "status": "constructed",
     "detail": "Hand-constructed for Task 2; not OSM data. Negative ids mark synthetic objects. Library results quoted here were checked with transliterate-any-to-any 1.4.58 and @baxvis/serbian-transliteration on 2026-12-05."

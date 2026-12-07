@@ -43,26 +43,18 @@ export type SkipCounts = {
 
 export type BucketTarget = { osmType: OsmType; osmId: number };
 
-export type PendingBucket = {
-  fromLanguage: string;
-  toLanguage: string;
-  key: string;
-  texts: string[];
-  targets: BucketTarget[];
-};
-
 export type TransliterationEngine = {
   addFeature(plan: FeaturePlan): Promise<void>;
   flushAll(): Promise<void>;
   getTotals(): Record<string, number>;
   getSkipCounts(): SkipCounts;
-  getPendingBuckets(): PendingBucket[];
-  getPendingDirectWrites(): DirectWrite[];
 };
 
-export const MAX_REPORT_LINES_PER_PAIR = 10;
+const MAX_REPORT_LINES_PER_PAIR = 10;
 
-export const MAX_REPORTED_TEXT_LENGTH = 200;
+const MAX_REPORTED_TEXT_LENGTH = 200;
+
+const SKIPPED = Symbol("skipped");
 
 type Bucket = {
   order: number;
@@ -78,7 +70,7 @@ type ReadyWrite = { batch: WriteBatch; countsFor: string | null };
 
 type CallOutcome = { ok: true; results: unknown[] } | { ok: false; failure: string };
 
-export const languagePair = (from: string, to: string): string => `${from}->${to}`;
+const languagePair = (from: string, to: string): string => `${from}->${to}`;
 
 const countOf = (count: number, noun: string): string =>
   `${count} ${noun}${count === 1 ? "" : "s"}`;
@@ -170,20 +162,6 @@ class Engine implements TransliterationEngine {
     };
   }
 
-  getPendingBuckets(): PendingBucket[] {
-    return [...this.buckets.values()].map(bucket => ({
-      fromLanguage: bucket.from,
-      toLanguage: bucket.to,
-      key: bucket.key,
-      texts: [...bucket.texts],
-      targets: bucket.targets.map(target => ({ ...target })),
-    }));
-  }
-
-  getPendingDirectWrites(): DirectWrite[] {
-    return this.directQueue.map(entry => ({ ...entry }));
-  }
-
   private acceptFill(fill: Fill): Bucket | undefined {
     const from = fill.fromLanguage as Language;
     const to = fill.toLanguage as Language;
@@ -247,7 +225,7 @@ class Engine implements TransliterationEngine {
     const values = await this.transliterateBucket(bucket);
     const entries: WriteEntry[] = [];
     values.forEach((value, index) => {
-      if (value === undefined) return;
+      if (value === SKIPPED) return;
       if (isBlank(value)) {
         this.emptyResultSkips++;
         return;
@@ -280,7 +258,7 @@ class Engine implements TransliterationEngine {
         pair,
         `Transliteration ${pair} failed for ${osmType}${osmId} "${clip(texts[index])}": ${single.failure}; skipped`,
       );
-      values.push(undefined);
+      values.push(SKIPPED);
     }
     return values;
   }

@@ -2,12 +2,13 @@ import {
   type Language,
   languages,
   transliterate as libraryTransliterate,
+  spellingAffects,
   validateLanguage,
 } from "transliterate-any-to-any";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { FIXTURE_NAMES, type FixtureName, loadFixture } from "../test/fixtures";
 import { findChainDefaultLanguage } from "./core/boundary-index";
-import { analyzeGaps, RESPELLING_LATIN_TARGETS } from "./core/gap-analyzer";
+import { analyzeGaps } from "./core/gap-analyzer";
 import {
   resolveSourceLanguage,
   type SourceLanguage,
@@ -66,7 +67,9 @@ const DEFAULT: PipelineOptions = { prefixed: false };
 
 const LATIN_LANGUAGES = SUPPORTED_LANGUAGES.filter(code => languages[code].script === "Latn");
 
-const LATIN_OUTSIDE_FIVE = LATIN_LANGUAGES.filter(code => !RESPELLING_LATIN_TARGETS.has(code));
+const FIVE: readonly Language[] = ["az", "lt", "lv", "sq", "sr"];
+
+const LATIN_OUTSIDE_FIVE = LATIN_LANGUAGES.filter(code => !FIVE.includes(code));
 
 const feature = (tags: Record<string, string>, osmId = -100): Feature => ({
   osmType: "N",
@@ -167,7 +170,7 @@ describe("planFeature", () => {
     expect(resolverSpy).toHaveBeenCalledWith(f, "fr", "ca");
     expect(gapsSpy).toHaveBeenCalledTimes(1);
     expect(gapsSpy).toHaveBeenCalledWith(f, lastSource(), "fr", options);
-    expect(lastSource()).toEqual({ language: "fr", text: "Montréal", sourceKind: "tag" });
+    expect(lastSource()).toEqual({ language: "fr", text: "Montréal" });
   });
 
   it("passes an empty chain on as no region", () => {
@@ -205,7 +208,6 @@ describe("planFeature", () => {
     expect(lastSource()).toEqual({
       language: "sr",
       text: "Novi Sad",
-      sourceKind: "regionBareName",
     });
     expect(fromLanguagesOf(result.fills)).toEqual(new Set(["sr"]));
     expect(keysOf(result.directWrites)).toEqual(["name:sr-Cyrl", "name:sr"]);
@@ -326,10 +328,10 @@ describe("russian-town end to end", () => {
 });
 
 describe("copies end to end", () => {
-  it("fills from Tier 3's detected language, with an as-is copy for it", () => {
+  it("fills from Tier 3's detected language as from any other, with a copy-back for it", () => {
     const result = planFixture("copies");
     expect(result.noPrimarySource).toBe(false);
-    expect(lastSource()).toEqual({ language: "en", text: "Brzeg", sourceKind: "detected" });
+    expect(lastSource()).toEqual({ language: "en", text: "Brzeg" });
     expect(fromLanguagesOf(result.fills)).toEqual(new Set(["en"]));
     expect(result.directWrites).toEqual([
       {
@@ -341,15 +343,11 @@ describe("copies end to end", () => {
         countsFor: "en",
       },
     ]);
-    const skipped = new Set(["az", "lt", "lv", "sq", "sr", "en", "pl", "fi", "tr"]);
+    const skipped = new Set(["en", "pl", "fi", "tr"]);
     expectSameMembers(
       targetsOf(result.fills),
       SUPPORTED_LANGUAGES.filter(code => !skipped.has(code)),
     );
-    for (const target of RESPELLING_LATIN_TARGETS) {
-      expect(targetsOf(result.fills)).not.toContain(target);
-      expect(result.directWrites.some(write => write.key.startsWith(`name:${target}`))).toBe(false);
-    }
   });
 
   it("writes the Latin-script targets outside the five unchanged", async () => {
@@ -381,6 +379,13 @@ describe("the library's established rule", () => {
     }
     expect(checked).toBeGreaterThan(texts.length * LATIN_OUTSIDE_FIVE.length);
   });
+
+  it("re-spells Latin text from a Latin-script language outside the five into exactly the five", () => {
+    const from = "pl";
+    expect(FIVE).not.toContain(from);
+    const unaffected = LATIN_LANGUAGES.filter(to => to !== from && !spellingAffects({ from, to }));
+    expect([...unaffected].sort()).toEqual([...FIVE].sort());
+  });
 });
 
 describe("the country fallback", () => {
@@ -388,7 +393,7 @@ describe("the country fallback", () => {
     const location: FeatureLocation = { chain: [{ id: "R-901" }], countryCode: "pl" };
     const result = planFeature(feature({ place: "town", name: "Łódź" }), location, DEFAULT);
     expect(result.noPrimarySource).toBe(false);
-    expect(lastSource()).toEqual({ language: "pl", text: "Łódź", sourceKind: "countryBareName" });
+    expect(lastSource()).toEqual({ language: "pl", text: "Łódź" });
     const plEntries = [
       ...result.fills.filter(fill => fill.key === "name:pl"),
       ...result.directWrites.filter(write => write.key === "name:pl"),
@@ -423,7 +428,6 @@ describe("hu-sr-cyrillic end to end", () => {
     expect(lastSource()).toEqual({
       language: "sr",
       text: "Đurđevo",
-      sourceKind: "regionBareName",
     });
     expect(result.directWrites).toEqual([
       {
@@ -501,18 +505,50 @@ describe("a whole-feature skip writes nothing", () => {
     expectSkip(planFeature(f, region(defaultLanguage), { prefixed: true }));
   });
 
-  it("holds for a feature with only name:sr-Cyrl=София", () => {
-    const f = feature({ "name:sr-Cyrl": "София" });
+  it("holds for a feature with only name:sr=Бачка Топола / Topolya, which Tier 5 can't place", () => {
+    const f = feature({ "name:sr": "Бачка Топола / Topolya" });
     expectSkip(planFeature(f, { chain: [] }, DEFAULT));
     expectSkip(planFeature(f, { chain: [] }, { prefixed: true }));
   });
 });
 
+describe("en-accented-only end to end", () => {
+  const PERRON_LANE = "Joseph-Léonide Perron Lane";
+
+  it("fills from Tier 5's guessed fr as from a known fr: Latin names unchanged, French re-spellings and readings", async () => {
+    const result = planFixture("en-accented-only");
+    expect(result.noPrimarySource).toBe(false);
+    expect(lastSource()).toEqual({ language: "fr", text: PERRON_LANE });
+
+    const fx = loadFixture("en-accented-only");
+    const tags: Tags = { W519330802: { ...fx.feature.tags } };
+    const run = await runEngine([result], libraryTransliterate, tags);
+    const written = (language: string) => valueWritten(run, `name:${language}`, "W", 519330802);
+
+    for (const language of LATIN_OUTSIDE_FIVE.filter(code => code !== "en")) {
+      expect(written(language)).toBe(PERRON_LANE);
+    }
+    const respelled = FIVE.map(language => [language, written(language)]);
+    expect(Object.fromEntries(respelled)).toEqual({
+      az: "Jozef-Leonid Peron Lan",
+      lt: "Žozef Leonid Peron Lan",
+      lv: "Žozef-Leonid Peron Lan",
+      sq: "Zhozef-Leonid Peron Lan",
+      sr: "Žozef Leonid Peron Lan",
+    });
+    expect(written("ru")).toBe("Жозеф-Леонид Перрон Лан");
+    expect(written("ja")).toBe("ジョゼフレオニド ペロン ラーヌ");
+    expect(tags.W519330802["name:en"]).toBe(PERRON_LANE);
+    expect(run.engine.getTotals().en).toBe(0);
+    expect(run.engine.getTotals().fr).toBe(1);
+  });
+});
+
 describe("hu-sr-latin end to end", () => {
-  it("detects the source and writes no Serbian entry", () => {
+  it("detects the source; sr gets only step 4's ordinary fill from it, no Serbian direct write", () => {
     const result = planFixture("hu-sr-latin");
     expect(result.noPrimarySource).toBe(false);
-    expect(lastSource()).toEqual({ language: "en", text: "Szeged", sourceKind: "detected" });
+    expect(lastSource()).toEqual({ language: "en", text: "Szeged" });
     expect(fromLanguagesOf(result.fills)).toEqual(new Set(["en"]));
     expect(result.directWrites).toEqual([
       {
@@ -524,17 +560,17 @@ describe("hu-sr-latin end to end", () => {
         countsFor: "en",
       },
     ]);
-    expect(targetsOf(result.fills)).not.toContain("sr");
     const prefixed = planFixture("hu-sr-latin", { prefixed: true });
-    expect(targetsOf(prefixed.fills)).not.toContain("sr");
     expect(keysOf(prefixed.directWrites)).toEqual(["name:en:x-translit"]);
+    const serbianFillKeys = (each: PipelineResult) =>
+      each.fills.filter(fill => fill.toLanguage === "sr").map(fill => fill.key);
+    expect(serbianFillKeys(result)).toEqual(["name:sr"]);
+    expect(serbianFillKeys(prefixed)).toEqual(["name:sr-Latn:x-translit"]);
     const allKeys = [result, prefixed].flatMap(each => [
       ...each.fills.map(fill => fill.key),
       ...keysOf(each.directWrites),
     ]);
-    for (const key of ["name:sr", "name:sr-Cyrl", "name:sr-Latn:x-translit"]) {
-      expect(allKeys).not.toContain(key);
-    }
+    expect(allKeys).not.toContain("name:sr-Cyrl");
   });
 });
 
@@ -542,7 +578,7 @@ describe("zh-mistagged-latin end to end", () => {
   it("keeps the wrong-script value: the only name:zh entry is the guarded copy-back", () => {
     const result = planFixture("zh-mistagged-latin");
     expect(result.noPrimarySource).toBe(false);
-    expect(lastSource()).toEqual({ language: "zh", text: "吉祥路", sourceKind: "regionBareName" });
+    expect(lastSource()).toEqual({ language: "zh", text: "吉祥路" });
     expect(result.fills.filter(fill => fill.key === "name:zh")).toEqual([]);
     expect(result.directWrites.filter(write => write.key === "name:zh")).toEqual([
       {
@@ -599,7 +635,6 @@ describe("Cyrillic name in a multilingual region with sr", () => {
     expect(lastSource()).toEqual({
       language: "sr",
       text: "Novi Sad",
-      sourceKind: "regionBareName",
     });
     expect(fromLanguagesOf(result.fills)).toEqual(new Set(["sr"]));
     for (const fill of result.fills) expect(fill.text).toBe("Novi Sad");
@@ -631,11 +666,16 @@ describe("Cyrillic name in a multilingual region with sr", () => {
   });
 });
 
-describe("bare-name София in an sr region", () => {
-  it("writes Sofija to name:sr", async () => {
-    const result = planFeature(feature({ name: "София" }), region("sr"), DEFAULT);
+describe("София without a valid Serbian conversion", () => {
+  it.each([
+    ["a bare name in an sr region (Tier 3)", { name: "София" }, region("sr")],
+    ["a tag-only name:sr-Cyrl (Tier 5)", { "name:sr-Cyrl": "София" }, { chain: [] }],
+  ])("writes Sofija to name:sr and София to name:ru for %s", async (_, tags, location) => {
+    const result = planFeature(feature(tags), location, DEFAULT);
+    expect(lastSource()).toEqual({ language: "ru", text: "София" });
     const run = await runEngine([result], libraryTransliterate);
     expect(valueWritten(run, "name:sr", "N", -100)).toBe("Sofija");
+    expect(valueWritten(run, "name:ru", "N", -100)).toBe("София");
     for (const values of run.written.values()) {
       for (const value of values.values()) expect(value).not.toContain("Sofiя");
     }

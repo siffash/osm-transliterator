@@ -5,9 +5,9 @@
   - TypeScript 7 (`@typescript/native`, an alias of `typescript@7`) provides `tsc`. Neither tsdown nor vitest checks types, so type checking is its own step: `tsc`, run as `npm run typecheck`.
 - **Runtime**: Node.js, latest version, ESM.
 - **osm2pgsql**: latest version.
-- **`TESTED_WITH.md`** (repository root; written in plan Task 10 and updated whenever something changes) records the exact versions the tool is built and tested against: Node.js, osm2pgsql, PostgreSQL, PostGIS, GEOS and Nominatim, plus the import style Nominatim was built with.
-- **Nominatim**: the latest version that passes the plan's contract test (Task 11), recorded in `TESTED_WITH.md`. The test exists because `/details`, which `adapter/nominatim` reads, is a debugging endpoint whose output may change. There is deliberately no startup version check: a changed output format makes the next request fail through Section 7.1's normal-reply rules.
-- **Nominatim must be imported with the `extratags` style**, which keeps each boundary's `default_language` in the `extratags` of `/lookup?…&extratags=1` (Tier 1 relies on it). With another style nothing fails, but no region is ever found. The style is recorded in `TESTED_WITH.md`; plan Tasks 10 and 11 check it.
+- **`docs/tested-with.md`** (written in plan Task 10 and updated whenever something changes) records the exact versions the tool is built and tested against: Node.js, osm2pgsql, PostgreSQL, PostGIS, GEOS and Nominatim, plus the import style Nominatim was built with.
+- **Nominatim**: the latest version that passes the plan's contract test (Task 11), recorded in `docs/tested-with.md`. The test exists because `/details`, which `adapter/nominatim` reads, is a debugging endpoint whose output may change. There is deliberately no startup version check: a changed output format makes the next request fail through Section 7.1's normal-reply rules.
+- **Nominatim must be imported with the `extratags` style**, which keeps each boundary's `default_language` in the `extratags` of `/lookup?…&extratags=1` (Tier 1 relies on it). With another style nothing fails, but no region is ever found. The style is recorded in `docs/tested-with.md`; plan Tasks 10 and 11 check it.
 - **CLI argument parsing**: Node's built-in `util.parseArgs`; no CLI framework.
 - **HTTP**: Node's built-in `fetch`; no HTTP client.
 - **Database**: the `pg` package. PostGIS must be enabled before the `osm2pgsql` import.

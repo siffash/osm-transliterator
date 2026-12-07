@@ -10,7 +10,6 @@ export default defineConfig({
   dts: true,
   target: "es2022",
   platform: "node",
-  shims: true,
   clean: true,
   minify: true,
 });

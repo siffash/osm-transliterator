@@ -1,6 +1,8 @@
 import { detectLanguage, type Language, validateLanguage } from "transliterate-any-to-any";
 import { lookupCountryLanguage } from "./country-languages";
 import {
+  collectVariantCandidates,
+  compareKeys,
   findSerbianVariant,
   isCyrillicScript,
   resolveLanguageVariant,
@@ -67,9 +69,7 @@ const SUPPORTED_SET: ReadonlySet<string> = new Set(SUPPORTED_LANGUAGES);
 
 export const isSupportedLanguage = (code: string): code is Language => SUPPORTED_SET.has(code);
 
-export type SourceKind = "regionBareName" | "countryBareName" | "detected" | "tag";
-
-export type SourceLanguage = { language: Language; text: string; sourceKind: SourceKind };
+export type SourceLanguage = { language: Language; text: string };
 
 export type RegionLanguages = {
   codes: string[];
@@ -110,38 +110,31 @@ export const takesBareNameAsSerbian = (
   region.codes.includes("sr") &&
   (region.singleLanguage || isCyrillicScript(name));
 
-const source = (language: Language, text: string, sourceKind: SourceKind): SourceLanguage => ({
-  language,
-  text,
-  sourceKind,
-});
+const source = (language: Language, text: string): SourceLanguage => ({ language, text });
 
 const fromTag = (feature: TaggedFeature, language: Language): SourceLanguage | undefined => {
   const value = resolveLanguageVariant(feature, language);
-  return value === undefined ? undefined : source(language, value, "tag");
+  return value === undefined ? undefined : source(language, value);
 };
 
-const fromSerbianVariant = (
-  variant: SerbianVariant | undefined,
-  sourceKind: SourceKind,
-): SourceLanguage | undefined => (variant ? source("sr", variant.latin, sourceKind) : undefined);
+const fromSerbianVariant = (variant: SerbianVariant | undefined): SourceLanguage | undefined =>
+  variant ? source("sr", variant.latin) : undefined;
 
 const tryLanguage = (
   feature: TaggedFeature,
   language: Language,
   name: string | undefined,
   bareAttempt: boolean,
-  bareKind: SourceKind,
 ): SourceLanguage | undefined => {
   const tagged = fromTag(feature, language);
   if (tagged) return tagged;
   if (language === "sr") {
-    return bareAttempt
-      ? fromSerbianVariant(findSerbianVariant(feature, name), bareKind)
-      : fromSerbianVariant(findSerbianVariant(feature), "tag");
+    return fromSerbianVariant(
+      bareAttempt ? findSerbianVariant(feature, name) : findSerbianVariant(feature),
+    );
   }
   if (bareAttempt && name !== undefined && validateLanguage(language, name)) {
-    return source(language, name, bareKind);
+    return source(language, name);
   }
   return undefined;
 };
@@ -154,12 +147,9 @@ const tryRegion = (
 ): SourceLanguage | undefined => {
   const nameAsSerbian = takesBareNameAsSerbian(name, region);
   const bareAttempt = region.singleLanguage || (primary === "sr" && nameAsSerbian);
-  const found = tryLanguage(feature, primary, name, bareAttempt, "regionBareName");
+  const found = tryLanguage(feature, primary, name, bareAttempt);
   if (found || primary === "sr" || !nameAsSerbian) return found;
-  return (
-    fromTag(feature, "sr") ??
-    fromSerbianVariant(findSerbianVariant(feature, name), "regionBareName")
-  );
+  return fromTag(feature, "sr") ?? fromSerbianVariant(findSerbianVariant(feature, name));
 };
 
 const tryTier1 = (
@@ -174,7 +164,7 @@ const tryTier1 = (
 
   const countryLanguage = lookupCountryLanguage(countryCode);
   if (countryLanguage === undefined) return undefined;
-  return tryLanguage(feature, countryLanguage, name, region === undefined, "countryBareName");
+  return tryLanguage(feature, countryLanguage, name, region === undefined);
 };
 
 const LANGUAGE_TAG = /^name:([^:\-_]+)(?:[-_][^:]*)?$/i;
@@ -194,13 +184,14 @@ const matchTag = (
   language: Language,
 ): SourceLanguage | undefined => {
   const target = normalizeForComparison(name);
-  const equalsName = (value: string | undefined) =>
+  const isName = (value: string | undefined): value is string =>
     value !== undefined && normalizeForComparison(value) === target;
   const resolved = resolveLanguageVariant(feature, language);
   const variant = language === "sr" ? findSerbianVariant(feature) : undefined;
-  if (!equalsName(resolved) && !equalsName(variant?.cyrillic)) return undefined;
-  const text = resolved ?? variant?.latin;
-  return text === undefined ? undefined : source(language, text, "tag");
+  if (isName(resolved)) return source(language, resolved);
+  return variant && isName(variant.cyrillic)
+    ? source(language, resolved ?? variant.latin)
+    : undefined;
 };
 
 const tryTier2 = (feature: TaggedFeature, name: string): SourceLanguage | undefined => {
@@ -211,15 +202,15 @@ const tryTier2 = (feature: TaggedFeature, name: string): SourceLanguage | undefi
   return matches.length === 1 ? matches[0] : undefined;
 };
 
-const tryTier3 = (name: string): SourceLanguage | undefined => {
+const detectedSource = (text: string): SourceLanguage | undefined => {
   let detected: Language | undefined;
   try {
-    detected = detectLanguage(name);
+    detected = detectLanguage(text);
   } catch {
     return undefined;
   }
   return detected !== undefined && isSupportedLanguage(detected)
-    ? source(detected, name, "detected")
+    ? source(detected, text)
     : undefined;
 };
 
@@ -227,8 +218,18 @@ const tryTier4 = (feature: TaggedFeature): SourceLanguage | undefined => {
   for (const language of SUPPORTED_LANGUAGES) {
     const found =
       fromTag(feature, language) ??
-      (language === "sr" ? fromSerbianVariant(findSerbianVariant(feature), "tag") : undefined);
+      (language === "sr" ? fromSerbianVariant(findSerbianVariant(feature)) : undefined);
     if (found) return found;
+  }
+  return undefined;
+};
+
+const tryTier5 = (feature: TaggedFeature): SourceLanguage | undefined => {
+  for (const language of SUPPORTED_LANGUAGES) {
+    for (const { value } of collectVariantCandidates(feature, language).sort(compareKeys)) {
+      const found = detectedSource(value);
+      if (found) return found;
+    }
   }
   return undefined;
 };
@@ -242,7 +243,8 @@ export const resolveSourceLanguage = (
   const rawDefaultLanguage = findRegionDefaultLanguage(feature, chainDefaultLanguage);
   return (
     tryTier1(feature, name, rawDefaultLanguage, countryCode) ??
-    (name === undefined ? undefined : (tryTier2(feature, name) ?? tryTier3(name))) ??
-    tryTier4(feature)
+    (name === undefined ? undefined : (tryTier2(feature, name) ?? detectedSource(name))) ??
+    tryTier4(feature) ??
+    tryTier5(feature)
   );
 };

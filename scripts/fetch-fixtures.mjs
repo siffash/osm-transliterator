@@ -38,6 +38,11 @@ const REAL = {
     foundBy:
       'taginfo values of name:zh in Latin script, then nwr["name:zh"="Jíxiáng lù"]; (2026-12-05)',
   },
+  "en-accented-only": {
+    ref: ["way", 519330802],
+    foundBy:
+      "a whole-feature skip of the full run over the Geofabrik Quebec extract (2026-12-06), then way(519330802);",
+  },
 };
 
 const TYPE_LETTER = { node: "N", way: "W", relation: "R" };

@@ -42,23 +42,11 @@ export type DirectWrite = {
 
 export type GapAnalysis = { fills: Fill[]; directWrites: DirectWrite[] };
 
-export const RESPELLING_LATIN_TARGETS: ReadonlySet<Language> = new Set<Language>([
-  "az",
-  "lt",
-  "lv",
-  "sq",
-  "sr",
-]);
-
 const SERBIAN_PREFIXED_KEY = "name:sr-Latn:x-translit";
 const SERBIAN_KEY = "name:sr";
 const SERBIAN_BACKUP_KEY = "name:sr-Cyrl";
 
-type Source = { language: Language; text: string };
-
 const scriptOf = (language: Language): Script => languages[language].script;
-
-const isLatinScript = (language: Language): boolean => scriptOf(language) === "Latn";
 
 const markerKey = (language: Language): string => `name:${language}:x-translit`;
 
@@ -89,7 +77,7 @@ class Planner {
     return this.targets === undefined || this.targets.has(language);
   }
 
-  addFill(to: Language, from: Source): void {
+  addFill(to: Language, from: SourceLanguage): void {
     const { osmType, osmId } = this.feature;
     this.fills.push({
       osmType,
@@ -113,18 +101,16 @@ class Planner {
     });
   }
 
-  addOwnLanguageCopy(language: Language, text: string): void {
+  addCopyBack(language: Language, text: string): void {
     this.addDirectWrite(targetKey(language, this.options.prefixed), text, true, language);
   }
 }
 
-export const buildScriptSourceMap = (
+const buildScriptSourceMap = (
   feature: Feature,
   primary: SourceLanguage,
-): Map<Script, Source> => {
-  const map = new Map<Script, Source>([
-    [scriptOf(primary.language), { language: primary.language, text: primary.text }],
-  ]);
+): Map<Script, SourceLanguage> => {
+  const map = new Map<Script, SourceLanguage>([[scriptOf(primary.language), primary]]);
   for (const language of SUPPORTED_LANGUAGES) {
     const script = scriptOf(language);
     if (script === "Latn" || map.has(script)) continue;
@@ -134,34 +120,20 @@ export const buildScriptSourceMap = (
   return map;
 };
 
-const isGuessedLatin = (primary: SourceLanguage): boolean =>
-  primary.sourceKind === "detected" && isLatinScript(primary.language);
-
 const planMissingTargets = (planner: Planner, feature: Feature, primary: SourceLanguage): void => {
   const map = buildScriptSourceMap(feature, primary);
-  const guessedLatin = isGuessedLatin(primary);
   for (const target of SUPPORTED_LANGUAGES) {
     if (target === "sr" || target === primary.language || !planner.isTarget(target)) continue;
     if (isPresent(feature, target)) continue;
-    if (guessedLatin && RESPELLING_LATIN_TARGETS.has(target)) continue;
     const source = map.get(scriptOf(target)) ?? primary;
     planner.addFill(target, source);
   }
 };
 
 const planCopyBack = (planner: Planner, feature: Feature, primary: SourceLanguage): void => {
-  const language = primary.language;
-  if (primary.sourceKind !== "regionBareName" || language === "sr") return;
-  if (!planner.isTarget(language) || hasMarker(feature, language)) return;
-  planner.addOwnLanguageCopy(language, primary.text);
-};
-
-const planAsIsCopy = (planner: Planner, feature: Feature, primary: SourceLanguage): void => {
-  const language = primary.language;
-  if (primary.sourceKind !== "detected" && primary.sourceKind !== "countryBareName") return;
-  if (!isLatinScript(language) || RESPELLING_LATIN_TARGETS.has(language)) return;
-  if (!planner.isTarget(language) || isPresent(feature, language)) return;
-  planner.addOwnLanguageCopy(language, primary.text);
+  const { language, text } = primary;
+  if (language === "sr" || !planner.isTarget(language) || isPresent(feature, language)) return;
+  planner.addCopyBack(language, text);
 };
 
 const serbianAlreadyDone = (feature: Feature): boolean =>
@@ -208,8 +180,9 @@ const writeSerbianValue = (
 };
 
 const planSerbianFallback = (planner: Planner, primary: SourceLanguage | undefined): void => {
-  if (primary === undefined || primary.language === "sr" || isGuessedLatin(primary)) return;
-  planner.addFill("sr", primary);
+  if (primary === undefined) return;
+  if (primary.language === "sr") planner.addCopyBack("sr", primary.text);
+  else planner.addFill("sr", primary);
 };
 
 const planSerbian = (
@@ -234,7 +207,6 @@ export const analyzeGaps = (
   const planner = new Planner(feature, options);
   if (primary) {
     planCopyBack(planner, feature, primary);
-    planAsIsCopy(planner, feature, primary);
     planMissingTargets(planner, feature, primary);
   }
   planSerbian(planner, feature, primary, chainDefaultLanguage, options.prefixed);
