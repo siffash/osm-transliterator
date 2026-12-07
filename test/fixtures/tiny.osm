@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <osm version="0.6" generator="hand-written">
-  <node id="1" version="1" lat="45.5000" lon="-73.6000">
+  <node id="1" version="1" timestamp="2026-12-04T21:19:52Z" lat="45.5000" lon="-73.6000">
     <tag k="place" v="hamlet"/>
     <tag k="name" v="Tiny Hamlet"/>
   </node>

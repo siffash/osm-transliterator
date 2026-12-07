@@ -4,6 +4,10 @@ import pg from "pg";
 
 const SETUP_SQL = readFileSync(fileURLToPath(new URL("./setup.sql", import.meta.url)), "utf8");
 
+export const SETUP_DATA_DATE = "2026-12-04T21:19:52Z";
+
+export const NOMINATIM_SETUP_DATA_DATE = "2026-12-04T21:19:52+00:00";
+
 export type OsmType = "N" | "W" | "R";
 
 export type SeedFeature = {
@@ -64,8 +68,15 @@ export const insertFeatures = async (client: pg.Client, features: SeedFeature[])
 };
 
 export const resetDatabase = async (client: pg.Client) => {
-  await client.query("TRUNCATE features");
-  await client.query("DROP TABLE IF EXISTS osm_transliterator_checkpoint");
+  await client.query(
+    "DROP TABLE IF EXISTS features, osm2pgsql_properties, osm_transliterator_checkpoint",
+  );
+  await client.query(SETUP_SQL);
+};
+
+export const featuresTableOid = async (client: pg.Client): Promise<number> => {
+  const { rows } = await client.query<{ oid: string }>(`SELECT 'features'::regclass::oid AS oid`);
+  return Number(rows[0].oid);
 };
 
 export const readAllTags = async (

@@ -105,14 +105,22 @@ function parseTinyOsm(): {
   return { nodes, ways };
 }
 
-async function columnsOf(client: pg.Client) {
+async function columnsOf(client: pg.Client, table = "features") {
   const { rows } = await client.query(
     `SELECT column_name, data_type, udt_name, character_maximum_length, is_nullable
        FROM information_schema.columns
-      WHERE table_schema = 'public' AND table_name = 'features'
+      WHERE table_schema = 'public' AND table_name = $1
       ORDER BY column_name`,
+    [table],
   );
   return rows;
+}
+
+async function currentTimestampOf(client: pg.Client): Promise<string[]> {
+  const { rows } = await client.query<{ value: string }>(
+    `SELECT value FROM osm2pgsql_properties WHERE property = 'current_timestamp'`,
+  );
+  return rows.map(row => row.value);
 }
 
 async function geometryColumnsOf(client: pg.Client) {
@@ -208,6 +216,19 @@ describe("features table: osm2pgsql import vs test/setup.sql", () => {
   it("has no trigger left on features", async () => {
     expect(await triggersOf(imported)).toEqual([]);
     expect(await triggersOf(setup)).toEqual([]);
+  });
+});
+
+describe("osm2pgsql_properties: osm2pgsql import vs test/setup.sql", () => {
+  it("has the same columns, types and nullability", async () => {
+    const expected = await columnsOf(imported, "osm2pgsql_properties");
+    expect(expected.map(column => column.column_name)).toEqual(["property", "value"]);
+    expect(await columnsOf(setup, "osm2pgsql_properties")).toEqual(expected);
+  });
+
+  it("has one current_timestamp in both: the newest object's timestamp, in the same format", async () => {
+    expect(await currentTimestampOf(imported)).toEqual(["2026-12-04T21:19:52Z"]);
+    expect(await currentTimestampOf(setup)).toEqual(["2026-12-04T21:19:52Z"]);
   });
 });
 

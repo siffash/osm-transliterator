@@ -23,6 +23,8 @@ export type NominatimAdapterOptions = {
 export type NominatimAdapter = {
   locate: (lat: number, lon: number) => Promise<FeatureLocation>;
   ignoredEntryCounts: () => Record<string, number>;
+  readDataDate: () => Promise<string>;
+  findDefaultLanguages: (ids: readonly string[]) => Promise<Map<string, string | null>>;
 };
 
 export const REQUEST_TIMEOUT_MS = 60_000;
@@ -350,10 +352,13 @@ export const createNominatimAdapter = ({
     return item;
   };
 
-  const lookUpDefaultLanguages = async (ids: string[]): Promise<void> => {
-    const uncached = [...new Set(ids)].filter(id => !defaultLanguages.has(id));
-    for (let start = 0; start < uncached.length; start += LOOKUP_BATCH_SIZE) {
-      const batch = uncached.slice(start, start + LOOKUP_BATCH_SIZE);
+  const findDefaultLanguages = async (
+    ids: readonly string[],
+  ): Promise<Map<string, string | null>> => {
+    const unique = [...new Set(ids)];
+    const found = new Map<string, string | null>();
+    for (let start = 0; start < unique.length; start += LOOKUP_BATCH_SIZE) {
+      const batch = unique.slice(start, start + LOOKUP_BATCH_SIZE);
       const { label, body } = await get(
         "/lookup",
         `osm_ids=${batch.join(",")}&extratags=1&format=jsonv2`,
@@ -366,7 +371,6 @@ export const createNominatimAdapter = ({
         );
       }
       const wanted = new Set(batch);
-      const found = new Map<string, string | null>();
       body.forEach((result, index) => {
         const id = isObject(result) ? chainId(result.osm_type, result.osm_id) : undefined;
         if (id === undefined) {
@@ -377,8 +381,29 @@ export const createNominatimAdapter = ({
         const value = extratags.default_language;
         found.set(id, typeof value === "string" ? value : null);
       });
-      for (const id of batch) defaultLanguages.set(id, found.get(id) ?? null);
     }
+    return found;
+  };
+
+  const lookUpDefaultLanguages = async (ids: string[]): Promise<void> => {
+    const uncached = [...new Set(ids)].filter(id => !defaultLanguages.has(id));
+    if (uncached.length === 0) return;
+    const found = await findDefaultLanguages(uncached);
+    for (const id of uncached) defaultLanguages.set(id, found.get(id) ?? null);
+  };
+
+  const readDataDate = async (): Promise<string> => {
+    const { label, body } = await get("/status", "format=json");
+    if (!isObject(body)) throw new Error(`${label}: the reply is not a JSON object`);
+    if (body.status !== 0) {
+      throw new Error(
+        `${label}: Nominatim reports status ${describeValue(body.status)}: ${describeValue(body.message)}`,
+      );
+    }
+    if (typeof body.data_updated !== "string" || body.data_updated.trim() === "") {
+      throw new Error(`${label}: the reply has no data_updated: ${excerpt(JSON.stringify(body))}`);
+    }
+    return body.data_updated;
   };
 
   const locate = async (lat: number, lon: number): Promise<FeatureLocation> => {
@@ -409,5 +434,7 @@ export const createNominatimAdapter = ({
   return {
     locate,
     ignoredEntryCounts: () => Object.fromEntries(counts),
+    readDataDate,
+    findDefaultLanguages,
   };
 };

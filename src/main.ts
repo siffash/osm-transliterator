@@ -6,11 +6,13 @@ import {
   type NominatimAdapter,
   NominatimUnavailableError,
 } from "./adapter/nominatim";
+import { readInstalledPackages } from "./adapter/installed-packages";
 import {
   type CheckpointFlags,
   createPostgresAdapter,
   type FeaturePosition,
   type PostgresAdapter,
+  type RunLock,
 } from "./adapter/postgres";
 import {
   createTransliterationPool,
@@ -76,7 +78,8 @@ Exit codes:
   0  finished, or --help
   1  stopped by an error that needs a fix before rerunning
   2  invalid flags, or flags that differ from the saved checkpoint
-  3  Nominatim or the database could not be reached; rerun later to resume
+  3  Nominatim or the database could not be reached, or another session kept
+     features locked; rerun later to resume
 `;
 
 const ALL_LANGUAGES_KEY = [...SUPPORTED_LANGUAGES].sort().join(",");
@@ -187,7 +190,10 @@ export type RunOptions = Pick<
 >;
 
 export type RunDeps = {
-  nominatim: Pick<NominatimAdapter, "locate" | "ignoredEntryCounts">;
+  nominatim: Pick<
+    NominatimAdapter,
+    "locate" | "ignoredEntryCounts" | "readDataDate" | "findDefaultLanguages"
+  >;
   postgres: Pick<
     PostgresAdapter,
     | "readFeatures"
@@ -196,10 +202,16 @@ export type RunDeps = {
     | "readCheckpoint"
     | "saveCheckpoint"
     | "deleteCheckpoint"
+    | "readImportInfo"
+    | "findDefaultLanguageBoundary"
+    | "lockRun"
   >;
+  installedPackages: readonly string[];
   getTransliterate: (concurrency: number) => Transliterate;
   warn: Warn;
 };
+
+export type RunInputs = { dataDate: string; featuresTable: number; packages: string[] };
 
 export type RunSkips = {
   wholeFeature: number;
@@ -278,18 +290,204 @@ const flagMismatchError = (
       `(DELETE FROM ${CHECKPOINT_TABLE};) to start from the beginning.`,
   );
 
+const SETUP_STEP_2 = "README, Setup step 2";
+
+const normalizeDate = (text: string): string | undefined => {
+  const trimmed = text.trim();
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/.test(trimmed)) {
+    return undefined;
+  }
+  const time = Date.parse(trimmed);
+  return Number.isNaN(time) ? undefined : new Date(time).toISOString().replace(".000Z", "Z");
+};
+
+const readDataInputs = async ({
+  nominatim,
+  postgres,
+}: RunDeps): Promise<Omit<RunInputs, "packages">> => {
+  const info = await postgres.readImportInfo();
+  if (info.featuresTable === undefined) {
+    throw new Error(`This database has no features table: import it first (${SETUP_STEP_2}).`);
+  }
+  if (!info.hasOsm2pgsqlProperties) {
+    throw new Error(
+      "This database has no osm2pgsql_properties table, so the date of the data in features " +
+        `cannot be compared with Nominatim's: import features with osm2pgsql 1.9 or later (${SETUP_STEP_2}).`,
+    );
+  }
+  const featuresDate = info.dataDate === undefined ? undefined : normalizeDate(info.dataDate);
+  if (featuresDate === undefined) {
+    throw new Error(
+      `osm2pgsql_properties has no usable current_timestamp (${info.dataDate === undefined ? "no such row" : JSON.stringify(info.dataDate)}): ` +
+        `re-import features with osm2pgsql 1.9 or later (${SETUP_STEP_2}).`,
+    );
+  }
+  const nominatimText = await nominatim.readDataDate();
+  const nominatimDate = normalizeDate(nominatimText);
+  if (nominatimDate === undefined) {
+    throw new Error(
+      `Nominatim's /status gives a data_updated that is not a time with a time zone: ${JSON.stringify(nominatimText)}`,
+    );
+  }
+  if (nominatimDate !== featuresDate) {
+    throw new Error(
+      "features and Nominatim hold data of different dates: they were not imported from the same " +
+        ".pbf file, or Nominatim was updated after its import.\n" +
+        `  features (osm2pgsql_properties current_timestamp): ${featuresDate}\n` +
+        `  Nominatim (/status data_updated):                  ${nominatimDate}\n` +
+        "Import both from the same file, and keep Nominatim frozen (no replication updates) " +
+        "until the run has finished.",
+    );
+  }
+  return { dataDate: featuresDate, featuresTable: info.featuresTable };
+};
+
+const checkNominatimStyle = async ({ nominatim, postgres, warn }: RunDeps): Promise<void> => {
+  const boundary = await postgres.findDefaultLanguageBoundary();
+  if (boundary === undefined) return;
+  const found = await nominatim.findDefaultLanguages([boundary.id]);
+  const described = `${boundary.id}, which has default_language=${boundary.defaultLanguage} in features`;
+  if (!found.has(boundary.id)) {
+    warn(`Could not check Nominatim's import style: its /lookup does not know ${described}.`);
+    return;
+  }
+  const value = found.get(boundary.id);
+  if (typeof value === "string" && value.trim() !== "") return;
+  throw new Error(
+    `Nominatim was not imported with the extratags style: its /lookup gives no default_language for ${described}. ` +
+      "Without it no region language is ever found. Re-import Nominatim with the extratags style " +
+      "(README, Setup step 3).",
+  );
+};
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const describeSaved = (value: unknown): string =>
+  typeof value === "string" ? value : (JSON.stringify(value) ?? "nothing");
+
+const dataChanges = (
+  saved: Record<string, unknown>,
+  current: RunInputs | Omit<RunInputs, "packages">,
+): string[] => {
+  const changes: string[] = [];
+  if (saved.featuresTable !== current.featuresTable) {
+    changes.push(
+      "features is not the same table any more: it was re-imported, or restored from a backup",
+    );
+  }
+  if (saved.dataDate !== current.dataDate) {
+    changes.push(
+      `data date of features and Nominatim: was ${describeSaved(saved.dataDate)}, now ${current.dataDate}`,
+    );
+  }
+  return changes;
+};
+
+const versionsByName = (packages: readonly string[]): Map<string, string[]> => {
+  const byName = new Map<string, string[]>();
+  for (const item of packages) {
+    const at = item.lastIndexOf("@");
+    const name = at > 0 ? item.slice(0, at) : item;
+    const version = at > 0 ? item.slice(at + 1) : "";
+    byName.set(name, [...(byName.get(name) ?? []), version].sort());
+  }
+  return byName;
+};
+
+const describeVersions = (versions: string[] | undefined): string =>
+  versions === undefined ? "not installed" : versions.join(" and ");
+
+const packageChanges = (saved: readonly string[], current: readonly string[]): string[] => {
+  const before = versionsByName(saved);
+  const after = versionsByName(current);
+  return [...new Set([...before.keys(), ...after.keys()])]
+    .sort()
+    .filter(name => describeVersions(before.get(name)) !== describeVersions(after.get(name)))
+    .map(
+      name =>
+        `package ${name}: was ${describeVersions(before.get(name))}, now ${describeVersions(after.get(name))}`,
+    );
+};
+
+const inputChanges = (saved: unknown, current: RunInputs): string[] => {
+  if (!isRecord(saved)) {
+    return [
+      "the checkpoint was saved by an earlier osm-transliterator, which did not record its inputs",
+    ];
+  }
+  const savedPackages = Array.isArray(saved.packages) ? saved.packages.map(String) : [];
+  return [...dataChanges(saved, current), ...packageChanges(savedPackages, current.packages)];
+};
+
+const RESTART_ADVICE =
+  "Names already written are never replaced, so going on would mix names made from different inputs. " +
+  "Either put the saved inputs back and rerun the same command to resume, or start over: " +
+  `delete the checkpoint row (DELETE FROM ${CHECKPOINT_TABLE};) and run again on a fresh import of features.`;
+
+const inputsChangedError = (context: string, changes: string[]): Error =>
+  new Error(`${context}:\n${changes.map(change => `  ${change}\n`).join("")}${RESTART_ADVICE}`);
+
+const confirmDataUnchanged = async (deps: RunDeps, inputs: RunInputs): Promise<void> => {
+  const changes = dataChanges(inputs, await readDataInputs(deps));
+  if (changes.length > 0) {
+    throw inputsChangedError(
+      "The inputs changed during the run (the checkpoint stays at its last saved position)",
+      changes,
+    );
+  }
+};
+
+const lockedError = (holderPid: number | undefined): Error =>
+  new Error(
+    "Another osm-transliterator run is already working on this database" +
+      (holderPid === undefined ? "" : ` (PostgreSQL backend pid ${holderPid})`) +
+      ". Only one run may work on a database at a time: wait for it to finish, or stop it, then rerun.",
+  );
+
 const featureError = ({ osmType, osmId }: Feature, error: unknown): Error =>
   new Error(`${osmType}${osmId}: ${errorMessage(error)}`, { cause: error });
 
 const NO_LOCATION: FeatureLocation = { chain: [] };
 
 export const run = async (options: RunOptions, deps: RunDeps): Promise<RunSummary> => {
+  const { postgres } = deps;
+  const lock = await postgres.lockRun();
+  if (!lock.acquired) throw lockedError(lock.holderPid);
+  try {
+    return await runLocked(options, deps, lock);
+  } finally {
+    await lock.release().catch(() => undefined);
+  }
+};
+
+const runLocked = async (
+  options: RunOptions,
+  deps: RunDeps,
+  lock: Pick<Extract<RunLock, { acquired: true }>, "holdFeatures" | "confirm">,
+): Promise<RunSummary> => {
   const { nominatim, postgres } = deps;
   const flags = checkpointFlagsOf(options);
+  const inputs: RunInputs = {
+    ...(await readDataInputs(deps)),
+    packages: [...deps.installedPackages],
+  };
+  await lock.holdFeatures();
+  await checkNominatimStyle(deps);
   await postgres.createCheckpointTable();
   const checkpoint = await postgres.readCheckpoint();
   if (checkpoint && !sameFlags(checkpoint.flags, flags)) {
     throw flagMismatchError(checkpoint.position, checkpoint.flags, flags);
+  }
+  if (checkpoint) {
+    const changes = inputChanges(checkpoint.inputs, inputs);
+    if (changes.length > 0) {
+      const { osmType, osmId } = checkpoint.position;
+      throw inputsChangedError(
+        `The saved checkpoint in ${CHECKPOINT_TABLE} (at ${osmType}${osmId}) was made with different inputs`,
+        changes,
+      );
+    }
   }
   const engine = createTransliterationEngine({
     batchSize: options.batchSize,
@@ -297,6 +495,13 @@ export const run = async (options: RunOptions, deps: RunDeps): Promise<RunSummar
     write: postgres.write,
     warn: deps.warn,
   });
+  const saveProgress = async (position: FeaturePosition | undefined): Promise<void> => {
+    await engine.flushAll();
+    await confirmDataUnchanged(deps, inputs);
+    await lock.confirm();
+    if (position) await postgres.saveCheckpoint(position, flags, inputs);
+    else await postgres.deleteCheckpoint();
+  };
   const pipelineOptions = { prefixed: options.prefixed, targetLangs: options.targetLangs };
   let processed = 0;
   let wholeFeatureSkips = 0;
@@ -319,12 +524,10 @@ export const run = async (options: RunOptions, deps: RunDeps): Promise<RunSummar
     await engine.addFeature(plan);
     processed++;
     if (processed % options.batchSize === 0) {
-      await engine.flushAll();
-      await postgres.saveCheckpoint({ osmType: feature.osmType, osmId: feature.osmId }, flags);
+      await saveProgress({ osmType: feature.osmType, osmId: feature.osmId });
     }
   }
-  await engine.flushAll();
-  await postgres.deleteCheckpoint();
+  await saveProgress(undefined);
   const skips = engine.getSkipCounts();
   const totals: Record<string, number> = Object.fromEntries(
     (options.targetLangs ?? SUPPORTED_LANGUAGES).map(language => [language, 0]),
@@ -405,7 +608,7 @@ const UNAVAILABLE_SYSTEM_CODES = new Set([
   "ENOTFOUND",
 ]);
 
-const UNAVAILABLE_SQLSTATES = new Set(["57P01", "57P02", "57P03", "53300"]);
+const UNAVAILABLE_SQLSTATES = new Set(["57P01", "57P02", "57P03", "53300", "55P03"]);
 
 const UNAVAILABLE_PG_MESSAGES = new Set([
   "Connection terminated unexpectedly",
@@ -490,6 +693,7 @@ export const main = async (
     const summary = await run(options, {
       nominatim,
       postgres,
+      installedPackages: readInstalledPackages(),
       getTransliterate: concurrency => {
         if (concurrency <= 1) return libraryTransliterateFunction;
         pool = createTransliterationPool({ concurrency });

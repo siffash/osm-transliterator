@@ -7,3 +7,9 @@ CREATE TABLE features (
     geom     geometry(Geometry, 4326)
 );
 CREATE INDEX ON features USING btree (osm_type, osm_id);
+
+CREATE TABLE osm2pgsql_properties (
+    property text NOT NULL PRIMARY KEY,
+    value    text NOT NULL
+);
+INSERT INTO osm2pgsql_properties (property, value) VALUES ('current_timestamp', '2026-12-04T21:19:52Z');

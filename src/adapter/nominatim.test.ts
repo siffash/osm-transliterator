@@ -20,6 +20,7 @@ type World = {
   details?: Record<string, Served>;
   lookup?: Record<string, string | null>;
   lookupReply?: Served;
+  status?: Served;
 };
 
 const ok = (body: unknown): Served => ({ body });
@@ -72,6 +73,7 @@ const fakeNominatim = (world: World) => {
         .reverse();
       return served(ok(results));
     }
+    if (route(parsed) === "/status" && world.status) return served(world.status);
     return served({ status: 404, raw: "not found" });
   };
   const callsTo = (path: string) => calls.filter(call => route(call) === path);
@@ -1126,6 +1128,103 @@ describe("the default_language cache", () => {
     const batches = callsTo("/lookup").map(call => call.searchParams.get("osm_ids")!.split(","));
     expect(batches.map(batch => batch.length)).toEqual([50, 10]);
     expect(location.chain[59]).toStrictEqual({ id: "R60", defaultLanguage: "fr" });
+  });
+});
+
+describe("readDataDate", () => {
+  it("asks /status with format=json and returns data_updated as given", async () => {
+    const { adapter, calls } = setUp({
+      status: ok({
+        status: 0,
+        message: "OK",
+        data_updated: "2026-12-04T21:19:52+00:00",
+        software_version: "5.3.3",
+      }),
+    });
+    expect(await adapter.readDataDate()).toBe("2026-12-04T21:19:52+00:00");
+    expect(calls.map(call => call.href)).toEqual([`${BASE_URL}/status?format=json`]);
+  });
+
+  it.each<[string, Served, RegExp]>([
+    [
+      "a status other than 0",
+      ok({ status: 700, message: "Database connection failed" }),
+      /: Nominatim reports status 700: Database connection failed$/,
+    ],
+    [
+      "no data_updated",
+      ok({ status: 0, message: "OK" }),
+      /: the reply has no data_updated: \{"status":0,"message":"OK"\}$/,
+    ],
+    [
+      "a blank data_updated",
+      ok({ status: 0, message: "OK", data_updated: " " }),
+      /: the reply has no data_updated: /,
+    ],
+    ["a reply that is not an object", ok([]), /: the reply is not a JSON object$/],
+  ])("fails on %s", async (_, reply, message) => {
+    const { adapter } = setUp({ status: reply });
+    const error = await adapter.readDataDate().then(
+      () => undefined,
+      (thrown: unknown) => thrown as Error,
+    );
+    expect(error).not.toBeInstanceOf(NominatimUnavailableError);
+    expect(error?.message).toMatch(/^Nominatim GET http:\/\/nominatim\.test\/status\?format=json/);
+    expect(error?.message).toMatch(message);
+  });
+
+  it("is retried like any other request", async () => {
+    let failures = 1;
+    const replies: Fetch = async () =>
+      failures-- > 0
+        ? served({ status: 500, body: { status: 700, message: "Database connection failed" } })
+        : served(ok({ status: 0, message: "OK", data_updated: "2026-12-04T21:19:52+00:00" }));
+    const warnings: string[] = [];
+    const adapter = createNominatimAdapter({
+      nominatimUrl: BASE_URL,
+      findCountryBoundary: fakeCountries(),
+      fetch: replies,
+      retryDelaysMs: [0],
+      warn: line => warnings.push(line),
+    });
+    expect(await adapter.readDataDate()).toBe("2026-12-04T21:19:52+00:00");
+    expect(warnings).toHaveLength(2);
+    expect(warnings[0]).toMatch(/\/status\?format=json: HTTP 500: .*; retry 1 of 1 in 0 s$/);
+  });
+});
+
+describe("findDefaultLanguages", () => {
+  it("returns what /lookup gives for the IDs it knows, null for none, and leaves out the rest", async () => {
+    const { adapter, callsTo } = setUp({ lookup: { R61549: "fr", R7: null } });
+    const found = await adapter.findDefaultLanguages(["R61549", "R7", "R8"]);
+    expect(found).toStrictEqual(
+      new Map<string, string | null>([
+        ["R7", null],
+        ["R61549", "fr"],
+      ]),
+    );
+    expect(callsTo("/lookup")[0].searchParams.get("osm_ids")).toBe("R61549,R7,R8");
+    expect(callsTo("/lookup")[0].searchParams.get("extratags")).toBe("1");
+  });
+
+  it("does not fill the default_language cache", async () => {
+    const { adapter, callsTo } = setUp(
+      {
+        reverse: { "1,2": place(10) },
+        details: { 10: detailsReply([admin("R61549", 4)], "ca") },
+        lookup: { R61549: "fr" },
+      },
+      fakeCountries({ ca: CANADA }),
+    );
+    await adapter.findDefaultLanguages(["R61549"]);
+    await adapter.locate(1, 2);
+    expect(callsTo("/lookup")).toHaveLength(2);
+  });
+
+  it("asks nothing for no IDs", async () => {
+    const { adapter, calls } = setUp({});
+    expect(await adapter.findDefaultLanguages([])).toStrictEqual(new Map());
+    expect(calls).toEqual([]);
   });
 });
 

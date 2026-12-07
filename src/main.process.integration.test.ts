@@ -1,10 +1,13 @@
 import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
+  featuresTableOid,
   insertFeatures,
+  NOMINATIM_SETUP_DATA_DATE,
   readAllTags,
   readCheckpointRows,
   resetDatabase,
@@ -64,16 +67,31 @@ let db: ThrowawayDatabase;
 let server: Server;
 let nominatimUrl: string;
 let reply: (path: string) => Reply | Promise<Reply>;
+let statusReply: () => Reply;
 const requests: string[] = [];
+const statusRequests: string[] = [];
+
+const STATUS_OK: Reply = {
+  status: 200,
+  body: { status: 0, message: "OK", data_updated: NOMINATIM_SETUP_DATA_DATE },
+};
 
 beforeAll(async () => {
   db = await databases.create("main");
   server = createServer(async (request, response) => {
     const url = request.url ?? "";
+    const path = new URL(url, "http://localhost").pathname;
+    if (path === "/status") {
+      statusRequests.push(url);
+      const answer = statusReply();
+      response.writeHead(answer.status, { "content-type": "application/json" });
+      response.end(JSON.stringify(answer.body));
+      return;
+    }
     requests.push(url);
     let answer: Reply;
     try {
-      answer = await reply(new URL(url, "http://localhost").pathname);
+      answer = await reply(path);
     } catch (error) {
       answer = { status: 500, body: { error: String(error) } };
     }
@@ -91,6 +109,8 @@ afterAll(async () => {
 
 beforeEach(async () => {
   requests.length = 0;
+  statusRequests.length = 0;
+  statusReply = () => STATUS_OK;
   await resetDatabase(db.client);
   await insertFeatures(db.client, [
     {
@@ -159,7 +179,7 @@ describe("the built CLI as a child process", () => {
   );
 
   it(
-    "exits with code 2 when the flags differ from the saved checkpoint, asking Nominatim nothing",
+    "exits with code 2 when the flags differ from the saved checkpoint, asking Nominatim about no feature",
     async () => {
       reply = () => NO_DATA;
       const postgres = createPostgresAdapter({ dbUrl: db.url });
@@ -168,6 +188,7 @@ describe("the built CLI as a child process", () => {
         await postgres.saveCheckpoint(
           { osmType: "N", osmId: 1 },
           { includePoi: false, prefixed: true, targetLangs: ["de", "ru"] },
+          null,
         );
       } finally {
         await postgres.close();
@@ -186,6 +207,86 @@ describe("the built CLI as a child process", () => {
   );
 
   it(
+    "saves the data date, the features table and the installed packages with each checkpoint",
+    async () => {
+      await insertFeatures(db.client, [
+        {
+          osmType: "N",
+          osmId: 2,
+          tags: { place: "village", name: "Oakridge" },
+          point: { lat: 46.5, lon: -72.5 },
+        },
+      ]);
+      let calls = 0;
+      reply = () =>
+        ++calls === 1 ? NO_DATA : { status: 400, body: { error: { code: 400, message: "stop" } } };
+      const result = await runCli(cliArgs());
+      expect(result.code).toBe(1);
+      const { rows } = await db.client.query<{ inputs: Record<string, unknown> }>(
+        `SELECT inputs FROM osm_transliterator_checkpoint`,
+      );
+      const ownVersion = (
+        JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
+          version: string;
+        }
+      ).version;
+      expect(rows).toHaveLength(1);
+      expect(rows[0].inputs).toMatchObject({
+        dataDate: "2026-12-04T21:19:52Z",
+        featuresTable: await featuresTableOid(db.client),
+      });
+      expect(rows[0].inputs.packages).toEqual(
+        expect.arrayContaining([
+          `osm-transliterator@${ownVersion}`,
+          expect.stringMatching(/^transliterate-any-to-any@\d/),
+        ]),
+      );
+    },
+    PROCESS_TIMEOUT_MS + 10_000,
+  );
+
+  it(
+    "exits with code 1 before any feature when Nominatim's data date differs from features'",
+    async () => {
+      reply = () => NO_DATA;
+      statusReply = () => ({
+        status: 200,
+        body: { status: 0, message: "OK", data_updated: "2026-12-05T20:10:00+00:00" },
+      });
+      const result = await runCli(cliArgs());
+      expect(result.signal).toBeNull();
+      expect(result.code).toBe(1);
+      expect(statusRequests).toHaveLength(1);
+      expect(requests).toEqual([]);
+      expect(result.stderr).toMatch(/^Error: features and Nominatim hold data of different dates/);
+      expect(result.stderr).toContain("2026-12-04T21:19:52Z");
+      expect(result.stderr).toContain("2026-12-05T20:10:00Z");
+      expect(result.stdout).toBe("");
+      expect((await readAllTags(db.client)).N1).toEqual({ place: "village", name: "Lakeview" });
+    },
+    PROCESS_TIMEOUT_MS + 10_000,
+  );
+
+  it(
+    "retries Nominatim's /status at startup like any other request",
+    async () => {
+      reply = () => NO_DATA;
+      let failures = 1;
+      statusReply = () =>
+        failures-- > 0
+          ? { status: 500, body: { status: 700, message: "Database connection failed" } }
+          : STATUS_OK;
+      const result = await runCli(cliArgs());
+      expect(result.code).toBe(0);
+      expect(result.stderr).toMatch(
+        /^Nominatim GET .*\/status\?format=json: HTTP 500: .*; retry 1 of 10 in 1 s\n/,
+      );
+      expect(result.stdout).toContain("  de: 1\n");
+    },
+    PROCESS_TIMEOUT_MS + 10_000,
+  );
+
+  it(
     "exits with code 3 when the database cannot be reached, saying a rerun resumes",
     async () => {
       reply = () => NO_DATA;
@@ -195,6 +296,7 @@ describe("the built CLI as a child process", () => {
       expect(result.signal).toBeNull();
       expect(result.code).toBe(3);
       expect(requests).toEqual([]);
+      expect(statusRequests).toEqual([]);
       expect(result.stderr).toMatch(/^Error: .*ECONNREFUSED/);
       expect(result.stderr).toMatch(
         /\nThis looks temporary: rerun the same command later; it continues from the last saved position, if there is one\.\n$/,
@@ -283,7 +385,8 @@ describe("the built CLI as a child process", () => {
       reply = async () => {
         const { rows } = await db.client.query<{ terminated: boolean }>(
           `SELECT pg_terminate_backend(pid) AS terminated FROM pg_stat_activity
-           WHERE datname = current_database() AND pid <> pg_backend_pid()`,
+           WHERE datname = current_database() AND pid <> pg_backend_pid()
+             AND application_name <> 'osm-transliterator run lock'`,
         );
         terminated += rows.filter(row => row.terminated).length;
         await new Promise(resolve => setTimeout(resolve, 300));

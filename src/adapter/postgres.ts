@@ -15,7 +15,7 @@ export type ReadFeaturesOptions = {
   pageSize?: number;
 };
 
-export type PostgresAdapterOptions = { dbUrl: string };
+export type PostgresAdapterOptions = { dbUrl: string; featuresLockTimeoutMs?: number };
 
 export type CheckpointFlags = {
   includePoi: boolean;
@@ -23,7 +23,24 @@ export type CheckpointFlags = {
   targetLangs: string[] | null;
 };
 
-export type Checkpoint = { position: FeaturePosition; flags: CheckpointFlags };
+export type Checkpoint = { position: FeaturePosition; flags: CheckpointFlags; inputs: unknown };
+
+export type ImportInfo = {
+  featuresTable?: number;
+  hasOsm2pgsqlProperties: boolean;
+  dataDate?: string;
+};
+
+export type DefaultLanguageBoundary = { id: string; defaultLanguage: string };
+
+export type RunLock =
+  | {
+      acquired: true;
+      holdFeatures: () => Promise<void>;
+      confirm: () => Promise<void>;
+      release: () => Promise<void>;
+    }
+  | { acquired: false; holderPid?: number };
 
 export type PostgresAdapter = {
   pool: pg.Pool;
@@ -32,8 +49,15 @@ export type PostgresAdapter = {
   write: Write;
   createCheckpointTable: () => Promise<void>;
   readCheckpoint: () => Promise<Checkpoint | undefined>;
-  saveCheckpoint: (position: FeaturePosition, flags: CheckpointFlags) => Promise<void>;
+  saveCheckpoint: (
+    position: FeaturePosition,
+    flags: CheckpointFlags,
+    inputs: unknown,
+  ) => Promise<void>;
   deleteCheckpoint: () => Promise<void>;
+  readImportInfo: () => Promise<ImportInfo>;
+  findDefaultLanguageBoundary: () => Promise<DefaultLanguageBoundary | undefined>;
+  lockRun: () => Promise<RunLock>;
   close: () => Promise<void>;
 };
 
@@ -89,20 +113,184 @@ const CREATE_CHECKPOINT_TABLE_SQL = `CREATE TABLE IF NOT EXISTS osm_transliterat
     osm_type   char(1)     NOT NULL,
     osm_id     bigint      NOT NULL,
     flags      jsonb       NOT NULL,
+    inputs     jsonb,
     updated_at timestamptz NOT NULL DEFAULT now()
 );`;
 
-const READ_CHECKPOINT_SQL = `SELECT osm_type, osm_id, flags FROM osm_transliterator_checkpoint WHERE id = 1`;
+const HAS_INPUTS_COLUMN_SQL = `SELECT EXISTS (
+  SELECT 1 FROM pg_attribute
+  WHERE attrelid = to_regclass('osm_transliterator_checkpoint')
+    AND attname = 'inputs'
+    AND NOT attisdropped
+) AS present`;
 
-const SAVE_CHECKPOINT_SQL = `INSERT INTO osm_transliterator_checkpoint (id, osm_type, osm_id, flags)
-VALUES (1, $1, $2, $3::jsonb)
+const ADD_INPUTS_COLUMN_SQL = `ALTER TABLE osm_transliterator_checkpoint ADD COLUMN IF NOT EXISTS inputs jsonb`;
+
+const READ_CHECKPOINT_SQL = `SELECT osm_type, osm_id, flags, inputs FROM osm_transliterator_checkpoint WHERE id = 1`;
+
+const SAVE_CHECKPOINT_SQL = `INSERT INTO osm_transliterator_checkpoint (id, osm_type, osm_id, flags, inputs)
+VALUES (1, $1, $2, $3::jsonb, $4::jsonb)
 ON CONFLICT (id) DO UPDATE
   SET osm_type = EXCLUDED.osm_type,
       osm_id = EXCLUDED.osm_id,
       flags = EXCLUDED.flags,
+      inputs = EXCLUDED.inputs,
       updated_at = now()`;
 
 const DELETE_CHECKPOINT_SQL = `DELETE FROM osm_transliterator_checkpoint`;
+
+const READ_TABLES_SQL = `SELECT to_regclass('features')::oid AS features_table,
+       to_regclass('osm2pgsql_properties') IS NOT NULL AS has_properties`;
+
+const READ_DATA_DATE_SQL = `SELECT value FROM osm2pgsql_properties WHERE property = 'current_timestamp'`;
+
+const FIND_DEFAULT_LANGUAGE_BOUNDARY_SQL = `SELECT osm_id, tags->>'default_language' AS default_language
+FROM features
+WHERE osm_type = 'R'
+  AND tags->>'boundary' = 'administrative'
+  AND tags ? 'name'
+  AND btrim(tags->>'default_language') <> ''
+  AND geom IS NOT NULL
+ORDER BY osm_id
+LIMIT 1`;
+
+export const RUN_LOCK_KEY = 0x6f736d747472616en;
+
+const TRY_LOCK_SQL = `SELECT pg_try_advisory_lock($1::bigint) AS acquired`;
+
+const RELEASE_SQL = `ROLLBACK; SELECT pg_advisory_unlock(${RUN_LOCK_KEY})`;
+
+export const FEATURES_LOCK_TIMEOUT_MS = 300_000;
+
+const WRITER_LOCK_MODES = [
+  "RowExclusiveLock",
+  "ShareRowExclusiveLock",
+  "ExclusiveLock",
+  "AccessExclusiveLock",
+];
+
+const SHARE_CONFLICTING_LOCK_MODES = [...WRITER_LOCK_MODES, "ShareUpdateExclusiveLock"];
+
+const otherSessionsOn = (modes: string[], includeAutovacuum: boolean): string =>
+  `FROM pg_locks l
+LEFT JOIN pg_stat_activity a ON a.pid = l.pid
+WHERE l.locktype = 'relation'
+  AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+  AND l.relation = to_regclass('features')
+  AND l.pid <> pg_backend_pid()
+  AND l.mode IN (${modes.map(mode => `'${mode}'`).join(", ")})` +
+  (includeAutovacuum ? "" : `\n  AND a.backend_type IS DISTINCT FROM 'autovacuum worker'`);
+
+const describedSessionsOn = (modes: string[], includeAutovacuum: boolean): string =>
+  `SELECT l.pid, l.mode, l.granted, a.usename, a.application_name, a.backend_type,
+       left(regexp_replace(a.query, '\\s+', ' ', 'g'), 200) AS query
+${otherSessionsOn(modes, includeAutovacuum)}
+ORDER BY l.pid, l.mode`;
+
+const OTHER_WRITERS_SQL = describedSessionsOn(WRITER_LOCK_MODES, false);
+
+const FEATURES_LOCKERS_SQL = describedSessionsOn(SHARE_CONFLICTING_LOCK_MODES, true);
+
+export const WRITER_GUARD_SQLSTATE = "OT001";
+
+export const WRITER_GUARD_SQL = `DO $guard$
+BEGIN
+  IF EXISTS (SELECT 1 ${otherSessionsOn(WRITER_LOCK_MODES, false)}) THEN
+    RAISE EXCEPTION 'another session is waiting to write to features'
+      USING ERRCODE = '${WRITER_GUARD_SQLSTATE}';
+  END IF;
+END
+$guard$`;
+
+export const HOLD_FEATURES_SQL = `BEGIN; LOCK TABLE features IN SHARE MODE`;
+
+export const GUARDED_COMMIT_SQL = `${WRITER_GUARD_SQL}; COMMIT`;
+
+const ASKED_FOR_FEATURES_SQL = `SELECT 1 FROM pg_locks
+WHERE pid = $1
+  AND locktype = 'relation'
+  AND relation = to_regclass('features')
+  AND mode = 'ShareLock'`;
+
+const CANCEL_SQL = `SELECT pg_cancel_backend($1)`;
+
+const SESSION_TIMEOUTS_OFF_SQL = `SELECT set_config(name, '0', false) FROM pg_settings
+WHERE name IN ('idle_session_timeout', 'idle_in_transaction_session_timeout', 'transaction_timeout')`;
+
+const BACKEND_PID_SQL = `SELECT pg_backend_pid() AS pid`;
+
+export const LOCK_APPLICATION = "osm-transliterator run lock";
+
+const NOT_HELD_MESSAGE =
+  "features is no longer held by this run, so the run may neither read nor write it any more";
+
+type Session = { client: pg.Client; pid: number };
+
+type Held = { active: Session; standby: Session };
+
+type Hold = { held?: Held };
+
+type Settled = { done: boolean; outcome: Promise<{ error?: unknown }> };
+
+const settle = (promise: Promise<unknown>): Settled => {
+  const settled: Settled = {
+    done: false,
+    outcome: promise.then(
+      () => ({}),
+      (error: unknown) => ({ error }),
+    ),
+  };
+  void settled.outcome.then(() => {
+    settled.done = true;
+  });
+  return settled;
+};
+
+const codeOf = (error: unknown): unknown =>
+  typeof error === "object" && error !== null ? (error as { code?: unknown }).code : undefined;
+
+type OtherSession = {
+  pid: number;
+  mode: string;
+  granted: boolean;
+  usename: string | null;
+  application_name: string | null;
+  backend_type: string | null;
+  query: string | null;
+};
+
+const describeSession = (session: OtherSession): string => {
+  const who = [
+    session.usename ? `user ${session.usename}` : "",
+    session.application_name ? `application ${session.application_name}` : "",
+    session.backend_type && session.backend_type !== "client backend" ? session.backend_type : "",
+  ].filter(part => part !== "");
+  const lock = `${session.mode}${session.granted ? "" : ", waiting"}`;
+  return `pid ${session.pid} (${[...who, lock].join(", ")}): ${session.query ?? "query not visible"}`;
+};
+
+const describeSessions = (sessions: OtherSession[]): string =>
+  sessions.map(session => `  ${describeSession(session)}\n`).join("");
+
+class FeaturesHoldError extends Error {}
+
+const otherWritersError = (sessions: OtherSession[]): Error =>
+  new FeaturesHoldError(
+    "Another session is writing to features, which only osm-transliterator may do while a run is unfinished:\n" +
+      (describeSessions(sessions) || "  (it has finished already)\n") +
+      "Stop that session or let it finish, then rerun the same command to resume.",
+  );
+
+const describeTimeout = (ms: number): string => (ms % 1000 === 0 ? `${ms / 1000} s` : `${ms} ms`);
+
+const LOCK_HOLDER_SQL = `SELECT pid FROM pg_locks
+WHERE locktype = 'advisory'
+  AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+  AND classid = $1::bigint::oid
+  AND objid = $2::bigint::oid
+  AND objsubid = 1
+  AND granted
+LIMIT 1`;
 
 const WRITE_SQL = `UPDATE features f SET tags = tags || jsonb_build_object($3::text, u.v)
 FROM unnest($1::char(1)[], $2::bigint[], $4::text[]) AS u(osm_type, id, v)
@@ -190,11 +378,116 @@ const toFeatureRow = (row: PageRow): FeatureRow => ({
   lon: row.lon,
 });
 
-export const createPostgresAdapter = ({ dbUrl }: PostgresAdapterOptions): PostgresAdapter => {
-  const pool = new pg.Pool({ connectionString: dbUrl });
+export const createPostgresAdapter = ({
+  dbUrl,
+  featuresLockTimeoutMs = FEATURES_LOCK_TIMEOUT_MS,
+}: PostgresAdapterOptions): PostgresAdapter => {
+  const pool = new pg.Pool({
+    connectionString: dbUrl,
+    onConnect: async client => {
+      await client.query(`SET lock_timeout = ${featuresLockTimeoutMs}`);
+    },
+  });
+  const lockClients = new Set<pg.Client>();
+  let hold: Hold | undefined;
+  let queue: Promise<unknown> = Promise.resolve();
+
+  const serially = <T>(task: () => Promise<T>): Promise<T> => {
+    const result = queue.then(task);
+    queue = result.catch(() => undefined);
+    return result;
+  };
+
+  const heldBy = (current: Hold): Held => {
+    if (current.held === undefined) throw new Error(NOT_HELD_MESSAGE);
+    return current.held;
+  };
+
+  const queryFeatures = <R extends pg.QueryResultRow>(
+    query: pg.QueryConfig,
+  ): Promise<pg.QueryResult<R>> => {
+    const current = hold;
+    if (current === undefined) return pool.query<R>(query);
+    return serially(() => heldBy(current).active.client.query<R>(query));
+  };
+
+  const otherSessions = async (client: pg.Client, sql: string): Promise<OtherSession[]> =>
+    (await client.query<OtherSession>(sql)).rows;
+
+  const openSession = async (client: pg.Client): Promise<Session> => {
+    await client.connect();
+    await client.query(SESSION_TIMEOUTS_OFF_SQL);
+    const { rows } = await client.query<{ pid: number }>(BACKEND_PID_SQL);
+    return { client, pid: rows[0].pid };
+  };
+
+  const newClient = (): pg.Client => {
+    const client = new pg.Client({ connectionString: dbUrl, application_name: LOCK_APPLICATION });
+    client.on("error", () => undefined);
+    lockClients.add(client);
+    return client;
+  };
+
+  const endClient = async (client: pg.Client): Promise<void> => {
+    if (!lockClients.delete(client)) return;
+    await client.end();
+  };
+
+  const lockTimeoutError = async (session: Session, error: unknown): Promise<Error> => {
+    await session.client.query("ROLLBACK");
+    const sessions = await otherSessions(session.client, FEATURES_LOCKERS_SQL);
+    return new FeaturesHoldError(
+      `Could not lock features within ${describeTimeout(featuresLockTimeoutMs)}; it is locked by:\n` +
+        (describeSessions(sessions) || "  (no session holds it any more)\n") +
+        "Rerun the same command later; it resumes.",
+      { cause: error },
+    );
+  };
+
+  const waitUntilAsked = async (active: Session, standby: Session, asked: Settled) => {
+    const deadline = Date.now() + featuresLockTimeoutMs;
+    while (!asked.done) {
+      const { rows } = await active.client.query(ASKED_FOR_FEATURES_SQL, [standby.pid]);
+      if (rows.length > 0) return;
+      if (Date.now() > deadline) {
+        throw new Error(
+          `The run's second connection (pid ${standby.pid}) did not ask for features within ${describeTimeout(featuresLockTimeoutMs)}`,
+        );
+      }
+      await new Promise(resolve => setTimeout(resolve, 1));
+    }
+  };
+
+  const stopAsking = async (standby: Session, asked: Settled): Promise<void> => {
+    if (!asked.done) await pool.query(CANCEL_SQL, [standby.pid]).catch(() => undefined);
+    await asked.outcome;
+  };
+
+  const handOver = async ({ active, standby }: Held): Promise<Held> => {
+    const writers = await otherSessions(active.client, OTHER_WRITERS_SQL);
+    if (writers.length > 0) throw otherWritersError(writers);
+    const asked = settle(standby.client.query(HOLD_FEATURES_SQL));
+    try {
+      await waitUntilAsked(active, standby, asked);
+      if (asked.done) {
+        const { error } = await asked.outcome;
+        if (error !== undefined) throw error;
+      }
+      await active.client.query(GUARDED_COMMIT_SQL);
+    } catch (error) {
+      await stopAsking(standby, asked);
+      if (codeOf(error) !== WRITER_GUARD_SQLSTATE) throw error;
+      await active.client.query("ROLLBACK");
+      throw otherWritersError(await otherSessions(active.client, OTHER_WRITERS_SQL));
+    }
+    const { error } = await asked.outcome;
+    if (error === undefined) return { active: standby, standby: active };
+    if (codeOf(error) === "55P03") throw await lockTimeoutError(standby, error);
+    throw error;
+  };
 
   const readPage = async (options: PageQueryOptions): Promise<FeatureRow[]> => {
-    const { rows } = await pool.query<PageRow>(buildPageQuery(options));
+    const { rows } = await queryFeatures<PageRow>(buildPageQuery(options));
     return rows.map(toFeatureRow);
   };
 
@@ -217,31 +510,56 @@ export const createPostgresAdapter = ({ dbUrl }: PostgresAdapterOptions): Postgr
   }
 
   const findCountryBoundary = async (countryCode: string): Promise<CountryBoundary | undefined> => {
-    const { rows } = await pool.query<{ osm_id: string; default_language: string | null }>(
-      FIND_COUNTRY_BOUNDARY_SQL,
-      [countryCode.trim().toUpperCase()],
-    );
+    const { rows } = await queryFeatures<{ osm_id: string; default_language: string | null }>({
+      text: FIND_COUNTRY_BOUNDARY_SQL,
+      values: [countryCode.trim().toUpperCase()],
+    });
     if (rows.length === 0) return undefined;
     const { osm_id, default_language } = rows[0];
     const id = `R${Number(osm_id)}`;
     return default_language === null ? { id } : { id, defaultLanguage: default_language };
   };
 
-  const write = async (batch: WriteBatch): Promise<number> => {
-    assertNoDuplicateFeatures(batch);
+  const writeError = (batch: WriteBatch, error: unknown): Error => {
+    if (error instanceof FeaturesHoldError) return error;
+    const message = error instanceof Error ? error.message : String(error);
+    return new Error(`${batch.key} (${entryCount(batch.entries.length)}): ${message}`, {
+      cause: error,
+    });
+  };
+
+  const runWrite = async (client: pg.Client | pg.Pool, batch: WriteBatch): Promise<number> => {
     try {
-      const { rowCount } = await pool.query(buildWriteQuery(batch));
+      const { rowCount } = await client.query(buildWriteQuery(batch));
       return rowCount ?? 0;
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      throw new Error(`${batch.key} (${entryCount(batch.entries.length)}): ${message}`, {
-        cause: error,
-      });
+      throw writeError(batch, error);
     }
+  };
+
+  const write = async (batch: WriteBatch): Promise<number> => {
+    assertNoDuplicateFeatures(batch);
+    const current = hold;
+    if (current === undefined) return runWrite(pool, batch);
+    return serially(async () => {
+      const held = heldBy(current);
+      try {
+        const rowCount = await runWrite(held.active.client, batch);
+        current.held = await handOver(held).catch((error: unknown) => {
+          throw writeError(batch, error);
+        });
+        return rowCount;
+      } catch (error) {
+        current.held = undefined;
+        throw error;
+      }
+    });
   };
 
   const createCheckpointTable = async (): Promise<void> => {
     await pool.query(CREATE_CHECKPOINT_TABLE_SQL);
+    const { rows } = await pool.query<{ present: boolean }>(HAS_INPUTS_COLUMN_SQL);
+    if (!rows[0].present) await pool.query(ADD_INPUTS_COLUMN_SQL);
   };
 
   const readCheckpoint = async (): Promise<Checkpoint | undefined> => {
@@ -249,24 +567,129 @@ export const createPostgresAdapter = ({ dbUrl }: PostgresAdapterOptions): Postgr
       osm_type: OsmType;
       osm_id: string;
       flags: CheckpointFlags;
+      inputs: unknown;
     }>(READ_CHECKPOINT_SQL);
     if (rows.length === 0) return undefined;
-    const { osm_type, osm_id, flags } = rows[0];
-    return { position: { osmType: osm_type, osmId: Number(osm_id) }, flags };
+    const { osm_type, osm_id, flags, inputs } = rows[0];
+    return { position: { osmType: osm_type, osmId: Number(osm_id) }, flags, inputs };
   };
 
   const saveCheckpoint = async (
     { osmType, osmId }: FeaturePosition,
     flags: CheckpointFlags,
+    inputs: unknown,
   ): Promise<void> => {
-    await pool.query(SAVE_CHECKPOINT_SQL, [osmType, osmId, JSON.stringify(canonicalFlags(flags))]);
+    await pool.query(SAVE_CHECKPOINT_SQL, [
+      osmType,
+      osmId,
+      JSON.stringify(canonicalFlags(flags)),
+      JSON.stringify(inputs),
+    ]);
   };
 
   const deleteCheckpoint = async (): Promise<void> => {
     await pool.query(DELETE_CHECKPOINT_SQL);
   };
 
-  const close = (): Promise<void> => pool.end();
+  const readImportInfo = async (): Promise<ImportInfo> => {
+    const { rows } = await pool.query<{ features_table: string | null; has_properties: boolean }>(
+      READ_TABLES_SQL,
+    );
+    const { features_table, has_properties } = rows[0];
+    const info: ImportInfo = { hasOsm2pgsqlProperties: has_properties };
+    if (features_table !== null) info.featuresTable = Number(features_table);
+    if (has_properties) {
+      const dates = await pool.query<{ value: string | null }>(READ_DATA_DATE_SQL);
+      const value = dates.rows[0]?.value;
+      if (typeof value === "string") info.dataDate = value;
+    }
+    return info;
+  };
+
+  const findDefaultLanguageBoundary = async (): Promise<DefaultLanguageBoundary | undefined> => {
+    const { rows } = await queryFeatures<{ osm_id: string; default_language: string }>({
+      text: FIND_DEFAULT_LANGUAGE_BOUNDARY_SQL,
+    });
+    if (rows.length === 0) return undefined;
+    return { id: `R${Number(rows[0].osm_id)}`, defaultLanguage: rows[0].default_language };
+  };
+
+  const lockRun = async (): Promise<RunLock> => {
+    const client = newClient();
+    let session: Session;
+    try {
+      session = await openSession(client);
+      const { rows } = await client.query<{ acquired: boolean }>(TRY_LOCK_SQL, [
+        String(RUN_LOCK_KEY),
+      ]);
+      if (!rows[0].acquired) {
+        const holder = await client.query<{ pid: number }>(LOCK_HOLDER_SQL, [
+          String(RUN_LOCK_KEY >> 32n),
+          String(RUN_LOCK_KEY & 0xffffffffn),
+        ]);
+        await endClient(client);
+        const holderPid = holder.rows[0]?.pid;
+        return holderPid === undefined ? { acquired: false } : { acquired: false, holderPid };
+      }
+    } catch (error) {
+      await endClient(client).catch(() => undefined);
+      throw error;
+    }
+    let second: pg.Client | undefined;
+    let ownHold: Hold | undefined;
+    const confirm = async (): Promise<void> => {
+      try {
+        await client.query("SELECT 1");
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        throw new Error(`Lost the database connection that holds the run lock: ${message}`, {
+          cause: error,
+        });
+      }
+    };
+    const holdFeatures = async (): Promise<void> => {
+      const writers = await otherSessions(client, OTHER_WRITERS_SQL);
+      if (writers.length > 0) throw otherWritersError(writers);
+      second = newClient();
+      const standby = await openSession(second);
+      const setLockTimeout = `SET lock_timeout = ${featuresLockTimeoutMs}`;
+      await client.query(setLockTimeout);
+      await second.query(setLockTimeout);
+      try {
+        await client.query(HOLD_FEATURES_SQL);
+      } catch (error) {
+        if (codeOf(error) === "55P03") throw await lockTimeoutError(session, error);
+        throw error;
+      }
+      ownHold = { held: { active: session, standby } };
+      hold = ownHold;
+    };
+    const release = async (): Promise<void> => {
+      if (!lockClients.has(client)) return;
+      const releasing = ownHold;
+      if (releasing !== undefined) {
+        await serially(async () => {
+          releasing.held = undefined;
+        });
+      }
+      if (second !== undefined) {
+        await second.query("ROLLBACK").catch(() => undefined);
+        await endClient(second).catch(() => undefined);
+      }
+      await client.query(RELEASE_SQL).catch(() => undefined);
+      await endClient(client);
+    };
+    return { acquired: true, holdFeatures, confirm, release };
+  };
+
+  const close = async (): Promise<void> => {
+    if (hold !== undefined) hold.held = undefined;
+    for (const client of [...lockClients]) {
+      lockClients.delete(client);
+      await client.end().catch(() => undefined);
+    }
+    await pool.end();
+  };
 
   return {
     pool,
@@ -277,6 +700,9 @@ export const createPostgresAdapter = ({ dbUrl }: PostgresAdapterOptions): Postgr
     readCheckpoint,
     saveCheckpoint,
     deleteCheckpoint,
+    readImportInfo,
+    findDefaultLanguageBoundary,
+    lockRun,
     close,
   };
 };

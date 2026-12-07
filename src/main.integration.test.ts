@@ -1,16 +1,20 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import pg from "pg";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   checkpointTableExists,
+  featuresTableOid,
   insertFeatures,
+  NOMINATIM_SETUP_DATA_DATE,
   readAllTags,
   readCheckpointRows,
   resetDatabase,
+  SETUP_DATA_DATE,
   type SeedFeature,
   type ThrowawayDatabase,
   throwawayDatabases,
 } from "../test/throwaway-db";
 import { createNominatimAdapter, type Fetch } from "./adapter/nominatim";
-import { createPostgresAdapter, type PostgresAdapter } from "./adapter/postgres";
+import { createPostgresAdapter, type PostgresAdapter, RUN_LOCK_KEY } from "./adapter/postgres";
 import { SUPPORTED_LANGUAGES } from "./core/language-resolver";
 import {
   type Transliterate,
@@ -37,6 +41,8 @@ vi.mock("./index", async importOriginal => {
 });
 
 const databases = throwawayDatabases("osmt_main");
+
+const THIS_DATABASE = "(SELECT oid FROM pg_database WHERE datname = current_database())";
 const adapters: PostgresAdapter[] = [];
 
 const postgresFor = (db: ThrowawayDatabase): PostgresAdapter => {
@@ -78,7 +84,9 @@ type FakeNominatimOptions = {
   locations?: Record<string, FeatureLocation>;
   failOnCall?: number;
   ignored?: Record<string, number>;
-  onLocate?: (id: string) => void;
+  onLocate?: (id: string) => void | Promise<void>;
+  dataDate?: () => string;
+  defaultLanguages?: Map<string, string | null>;
 };
 
 const fakeNominatim = (features: SeedFeature[], options: FakeNominatimOptions = {}) => {
@@ -91,12 +99,19 @@ const fakeNominatim = (features: SeedFeature[], options: FakeNominatimOptions = 
       ]),
   );
   const calls: string[] = [];
+  const lookups: string[][] = [];
   return {
     calls,
+    lookups,
+    readDataDate: async () => options.dataDate?.() ?? NOMINATIM_SETUP_DATA_DATE,
+    findDefaultLanguages: async (ids: readonly string[]) => {
+      lookups.push([...ids]);
+      return new Map([...(options.defaultLanguages ?? [])].filter(([id]) => ids.includes(id)));
+    },
     locate: async (lat: number, lon: number): Promise<FeatureLocation> => {
       const id = byPoint.get(`${lat},${lon}`) ?? `unknown point ${lat},${lon}`;
       calls.push(id);
-      options.onLocate?.(id);
+      await options.onLocate?.(id);
       if (options.failOnCall === calls.length) {
         throw new Error("Nominatim GET http://nominatim.test/reverse: HTTP 503: unavailable");
       }
@@ -105,6 +120,8 @@ const fakeNominatim = (features: SeedFeature[], options: FakeNominatimOptions = 
     ignoredEntryCounts: () => ({ ...options.ignored }),
   };
 };
+
+const INSTALLED_PACKAGES = ["osm-transliterator@1.0.0", "transliterate-any-to-any@1.4.61"];
 
 const runOptions = (extra: Partial<RunOptions> = {}): RunOptions => ({
   includePoi: false,
@@ -130,6 +147,7 @@ const depsFor = (
   return {
     nominatim,
     postgres,
+    installedPackages: INSTALLED_PACKAGES,
     getTransliterate: () => libraryTransliterateFunction,
     warn: line => warnings.push(line),
     warnings,
@@ -287,12 +305,19 @@ describe("run", () => {
       expect(nominatim.calls).toEqual([]);
     });
 
-    it("resumes from a stored row whose flags match", async () => {
+    it("resumes from a stored row whose flags and inputs match", async () => {
       await seed(FIVE_VILLAGES);
       await postgres.createCheckpointTable();
       await db.client.query(
-        `INSERT INTO osm_transliterator_checkpoint (osm_type, osm_id, flags)
-         VALUES ('N', 3, '{"targetLangs": ["de", "lt", "ru"], "prefixed": false, "includePoi": false}')`,
+        `INSERT INTO osm_transliterator_checkpoint (osm_type, osm_id, flags, inputs)
+         VALUES ('N', 3, '{"targetLangs": ["de", "lt", "ru"], "prefixed": false, "includePoi": false}', $1)`,
+        [
+          {
+            packages: [...INSTALLED_PACKAGES].reverse(),
+            featuresTable: await featuresTableOid(db.client),
+            dataDate: SETUP_DATA_DATE,
+          },
+        ],
       );
       const nominatim = fakeNominatim(FIVE_VILLAGES);
       const summary = await run(runOptions(), depsFor(postgres, nominatim));
@@ -364,6 +389,434 @@ describe("run", () => {
       const resumed = await run(runOptions(), depsFor(postgres, fakeNominatim(FIVE_VILLAGES)));
       expect(resumed.resumed).toBe(true);
       expect(formatSummary(resumed).split("\n")[0]).toBe(RESUMED_NOTE);
+    });
+  });
+
+  describe("setup checks before the first feature", () => {
+    const QUEBEC: SeedFeature = {
+      osmType: "R",
+      osmId: 61549,
+      tags: {
+        type: "boundary",
+        boundary: "administrative",
+        admin_level: "4",
+        name: "Québec",
+        default_language: "fr",
+      },
+      point: { lat: 52, lon: -72 },
+    };
+
+    const refusedBeforeAnyFeature = async (
+      nominatim: ReturnType<typeof fakeNominatim>,
+      deps: Partial<RunDeps> = {},
+    ): Promise<Error> => {
+      const error = await rejection(run(runOptions(), depsFor(postgres, nominatim, deps)));
+      expect(nominatim.calls).toEqual([]);
+      expect(await checkpointTableExists(db.client)).toBe(false);
+      expect(exitCodeFor(error)).toBe(1);
+      return error;
+    };
+
+    it("accepts the same data date written in osm2pgsql's and Nominatim's own formats", async () => {
+      await seed(FIVE_VILLAGES);
+      const nominatim = fakeNominatim(FIVE_VILLAGES, {
+        dataDate: () => "2026-12-04T21:19:52+00:00",
+      });
+      await run(runOptions(), depsFor(postgres, nominatim));
+      expect(nominatim.calls).toHaveLength(5);
+    });
+
+    it("stops when features and Nominatim hold data of different dates", async () => {
+      await seed(FIVE_VILLAGES);
+      const nominatim = fakeNominatim(FIVE_VILLAGES, {
+        dataDate: () => "2026-12-05T20:10:00+00:00",
+      });
+      const error = await refusedBeforeAnyFeature(nominatim);
+      expect(error.message).toMatch(/^features and Nominatim hold data of different dates/);
+      expect(error.message).toContain(
+        "  features (osm2pgsql_properties current_timestamp): 2026-12-04T21:19:52Z\n",
+      );
+      expect(error.message).toContain(
+        "  Nominatim (/status data_updated):                  2026-12-05T20:10:00Z\n",
+      );
+    });
+
+    it.each(["yesterday", "2026-12-04T21:19:52"])(
+      "stops when Nominatim's data_updated is not a date with a time zone: %s",
+      async dataDate => {
+        await seed(FIVE_VILLAGES);
+        const nominatim = fakeNominatim(FIVE_VILLAGES, { dataDate: () => dataDate });
+        const error = await refusedBeforeAnyFeature(nominatim);
+        expect(error.message).toBe(
+          `Nominatim's /status gives a data_updated that is not a time with a time zone: ${JSON.stringify(dataDate)}`,
+        );
+      },
+    );
+
+    it("stops when there is no osm2pgsql_properties table", async () => {
+      await seed(FIVE_VILLAGES);
+      await db.client.query("DROP TABLE osm2pgsql_properties");
+      const error = await refusedBeforeAnyFeature(fakeNominatim(FIVE_VILLAGES));
+      expect(error.message).toMatch(/^This database has no osm2pgsql_properties table/);
+      expect(error.message).toMatch(/osm2pgsql 1\.9 or later/);
+    });
+
+    it.each([
+      ["no current_timestamp row", "DELETE FROM osm2pgsql_properties", "no such row"],
+      [
+        "a current_timestamp that is not a date",
+        "UPDATE osm2pgsql_properties SET value = '' WHERE property = 'current_timestamp'",
+        '""',
+      ],
+    ])("stops on %s in osm2pgsql_properties", async (_, statement, shown) => {
+      await seed(FIVE_VILLAGES);
+      await db.client.query(statement);
+      const error = await refusedBeforeAnyFeature(fakeNominatim(FIVE_VILLAGES));
+      expect(error.message).toContain(
+        `osm2pgsql_properties has no usable current_timestamp (${shown})`,
+      );
+    });
+
+    it("stops when there is no features table", async () => {
+      await db.client.query("DROP TABLE features");
+      const error = await refusedBeforeAnyFeature(fakeNominatim([]));
+      expect(error.message).toMatch(/^This database has no features table/);
+    });
+
+    it("stops when Nominatim has no default_language for a boundary that has one in features", async () => {
+      await seed([QUEBEC, ...FIVE_VILLAGES]);
+      const nominatim = fakeNominatim(FIVE_VILLAGES, {
+        defaultLanguages: new Map([["R61549", null]]),
+      });
+      const error = await refusedBeforeAnyFeature(nominatim);
+      expect(nominatim.lookups).toEqual([["R61549"]]);
+      expect(error.message).toBe(
+        "Nominatim was not imported with the extratags style: its /lookup gives no default_language " +
+          "for R61549, which has default_language=fr in features. Without it no region language is " +
+          "ever found. Re-import Nominatim with the extratags style (README, Setup step 3).",
+      );
+    });
+
+    it("goes on when Nominatim has that boundary's default_language", async () => {
+      await seed([QUEBEC, ...FIVE_VILLAGES]);
+      const nominatim = fakeNominatim(FIVE_VILLAGES, {
+        defaultLanguages: new Map([["R61549", "fr"]]),
+      });
+      const deps = depsFor(postgres, nominatim);
+      await run(runOptions(), deps);
+      expect(nominatim.lookups).toEqual([["R61549"]]);
+      expect(deps.warnings).toEqual([]);
+    });
+
+    it("warns and goes on when Nominatim does not know that boundary at all", async () => {
+      await seed([QUEBEC, ...FIVE_VILLAGES]);
+      const nominatim = fakeNominatim(FIVE_VILLAGES);
+      const deps = depsFor(postgres, nominatim);
+      await run(runOptions(), deps);
+      expect(deps.warnings).toEqual([
+        "Could not check Nominatim's import style: its /lookup does not know R61549, which has default_language=fr in features.",
+      ]);
+      expect(nominatim.calls).toHaveLength(6);
+    });
+
+    it("makes no style check when no boundary in features has a default_language", async () => {
+      await seed(FIVE_VILLAGES);
+      const nominatim = fakeNominatim(FIVE_VILLAGES);
+      await run(runOptions(), depsFor(postgres, nominatim));
+      expect(nominatim.lookups).toEqual([]);
+    });
+  });
+
+  describe("inputs saved with the checkpoint", () => {
+    const refusedResume = async (
+      nominatim: ReturnType<typeof fakeNominatim>,
+      deps: Partial<RunDeps> = {},
+    ): Promise<Error> => {
+      const savedRow = await readCheckpointRows(db.client);
+      const error = await rejection(run(runOptions(), depsFor(postgres, nominatim, deps)));
+      expect(error.message).toMatch(
+        /^The saved checkpoint in osm_transliterator_checkpoint \(at N2\) was made with different inputs:\n/,
+      );
+      expect(error.message).toMatch(
+        /\nNames already written are never replaced, so going on would mix names made from different inputs\. Either put the saved inputs back and rerun the same command to resume, or start over: delete the checkpoint row \(DELETE FROM osm_transliterator_checkpoint;\) and run again on a fresh import of features\.$/,
+      );
+      expect(exitCodeFor(error)).toBe(1);
+      expect(nominatim.calls).toEqual([]);
+      expect(await readCheckpointRows(db.client)).toEqual(savedRow);
+      return error;
+    };
+
+    it("saves the data date, the features table and the installed packages", async () => {
+      await seed(FIVE_VILLAGES);
+      await killAfterSecondFeature(runOptions());
+      const { rows } = await db.client.query(`SELECT inputs FROM osm_transliterator_checkpoint`);
+      expect(rows[0].inputs).toStrictEqual({
+        dataDate: SETUP_DATA_DATE,
+        featuresTable: await featuresTableOid(db.client),
+        packages: INSTALLED_PACKAGES,
+      });
+    });
+
+    it("refuses to resume after a package changed", async () => {
+      await seed(FIVE_VILLAGES);
+      await killAfterSecondFeature(runOptions());
+      const error = await refusedResume(fakeNominatim(FIVE_VILLAGES), {
+        installedPackages: [
+          "@scope/new@1.0.0",
+          "osm-transliterator@1.0.0",
+          "transliterate-any-to-any@1.4.62",
+        ],
+      });
+      expect(error.message).toContain(
+        "was made with different inputs:\n" +
+          "  package @scope/new: was not installed, now 1.0.0\n" +
+          "  package transliterate-any-to-any: was 1.4.61, now 1.4.62\n" +
+          "Names already written",
+      );
+    });
+
+    it("names a package that is gone, and lists every installed version of one package", async () => {
+      await seed(FIVE_VILLAGES);
+      await killAfterSecondFeature(runOptions());
+      const error = await refusedResume(fakeNominatim(FIVE_VILLAGES), {
+        installedPackages: ["osm-transliterator@1.0.0", "pinyin-pro@3.29.4", "pinyin-pro@3.30.0"],
+      });
+      expect(error.message).toContain(
+        "was made with different inputs:\n" +
+          "  package pinyin-pro: was not installed, now 3.29.4 and 3.30.0\n" +
+          "  package transliterate-any-to-any: was 1.4.61, now not installed\n" +
+          "Names already written",
+      );
+    });
+
+    it("refuses to resume after features was re-imported", async () => {
+      await seed(FIVE_VILLAGES);
+      await killAfterSecondFeature(runOptions());
+      await db.client.query(
+        `ALTER TABLE features RENAME TO features_before;
+         CREATE TABLE features (LIKE features_before INCLUDING ALL);
+         INSERT INTO features SELECT * FROM features_before;
+         DROP TABLE features_before;`,
+      );
+      const error = await refusedResume(fakeNominatim(FIVE_VILLAGES));
+      expect(error.message).toContain(
+        "\n  features is not the same table any more: it was re-imported, or restored from a backup\n",
+      );
+    });
+
+    it("refuses to resume after features and Nominatim both moved to a newer extract", async () => {
+      await seed(FIVE_VILLAGES);
+      await killAfterSecondFeature(runOptions());
+      await db.client.query(
+        `UPDATE osm2pgsql_properties SET value = '2026-12-06T08:00:00Z' WHERE property = 'current_timestamp'`,
+      );
+      const nominatim = fakeNominatim(FIVE_VILLAGES, {
+        dataDate: () => "2026-12-06T08:00:00+00:00",
+      });
+      const error = await refusedResume(nominatim);
+      expect(error.message).toContain(
+        "\n  data date of features and Nominatim: was 2026-12-04T21:19:52Z, now 2026-12-06T08:00:00Z\n",
+      );
+    });
+
+    it("refuses to resume from a row saved by a version that recorded no inputs", async () => {
+      await seed(FIVE_VILLAGES);
+      await killAfterSecondFeature(runOptions());
+      await db.client.query(`UPDATE osm_transliterator_checkpoint SET inputs = NULL`);
+      const error = await refusedResume(fakeNominatim(FIVE_VILLAGES));
+      expect(error.message).toContain(
+        "\n  the checkpoint was saved by an earlier osm-transliterator, which did not record its inputs\n",
+      );
+    });
+
+    it("stops at the next checkpoint when Nominatim's data changes during the run, and resumes once it is back", async () => {
+      await seed(FIVE_VILLAGES);
+      let dataDate = NOMINATIM_SETUP_DATA_DATE;
+      const changing = fakeNominatim(FIVE_VILLAGES, {
+        dataDate: () => dataDate,
+        onLocate: id => {
+          if (id === "N3") dataDate = "2026-12-05T03:00:00+00:00";
+        },
+      });
+      const error = await rejection(run(runOptions(), depsFor(postgres, changing)));
+      expect(error.message).toMatch(/^features and Nominatim hold data of different dates/);
+      expect(exitCodeFor(error)).toBe(1);
+      expect(changing.calls).toEqual(["N1", "N2", "N3", "N4"]);
+      expect(await readCheckpointRows(db.client)).toMatchObject([{ position: "N2" }]);
+
+      const nominatim = fakeNominatim(FIVE_VILLAGES);
+      const summary = await run(runOptions(), depsFor(postgres, nominatim));
+      expect(summary.resumed).toBe(true);
+      expect(nominatim.calls).toEqual(["N3", "N4", "N5"]);
+    });
+
+    it("does not delete the checkpoint when the data changed after the last one", async () => {
+      await seed(FIVE_VILLAGES);
+      let dataDate = NOMINATIM_SETUP_DATA_DATE;
+      const changing = fakeNominatim(FIVE_VILLAGES, {
+        dataDate: () => dataDate,
+        onLocate: id => {
+          if (id === "N5") dataDate = "2026-12-05T03:00:00+00:00";
+        },
+      });
+      await rejection(run(runOptions(), depsFor(postgres, changing)));
+      expect(await readCheckpointRows(db.client)).toMatchObject([{ position: "N4" }]);
+    });
+  });
+
+  describe("one run per database", () => {
+    it("refuses to start while another run holds the lock, naming its backend pid", async () => {
+      await seed(FIVE_VILLAGES);
+      const other = new pg.Client({ connectionString: db.url });
+      await other.connect();
+      try {
+        await other.query(`SELECT pg_advisory_lock($1::bigint)`, [String(RUN_LOCK_KEY)]);
+        const { rows } = await other.query<{ pid: number }>(`SELECT pg_backend_pid() AS pid`);
+        const nominatim = fakeNominatim(FIVE_VILLAGES);
+        const error = await rejection(run(runOptions(), depsFor(postgres, nominatim)));
+        expect(error.message).toBe(
+          `Another osm-transliterator run is already working on this database (PostgreSQL backend pid ${rows[0].pid}). ` +
+            "Only one run may work on a database at a time: wait for it to finish, or stop it, then rerun.",
+        );
+        expect(exitCodeFor(error)).toBe(1);
+        expect(nominatim.calls).toEqual([]);
+        expect(await checkpointTableExists(db.client)).toBe(false);
+      } finally {
+        await other.end();
+      }
+      const summary = await run(runOptions(), depsFor(postgres, fakeNominatim(FIVE_VILLAGES)));
+      expect(summary.resumed).toBe(false);
+    });
+
+    it("releases both locks after a failed run, so the rerun can resume", async () => {
+      await seed(FIVE_VILLAGES);
+      await killAfterSecondFeature(runOptions());
+      const { rows } = await db.client.query(
+        `SELECT locktype, mode FROM pg_locks
+          WHERE database = ${THIS_DATABASE} AND pid <> pg_backend_pid()
+            AND (locktype = 'advisory' OR relation = 'features'::regclass)`,
+      );
+      expect(rows).toEqual([]);
+      const nominatim = fakeNominatim(FIVE_VILLAGES);
+      const summary = await run(runOptions(), depsFor(postgres, nominatim));
+      expect(summary.resumed).toBe(true);
+      expect(nominatim.calls).toEqual(["N3", "N4", "N5"]);
+    });
+
+    it("stops at its next write when the lock's connection is lost (exit 3)", async () => {
+      await seed(FIVE_VILLAGES);
+      const nominatim = fakeNominatim(FIVE_VILLAGES, {
+        onLocate: async id => {
+          if (id !== "N3") return;
+          await db.client.query(
+            `SELECT pg_terminate_backend(pid) FROM pg_locks
+              WHERE locktype = 'advisory' AND granted AND database = ${THIS_DATABASE}`,
+          );
+        },
+      });
+      const error = await rejection(run(runOptions(), depsFor(postgres, nominatim)));
+      expect(error.message).toMatch(/^name:[a-z]+ \(2 entries\): /);
+      expect(exitCodeFor(error)).toBe(3);
+      expect(await readCheckpointRows(db.client)).toMatchObject([{ position: "N2" }]);
+    });
+
+    it("stops at the next confirmation when the lock's connection is lost and nothing was written since", async () => {
+      await seed(FIVE_VILLAGES);
+      const nominatim = fakeNominatim(FIVE_VILLAGES, {
+        onLocate: async id => {
+          if (id !== "N3") return;
+          await db.client.query(
+            `SELECT pg_terminate_backend(pid) FROM pg_locks
+              WHERE locktype = 'advisory' AND granted AND database = ${THIS_DATABASE}`,
+          );
+        },
+      });
+      const error = await rejection(
+        run(
+          runOptions(),
+          depsFor(postgres, nominatim, {
+            getTransliterate: () => async texts => texts.map(() => ""),
+          }),
+        ),
+      );
+      expect(error.message).toMatch(/^Lost the database connection that holds the run lock: /);
+      expect(exitCodeFor(error)).toBe(3);
+      expect(await readCheckpointRows(db.client)).toMatchObject([{ position: "N2" }]);
+    });
+  });
+
+  describe("only this run writes to features", () => {
+    const otherSessions: pg.Client[] = [];
+
+    const otherSession = async (): Promise<{ client: pg.Client; pid: number }> => {
+      const client = new pg.Client({ connectionString: db.url });
+      await client.connect();
+      otherSessions.push(client);
+      const { rows } = await client.query<{ pid: number }>(`SELECT pg_backend_pid() AS pid`);
+      return { client, pid: rows[0].pid };
+    };
+
+    const waitUntilWaiting = async (pid: number): Promise<void> => {
+      for (let attempt = 0; attempt < 100; attempt++) {
+        const { rows } = await db.client.query(
+          `SELECT 1 FROM pg_locks WHERE pid = $1 AND NOT granted`,
+          [pid],
+        );
+        if (rows.length > 0) return;
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      throw new Error(`pid ${pid} never waited for a lock`);
+    };
+
+    afterEach(async () => {
+      for (const client of otherSessions.splice(0)) await client.end().catch(() => undefined);
+    });
+
+    it("refuses to start while another session has an unfinished write to features", async () => {
+      await seed(FIVE_VILLAGES);
+      const { client, pid } = await otherSession();
+      await client.query(`BEGIN; UPDATE features SET tags = tags WHERE osm_id = 5`);
+      const nominatim = fakeNominatim(FIVE_VILLAGES);
+      const error = await rejection(run(runOptions(), depsFor(postgres, nominatim)));
+      await client.query("ROLLBACK");
+      expect(error.message).toMatch(/^Another session is writing to features/);
+      expect(error.message).toContain(`\n  pid ${pid} (`);
+      expect(exitCodeFor(error)).toBe(1);
+      expect(nominatim.calls).toEqual([]);
+      expect(await checkpointTableExists(db.client)).toBe(false);
+    });
+
+    it("holds another session's write back, stops at its own next write, and resumes once that session is done", async () => {
+      await seed(FIVE_VILLAGES);
+      const { client, pid } = await otherSession();
+      let otherWrite: Promise<unknown> | undefined;
+      const nominatim = fakeNominatim(FIVE_VILLAGES, {
+        onLocate: async id => {
+          if (id !== "N3") return;
+          otherWrite = client.query(
+            `UPDATE features SET tags = tags || '{"name:de": "Fairfield-Ost"}' WHERE osm_id = 5`,
+          );
+          await waitUntilWaiting(pid);
+        },
+      });
+      const error = await rejection(run(runOptions(), depsFor(postgres, nominatim)));
+      expect(error.message).toMatch(/^Another session is writing to features/);
+      expect(error.message).toContain(`\n  pid ${pid} (`);
+      expect(error.message).toContain("RowExclusiveLock, waiting): UPDATE features SET tags");
+      expect(exitCodeFor(error)).toBe(1);
+      expect(await readCheckpointRows(db.client)).toMatchObject([{ position: "N2" }]);
+      await otherWrite;
+      const before = await readAllTags(db.client);
+      expect(Object.keys(before.N3).filter(key => key.startsWith("name:"))).toEqual([]);
+      expect(before.N5["name:de"]).toBe("Fairfield-Ost");
+
+      const summary = await run(runOptions(), depsFor(postgres, fakeNominatim(FIVE_VILLAGES)));
+      expect(summary.resumed).toBe(true);
+      const after = await readAllTags(db.client);
+      expect(after.N5["name:de"]).toBe("Fairfield-Ost");
+      expect(Object.keys(after.N3)).toEqual(
+        expect.arrayContaining(["name:de", "name:lt", "name:ru"]),
+      );
     });
   });
 
@@ -678,11 +1131,11 @@ describe("run", () => {
       const positions: string[] = [];
       const checking: PostgresAdapter = {
         ...postgres,
-        saveCheckpoint: async (position, flags) => {
+        saveCheckpoint: async (position, flags, inputs) => {
           const id = `${position.osmType}${position.osmId}`;
           positions.push(id);
           await checkUpTo(features.findIndex(f => `${f.osmType}${f.osmId}` === id) + 1);
-          return postgres.saveCheckpoint(position, flags);
+          return postgres.saveCheckpoint(position, flags, inputs);
         },
         deleteCheckpoint: async () => {
           positions.push("end");
@@ -782,6 +1235,9 @@ describe("a restart doesn't change output", () => {
           ],
         });
       }
+      if (pathname === "/status") {
+        return json({ status: 0, message: "OK", data_updated: NOMINATIM_SETUP_DATA_DATE });
+      }
       if (pathname === "/lookup") {
         const ids = (searchParams.get("osm_ids") ?? "").split(",");
         return json(
@@ -800,6 +1256,7 @@ describe("a restart doesn't change output", () => {
       retryDelaysMs: [],
     }),
     postgres,
+    installedPackages: INSTALLED_PACKAGES,
     getTransliterate: () => libraryTransliterateFunction,
     warn: () => undefined,
   });

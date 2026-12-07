@@ -22,7 +22,7 @@ Example: a town (`place=town`) whose only name tag is `name=Saint-Jérôme`, in 
 | Node.js    | `>=22.18`; tested with v24.14.0                                                |
 | PostgreSQL | tested with 19.0                                                               |
 | PostGIS    | tested with 3.7.0 (GEOS 3.15.1)                                                |
-| osm2pgsql  | flex output; tested with 2.3.1                                                 |
+| osm2pgsql  | flex output, 1.9 or later; tested with 2.3.1                                   |
 | Nominatim  | tested with 5.3.3 (`mediagis/nominatim:5.3.3` Docker image), style `extratags` |
 
 Exact tested versions are kept in [`docs/tested-with.md`](https://github.com/siffash/osm-transliterator/blob/main/docs/tested-with.md).
@@ -101,7 +101,7 @@ osm2pgsql -O flex -S "$(npm root -g)/osm-transliterator/import/features.lua" --s
 - `-S` is the import config from the global install. After a folder install, give `node_modules/osm-transliterator/import/features.lua` in that folder; in a source checkout, `import/features.lua`.
 - `--slim` keeps working data in the database instead of RAM. Add `--cache <MB>` to size the node cache (a bit more than the `.pbf` size, or about 75% of RAM if that is smaller).
 - `--drop` removes the working tables at the end. The tool never applies change files.
-- Result: the table `features (osm_type char(1), osm_id bigint, tags jsonb, geom geometry(Geometry, 4326))` with one index, on `(osm_type, osm_id)`. It holds every tagged node and way, and every `multipolygon`, `boundary` and `waterway` relation; the tool itself picks the features in scope (see What it writes). Rows whose geometry could not be built are kept, with `geom` NULL. osm2pgsql also writes its own small `osm2pgsql_properties` table, which the tool does not use.
+- Result: the table `features (osm_type char(1), osm_id bigint, tags jsonb, geom geometry(Geometry, 4326))` with one index, on `(osm_type, osm_id)`. It holds every tagged node and way, and every `multipolygon`, `boundary` and `waterway` relation; the tool itself picks the features in scope (see What it writes). Rows whose geometry could not be built are kept, with `geom` NULL. osm2pgsql also writes its own small `osm2pgsql_properties` table. The tool reads its `current_timestamp` (the time of the newest object in the file) to check that Nominatim was imported from the same file, so keep the table.
 - Do not use your own import config: the tool depends on this exact table shape, on the 4326 projection, and on no row being dropped for bad geometry.
 
 Check it:
@@ -112,12 +112,12 @@ psql -d osm -c 'SELECT count(*) FROM features;'
 
 ### 3. Run Nominatim from the same file
 
-Nominatim must be imported with the `extratags` style, which keeps each boundary's `default_language` tag. With any other style nothing fails, but no region language is ever found, so the tool falls back to the country's single official language (when the country has exactly one) or to weaker guesses.
+Nominatim must be imported with the `extratags` style, which keeps each boundary's `default_language` tag. With any other style no region language would ever be found, so the tool checks the style before it starts (see Checks the tool makes).
 
 - **Docker** (`mediagis/nominatim`): the image defaults to the `full` style, so set `IMPORT_STYLE=extratags`.
 - **Native install**: `extratags` is already Nominatim's default (`NOMINATIM_IMPORT_STYLE` in the project's `.env`); leave it.
 
-Keep it frozen: no replication updates and no re-import while a run (or one of its resumes) is unfinished.
+Keep it frozen: no replication updates, and no re-import from another file, while a run (or one of its resumes) is unfinished. The tool stops when Nominatim's data date changes.
 
 With Docker (put the `.pbf` file in `/path/to/osm-data`; the first start imports it, which takes a while):
 
@@ -203,13 +203,13 @@ zsh (the macOS default shell) does not split an unquoted variable into words, so
 - **stdout**: only the summary, at the end (or the usage, for `--help`). Nothing is printed while it runs.
 - **stderr**: errors; each Nominatim retry, and the request that answers after one; and transliteration errors as they happen: the first 10 per language pair, then one line saying that further failures of that pair are only counted.
 
-| Exit code | Meaning                                                                                            | What to do                                           |
-| --------- | -------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
-| 0         | Clean finish, or `--help`                                                                          | Nothing                                              |
-| 1         | A failure that a plain rerun would most likely hit again (see "A failure stops the run" below)     | Fix the cause, then rerun the same command to resume |
-| 2         | Invalid flags, or flags that differ from the saved position. No names were written                 | Correct the command                                  |
-| 3         | Nominatim still failing after 5 minutes of retries, or the database refused or lost the connection | Rerun the same command later; it resumes             |
-| 130       | Stopped by Ctrl+C (SIGINT). No summary; the saved position is kept                                 | Rerun the same command to resume                     |
+| Exit code | Meaning                                                                                                                                                       | What to do                                           |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
+| 0         | Clean finish, or `--help`                                                                                                                                     | Nothing                                              |
+| 1         | A failure that a plain rerun would most likely hit again (see "A failure stops the run" and "Checks the tool makes" below)                                    | Fix the cause, then rerun the same command to resume |
+| 2         | Invalid flags, or flags that differ from the saved position. No names were written                                                                            | Correct the command                                  |
+| 3         | Nominatim still failing after 5 minutes of retries, the database refused or lost the connection, or `features` stayed locked by another session for 5 minutes | Rerun the same command later; it resumes             |
+| 130       | Stopped by Ctrl+C (SIGINT). No summary; the saved position is kept                                                                                            | Rerun the same command to resume                     |
 
 After exit 3, stderr has a second line: `This looks temporary: rerun the same command later; it continues from the last saved position, if there is one.` A wrong host or port in `--db-url` or `--nominatim-url` also gives exit 3, so a script that reruns on 3 should give up after a few tries:
 
@@ -258,23 +258,41 @@ Features are processed in a fixed order: nodes (`N`), then relations (`R`), then
 ## Stopping, resuming, restarting
 
 - **Stop**: Ctrl+C or kill, at any moment. No data is lost: the position is saved only after every write it covers has finished.
-- **Resume**: run the same command again with the same `--include-poi`, `--target-langs` and `--prefixed`. `--batch-size` and `--concurrency` may differ.
+- **Resume**: run the same command again with the same `--include-poi`, `--target-langs` and `--prefixed`, on the same inputs (see Checks the tool makes). `--batch-size` and `--concurrency` may differ.
 - **Different flags while a position is saved**: refused with exit 2 and a message naming both flag sets. Either rerun with the saved flags, or delete the position to start over:
 
 ```sh
 psql -d osm -c 'DELETE FROM osm_transliterator_checkpoint;'
 ```
 
+- **Different inputs while a position is saved**: refused with exit 1 and a message naming what changed (see Checks the tool makes).
 - **Clean finish**: the saved row is deleted (the table stays, empty).
 - **Nominatim hiccups are retried**: when a request can't connect, times out (60 seconds) or gets HTTP 429 or 5xx, the tool waits and tries again, 10 times: 1, 2, 4, 8, 15, 30 seconds, then 1 minute four times. That is about 5 minutes of waiting, plus the requests' own time (up to about 16 minutes when every try times out). Each retry is a line on stderr, ending in `; retry 3 of 10 in 4 s`. If Nominatim answers, the run goes on; if not, it stops with exit 3.
 - **A failure stops the run**: a Nominatim error that a retry can't fix (another HTTP error, a malformed reply, a certificate error on `https`, a port that Node's `fetch` refuses to use, such as 6000), Nominatim still failing after its retries, a failed database write, a lost database connection (not retried), a crashed worker. Nothing is skipped. An error while handling one feature starts with that feature's type and ID (e.g. `N13308608377: Nominatim GET … request failed: fetch failed (cause: ECONNREFUSED; connect ECONNREFUSED ::1:8080; connect ECONNREFUSED 127.0.0.1:8080) (still failing after 10 retries over 5 min 1 s)`); a failed write names the tag key and the number of entries in the batch. Fix the cause if there is one, then rerun the same command to resume. The exit code says which kind of failure it was (see Output and exit codes).
 - **A transliteration library error never stops the run**: that one name in that one language is skipped, counted, and reported on stderr.
 
-### Operator rules (nothing enforces these)
+### Checks the tool makes
 
-- The tool must be the only writer to `features`, and only one run may work on a database at a time.
-- Nominatim's data and the installed tool must not change between the start of a run and its end, resumes included: don't update or reinstall the package until the run has finished.
-- Before re-importing `features`, delete the checkpoint table: `DROP TABLE IF EXISTS osm_transliterator_checkpoint;` (the tool recreates it). The tool cannot detect a re-import.
+Names already written are never replaced, so a run made with the wrong inputs could only be undone by a fresh import. The tool therefore checks its inputs, and stops with exit 1 before it writes anything when one is wrong:
+
+- **One run per database.** Each run holds a PostgreSQL advisory lock on its database until it ends. A second run on the same database stops at once, naming the PostgreSQL backend pid of the run that holds the lock. If the connection holding the lock is lost, the run stops at its next write or checkpoint, with exit 3; if its second connection (below) is lost, at its next write.
+- **No other writer to `features`.** Once the same-extract check below has passed, the run holds `features` in `SHARE` mode until it ends, on two connections of its own (both shown as application `osm-transliterator run lock` in `pg_stat_activity`). Reading `features` stays possible, but any other session's `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `COPY` or `DROP` on it has to wait. The run's own writes go through whichever connection holds `features`, each committed at once. Before that commit, the other connection already asks for `features`, so it takes the lock over ahead of any session that asked later: `features` is never free while the run goes on. Before every commit the run also looks for a session waiting to write; if there is one, it undoes its own unfinished write and stops with exit 1, naming that session's pid, user, application and query. The run also refuses to start while another session has an unfinished write to `features`. It reads `features` through the connection that holds it, so a session waiting to `DROP` or `TRUNCATE` it cannot make the run hang.
+- **Same extract.** At the start, `osm2pgsql_properties.current_timestamp` in the database must equal `data_updated` from Nominatim's `/status`. Nominatim takes that date from its own osm2pgsql import, so the two match only when both were imported from the same file and Nominatim has not been updated since. A database without `osm2pgsql_properties` (osm2pgsql older than 1.9, or a table made by hand) is refused.
+- **Nominatim's import style.** At the start, the tool takes the administrative boundary relation with the lowest ID that has a name, a geometry and a `default_language` in `features`, and asks Nominatim's `/lookup` for it. If Nominatim gives no `default_language` for it, Nominatim was not imported with the `extratags` style, and the run stops. If Nominatim does not know that relation at all, the tool only prints a warning on stderr and goes on. If no boundary in `features` has a `default_language`, there is nothing to check.
+- **Nothing changes during the run.** The data date is checked again before every checkpoint is saved, and before the checkpoint is deleted at the end, together with the identity of the `features` table, which a re-import or a restore changes. When either changed, the run stops and the checkpoint stays at its last position.
+- **Nothing changes between resumes.** The checkpoint row also stores, in its `inputs` column, the data date, the identity of the `features` table, and the name and version of every installed package that can change the names written (this package and its transliteration libraries, recursively; not `pg`). A resume is refused when any of them differs, with a message naming each change. A row saved by an earlier version of the tool, which stored no inputs, is refused too.
+
+Either put back what changed and rerun the same command to resume, or start over: delete the checkpoint row (`DELETE FROM osm_transliterator_checkpoint;`) and run again on a fresh import of `features`.
+
+Side effects of these locks:
+
+- On its two own connections the run turns off `idle_session_timeout`, `idle_in_transaction_session_timeout` and `transaction_timeout` (those the server has), so that a server-wide setting cannot end the run's locks while it waits for Nominatim.
+- Every connection of the run waits at most 5 minutes for any lock; then the run stops with exit 3, so it never hangs on a lock.
+- Autovacuum skips `features` while a run is going (it does not wait for locks), and catches up after the run. A manual `VACUUM` or `ANALYZE` of `features`, and an anti-wraparound autovacuum, wait for the run instead, and can make the run wait for them in turn: after 5 minutes of waiting for `features`, the run stops with exit 3, naming the sessions in its way.
+- Between a stopped run and its resume nothing is held: other sessions can write to `features` then, and the resume reads it as it finds it (the checks above still catch a re-import).
+
+What is still up to you:
+
 - To regenerate names after changing inputs (a new extract, a new library version), start from a fresh import: names already written, the tool's own included, are never replaced (apart from the `name:sr` rule).
 
 ## What it writes
@@ -374,7 +392,7 @@ The first: every value is still there, except `name:sr`, the one key the tool ma
 - In zsh, write out every flag; don't store several flags in one variable.
 - To read Nominatim JSON with `grep`, allow a space after the colon (`'"key": *"[^"]*"'`), or use `jq`.
 - Homebrew's `postgresql@N` is keg-only: put `$(brew --prefix)/opt/postgresql@N/bin` on `PATH` (`/opt/homebrew/...` on Apple Silicon, `/usr/local/...` on Intel) before using `psql`, `createdb` or `pg_ctl`.
-- Don't do a real run with npx alone, outside a folder install: npx may switch to a newer version before a resume. Use an installed copy (see Install).
+- Don't do a real run with npx alone, outside a folder install: npx may switch to a newer version before a resume, which the tool then refuses (exit 1). Use an installed copy (see Install).
 - npm 11 replaces any UUID in its output with `***`. So when npm's global folder has a UUID in its path (for example a per-session temporary folder set as npm's `prefix`), `$(npm root -g)` gives a broken path. Check it with `ls` before passing it to osm2pgsql.
 - The `docs/` folder is not in the npm package; its links here go to the GitHub repository.
 

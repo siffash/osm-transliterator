@@ -1,13 +1,17 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import type { OsmType } from "../core/gap-analyzer";
+import type { WriteBatch } from "../core/transliteration-engine";
 import {
   buildPageQuery,
   createPostgresAdapter,
   type FeatureRow,
+  GUARDED_COMMIT_SQL,
+  HOLD_FEATURES_SQL,
   type PostgresAdapter,
+  WRITER_GUARD_SQLSTATE,
 } from "./postgres";
 
 const SETUP_SQL = readFileSync(
@@ -16,13 +20,15 @@ const SETUP_SQL = readFileSync(
 );
 
 const runId = `${process.pid}_${Date.now()}`;
+
+const THIS_DATABASE = "(SELECT oid FROM pg_database WHERE datname = current_database())";
 const createdDbs: string[] = [];
 const clients: pg.Client[] = [];
 const adapters: PostgresAdapter[] = [];
 
 let admin: pg.Client;
 
-type TestDatabase = { client: pg.Client; adapter: PostgresAdapter };
+type TestDatabase = { client: pg.Client; adapter: PostgresAdapter; url: string };
 
 async function createTestDatabase(suffix: string): Promise<TestDatabase> {
   const name = `osmt_pg_read_${suffix}_${runId}`;
@@ -32,9 +38,10 @@ async function createTestDatabase(suffix: string): Promise<TestDatabase> {
   await client.connect();
   clients.push(client);
   await client.query(SETUP_SQL);
-  const adapter = createPostgresAdapter({ dbUrl: `postgresql://localhost/${name}` });
+  const url = `postgresql://localhost/${name}`;
+  const adapter = createPostgresAdapter({ dbUrl: url });
   adapters.push(adapter);
-  return { client, adapter };
+  return { client, adapter, url };
 }
 
 type Row = {
@@ -597,5 +604,541 @@ describe("adapter/postgres findCountryBoundary", () => {
     ]);
     expect(await db.adapter.findCountryBoundary("fr")).toBeUndefined();
     expect(await db.adapter.findCountryBoundary("")).toBeUndefined();
+  });
+});
+
+describe("adapter/postgres readImportInfo", () => {
+  let db: TestDatabase;
+
+  beforeAll(async () => {
+    db = await createTestDatabase("import_info");
+  }, 60_000);
+
+  beforeEach(async () => {
+    await db.client.query("DROP TABLE IF EXISTS features");
+    await db.client.query("DROP TABLE IF EXISTS osm2pgsql_properties");
+    await db.client.query(SETUP_SQL);
+  });
+
+  const featuresOid = async (): Promise<number> => {
+    const { rows } = await db.client.query<{ oid: string }>(
+      `SELECT 'features'::regclass::oid AS oid`,
+    );
+    return Number(rows[0].oid);
+  };
+
+  it("reads the features table's OID and osm2pgsql's current_timestamp", async () => {
+    expect(await db.adapter.readImportInfo()).toStrictEqual({
+      featuresTable: await featuresOid(),
+      hasOsm2pgsqlProperties: true,
+      dataDate: "2026-12-04T21:19:52Z",
+    });
+  });
+
+  it("gives a re-created features table a different OID", async () => {
+    const before = await db.adapter.readImportInfo();
+    await db.client.query("DROP TABLE features");
+    await db.client.query(
+      `CREATE TABLE features (osm_type char(1) NOT NULL, osm_id bigint NOT NULL, tags jsonb,
+                              geom geometry(Geometry, 4326))`,
+    );
+    const after = await db.adapter.readImportInfo();
+    expect(after.featuresTable).toBe(await featuresOid());
+    expect(after.featuresTable).not.toBe(before.featuresTable);
+  });
+
+  it("leaves dataDate out when osm2pgsql_properties has no current_timestamp", async () => {
+    await db.client.query(`DELETE FROM osm2pgsql_properties`);
+    expect(await db.adapter.readImportInfo()).toStrictEqual({
+      featuresTable: await featuresOid(),
+      hasOsm2pgsqlProperties: true,
+    });
+  });
+
+  it("says so when there is no osm2pgsql_properties table", async () => {
+    await db.client.query("DROP TABLE osm2pgsql_properties");
+    expect(await db.adapter.readImportInfo()).toStrictEqual({
+      featuresTable: await featuresOid(),
+      hasOsm2pgsqlProperties: false,
+    });
+  });
+
+  it("leaves featuresTable out when there is no features table", async () => {
+    await db.client.query("DROP TABLE features");
+    expect(await db.adapter.readImportInfo()).toStrictEqual({
+      hasOsm2pgsqlProperties: true,
+      dataDate: "2026-12-04T21:19:52Z",
+    });
+  });
+});
+
+describe("adapter/postgres findDefaultLanguageBoundary", () => {
+  let db: TestDatabase;
+
+  const boundary = (
+    osmId: number,
+    tags: Record<string, string>,
+    wkt: string | null = SQUARE,
+    osmType: OsmType = "R",
+  ): Row => ({
+    osmType,
+    osmId,
+    tags: { type: "boundary", boundary: "administrative", admin_level: "4", name: "Q", ...tags },
+    wkt,
+  });
+
+  beforeAll(async () => {
+    db = await createTestDatabase("default_language_boundary");
+  }, 60_000);
+
+  beforeEach(async () => {
+    await db.client.query("TRUNCATE features");
+  });
+
+  it("returns the named administrative relation with the lowest ID that has a geometry", async () => {
+    await insertRows(db.client, [
+      boundary(9000, { default_language: "de" }),
+      boundary(61549, { default_language: "fr" }),
+      boundary(5, { default_language: "en" }, null),
+    ]);
+    expect(await db.adapter.findDefaultLanguageBoundary()).toStrictEqual({
+      id: "R9000",
+      defaultLanguage: "de",
+    });
+  });
+
+  it.each<[string, Row]>([
+    ["a relation without default_language", boundary(1, {})],
+    ["a blank default_language", boundary(1, { default_language: " " })],
+    [
+      "an unnamed relation",
+      {
+        osmType: "R",
+        osmId: 1,
+        tags: { boundary: "administrative", admin_level: "4", default_language: "fr" },
+        wkt: SQUARE,
+      },
+    ],
+    ["a way", boundary(1, { default_language: "fr" }, SQUARE, "W")],
+    ["boundary=disputed", boundary(1, { default_language: "fr", boundary: "disputed" })],
+    ["a NULL geom", boundary(1, { default_language: "fr" }, null)],
+  ])("finds nothing in %s", async (_label, row) => {
+    await insertRows(db.client, [row]);
+    expect(await db.adapter.findDefaultLanguageBoundary()).toBeUndefined();
+  });
+});
+
+describe("adapter/postgres lockRun", () => {
+  let db: TestDatabase;
+  const extraAdapters: PostgresAdapter[] = [];
+
+  const otherAdapter = (): PostgresAdapter => {
+    const adapter = createPostgresAdapter({ dbUrl: db.url });
+    extraAdapters.push(adapter);
+    return adapter;
+  };
+
+  beforeAll(async () => {
+    db = await createTestDatabase("lock");
+  }, 60_000);
+
+  afterAll(async () => {
+    for (const adapter of extraAdapters) await adapter.close().catch(() => undefined);
+  });
+
+  it("lets one run hold the lock and tells a second one who holds it", async () => {
+    const first = await db.adapter.lockRun();
+    expect(first.acquired).toBe(true);
+    const second = await otherAdapter().lockRun();
+    const { rows } = await db.client.query<{ pid: number }>(
+      `SELECT pid FROM pg_locks
+        WHERE locktype = 'advisory' AND granted AND database = ${THIS_DATABASE}`,
+    );
+    expect(rows).toHaveLength(1);
+    expect(second).toStrictEqual({ acquired: false, holderPid: rows[0].pid });
+    if (first.acquired) await first.release();
+    const third = await otherAdapter().lockRun();
+    expect(third.acquired).toBe(true);
+    if (third.acquired) await third.release();
+  });
+
+  it("is a lock per database: another database's run is not blocked", async () => {
+    const other = await createTestDatabase("lock_other");
+    const first = await db.adapter.lockRun();
+    const second = await other.adapter.lockRun();
+    expect([first.acquired, second.acquired]).toEqual([true, true]);
+    if (first.acquired) await first.release();
+    if (second.acquired) await second.release();
+  });
+
+  it("confirms a held lock, and fails with exit-3 material once its connection is gone", async () => {
+    const lock = await db.adapter.lockRun();
+    if (!lock.acquired) throw new Error("expected the lock");
+    await lock.confirm();
+    await db.client.query(
+      `SELECT pg_terminate_backend(pid) FROM pg_locks
+        WHERE locktype = 'advisory' AND granted AND database = ${THIS_DATABASE}`,
+    );
+    const error = await lock.confirm().then(
+      () => undefined,
+      (thrown: unknown) => thrown as Error,
+    );
+    expect(error?.message).toMatch(/^Lost the database connection that holds the run lock: /);
+    expect(error?.cause).toBeInstanceOf(Error);
+    await lock.release().catch(() => undefined);
+    const again = await otherAdapter().lockRun();
+    expect(again.acquired).toBe(true);
+    if (again.acquired) await again.release();
+  });
+
+  it("is released when the adapter is closed", async () => {
+    const adapter = otherAdapter();
+    expect((await adapter.lockRun()).acquired).toBe(true);
+    await adapter.close();
+    const next = await db.adapter.lockRun();
+    expect(next.acquired).toBe(true);
+    if (next.acquired) await next.release();
+  });
+});
+
+describe("adapter/postgres holding features during a run", () => {
+  let db: TestDatabase;
+  const others: pg.Client[] = [];
+  const extraAdapters: PostgresAdapter[] = [];
+
+  const otherSession = async (): Promise<pg.Client> => {
+    const client = new pg.Client({ connectionString: db.url });
+    await client.connect();
+    others.push(client);
+    return client;
+  };
+
+  const pidOf = async (client: pg.Client): Promise<number> =>
+    (await client.query<{ pid: number }>(`SELECT pg_backend_pid() AS pid`)).rows[0].pid;
+
+  const held = async (adapter: PostgresAdapter = db.adapter) => {
+    const lock = await adapter.lockRun();
+    if (!lock.acquired) throw new Error("expected the lock");
+    await lock.holdFeatures();
+    return lock;
+  };
+
+  const rejectionOf = async (promise: Promise<unknown>): Promise<Error> => {
+    try {
+      await promise;
+    } catch (error) {
+      return error as Error;
+    }
+    throw new Error("expected a rejection");
+  };
+
+  const waitUntilWaiting = async (pid: number): Promise<void> => {
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const { rows } = await db.client.query(
+        `SELECT 1 FROM pg_locks WHERE pid = $1 AND NOT granted`,
+        [pid],
+      );
+      if (rows.length > 0) return;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    throw new Error(`pid ${pid} never waited for a lock`);
+  };
+
+  const tagsOfN1 = async (): Promise<Record<string, string>> =>
+    (await db.client.query(`SELECT tags FROM features WHERE osm_type = 'N' AND osm_id = 1`)).rows[0]
+      .tags;
+
+  const batch = (value: string): WriteBatch => ({
+    key: "name:de",
+    guarded: false,
+    entries: [{ osmType: "N", osmId: 1, value }],
+  });
+
+  beforeAll(async () => {
+    db = await createTestDatabase("hold");
+  }, 60_000);
+
+  beforeEach(async () => {
+    await db.client.query("TRUNCATE features");
+    await insertRows(db.client, [
+      { osmType: "N", osmId: 1, tags: { place: "village", name: "Lakeview" }, wkt: POINT },
+    ]);
+  });
+
+  afterEach(async () => {
+    for (const client of others.splice(0)) await client.end().catch(() => undefined);
+  });
+
+  afterAll(async () => {
+    for (const adapter of extraAdapters) await adapter.close().catch(() => undefined);
+  });
+
+  it("commits each of its own writes at once, and still reads", async () => {
+    const lock = await held();
+    try {
+      expect(await db.adapter.write(batch("Lakeview"))).toBe(1);
+      expect((await tagsOfN1())["name:de"]).toBe("Lakeview");
+      const rows: string[] = [];
+      for await (const row of db.adapter.readFeatures({ includePoi: false })) {
+        rows.push(`${row.osmType}${row.osmId}`);
+      }
+      expect(rows).toEqual(["N1"]);
+      await lock.confirm();
+    } finally {
+      await lock.release();
+    }
+  });
+
+  it("makes another session's write wait, and stops at its own next write, naming that session", async () => {
+    const lock = await held();
+    const other = await otherSession();
+    const otherPid = await pidOf(other);
+    const otherWrite = other.query(
+      `UPDATE features SET tags = tags || '{"name:en": "Other"}' WHERE osm_id = 1`,
+    );
+    await waitUntilWaiting(otherPid);
+    const error = await rejectionOf(db.adapter.write(batch("Lakeview")));
+    expect(error.message).toMatch(
+      /^Another session is writing to features, which only osm-transliterator may do while a run is unfinished:\n/,
+    );
+    expect(error.message).toContain(
+      `\n  pid ${otherPid} (user ${process.env.USER}, RowExclusiveLock, waiting): UPDATE features SET tags = tags || '{"name:en": "Other"}' WHERE osm_id = 1\n`,
+    );
+    expect(error.message).toMatch(
+      /\nStop that session or let it finish, then rerun the same command to resume\.$/,
+    );
+    await lock.release();
+    await otherWrite;
+    expect(await tagsOfN1()).toStrictEqual({
+      place: "village",
+      name: "Lakeview",
+      "name:en": "Other",
+    });
+  });
+
+  it("refuses to start while another session has written to features in an open transaction", async () => {
+    const other = await otherSession();
+    const otherPid = await pidOf(other);
+    await other.query(`BEGIN; UPDATE features SET tags = tags WHERE osm_id = 1`);
+    const lock = await db.adapter.lockRun();
+    if (!lock.acquired) throw new Error("expected the lock");
+    try {
+      const error = await rejectionOf(lock.holdFeatures());
+      expect(error.message).toContain(
+        `\n  pid ${otherPid} (user ${process.env.USER}, RowExclusiveLock): `,
+      );
+    } finally {
+      await lock.release();
+      await other.query("ROLLBACK");
+    }
+  });
+
+  it("gives up after its lock timeout, naming the session that holds features", async () => {
+    const adapter = createPostgresAdapter({ dbUrl: db.url, featuresLockTimeoutMs: 300 });
+    extraAdapters.push(adapter);
+    const other = await otherSession();
+    const otherPid = await pidOf(other);
+    await other.query(`BEGIN; LOCK TABLE features IN SHARE UPDATE EXCLUSIVE MODE`);
+    const lock = await adapter.lockRun();
+    if (!lock.acquired) throw new Error("expected the lock");
+    try {
+      const error = await rejectionOf(lock.holdFeatures());
+      expect(error.message).toMatch(/^Could not lock features within 300 ms; it is locked by:\n/);
+      expect(error.message).toContain(
+        `\n  pid ${otherPid} (user ${process.env.USER}, ShareUpdateExclusiveLock): BEGIN; LOCK TABLE features IN SHARE UPDATE EXCLUSIVE MODE\n`,
+      );
+      expect(error.message).toMatch(/\nRerun the same command later; it resumes\.$/);
+      expect(error.cause).toMatchObject({ code: "55P03" });
+      expect(await adapter.write(batch("Pool"))).toBe(1);
+    } finally {
+      await lock.release();
+      await other.query("ROLLBACK");
+    }
+  });
+
+  it("sends a guard with its commit that refuses to commit while a writer waits", async () => {
+    const run = await otherSession();
+    const other = await otherSession();
+    const otherPid = await pidOf(other);
+    await run.query(HOLD_FEATURES_SQL);
+    await run.query(`UPDATE features SET tags = tags || '{"name:fr": "Run"}' WHERE osm_id = 1`);
+    const otherWrite = other.query(
+      `UPDATE features SET tags = tags || '{"name:en": "Other"}' WHERE osm_id = 1`,
+    );
+    await waitUntilWaiting(otherPid);
+    const error = await rejectionOf(run.query(GUARDED_COMMIT_SQL));
+    expect(error).toMatchObject({
+      code: WRITER_GUARD_SQLSTATE,
+      message: "another session is waiting to write to features",
+    });
+    await run.query("ROLLBACK");
+    await otherWrite;
+    expect(await tagsOfN1()).toStrictEqual({
+      place: "village",
+      name: "Lakeview",
+      "name:en": "Other",
+    });
+  });
+
+  it("lets the guard pass when nobody waits, and commits", async () => {
+    const run = await otherSession();
+    await run.query(HOLD_FEATURES_SQL);
+    await run.query(`UPDATE features SET tags = tags || '{"name:fr": "Run"}' WHERE osm_id = 1`);
+    await run.query(GUARDED_COMMIT_SQL);
+    expect((await tagsOfN1())["name:fr"]).toBe("Run");
+  });
+
+  it("hands features to a connection that asked before the commit, ahead of a writer that asked later", async () => {
+    const active = await otherSession();
+    const standby = await otherSession();
+    const other = await otherSession();
+    const standbyPid = await pidOf(standby);
+    const otherPid = await pidOf(other);
+    await active.query(HOLD_FEATURES_SQL);
+    await active.query(`UPDATE features SET tags = tags || '{"name:fr": "Run"}' WHERE osm_id = 1`);
+    const asked = standby.query(HOLD_FEATURES_SQL);
+    await waitUntilWaiting(standbyPid);
+    const otherWrite = other.query(
+      `UPDATE features SET tags = tags || '{"name:en": "Other"}' WHERE osm_id = 1`,
+    );
+    await waitUntilWaiting(otherPid);
+    await active.query("COMMIT");
+    await asked;
+    await new Promise(resolve => setTimeout(resolve, 200));
+    const { rows } = await db.client.query(
+      `SELECT pid, mode, granted FROM pg_locks
+       WHERE locktype = 'relation' AND relation = 'features'::regclass AND pid IN ($1, $2)
+       ORDER BY pid`,
+      [standbyPid, otherPid],
+    );
+    expect(rows).toEqual(
+      [
+        { pid: standbyPid, mode: "ShareLock", granted: true },
+        { pid: otherPid, mode: "RowExclusiveLock", granted: false },
+      ].sort((a, b) => a.pid - b.pid),
+    );
+    await standby.query("ROLLBACK");
+    await otherWrite;
+  });
+
+  it("holds features at every moment, passing it between its two connections at each write", async () => {
+    const holders = async (): Promise<number[]> =>
+      (
+        await db.client.query<{ pid: number }>(
+          `SELECT pid FROM pg_locks
+           WHERE locktype = 'relation' AND relation = 'features'::regclass
+             AND mode = 'ShareLock' AND granted`,
+        )
+      ).rows.map(row => row.pid);
+    const lock = await held();
+    try {
+      const first = await holders();
+      expect(first).toHaveLength(1);
+      expect(await db.adapter.write(batch("One"))).toBe(1);
+      const second = await holders();
+      expect(second).toHaveLength(1);
+      expect(second).not.toEqual(first);
+      expect(await db.adapter.write(batch("Two"))).toBe(1);
+      expect(await holders()).toEqual(first);
+      expect((await tagsOfN1())["name:de"]).toBe("Two");
+    } finally {
+      await lock.release();
+    }
+    expect(await holders()).toEqual([]);
+  });
+
+  it("reads features while a session waits to empty it, and stops at its next write, naming that session", async () => {
+    const lock = await held();
+    const other = await otherSession();
+    const otherPid = await pidOf(other);
+    const otherTruncate = other.query(`TRUNCATE features`);
+    await waitUntilWaiting(otherPid);
+    try {
+      const timeout = new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error("the read waited behind TRUNCATE")), 5000),
+      );
+      const read = (async () => {
+        const rows: string[] = [];
+        for await (const row of db.adapter.readFeatures({ includePoi: false })) {
+          rows.push(`${row.osmType}${row.osmId}`);
+        }
+        return rows;
+      })();
+      expect(await Promise.race([read, timeout])).toEqual(["N1"]);
+      expect(await Promise.race([db.adapter.findCountryBoundary("xx"), timeout])).toBeUndefined();
+      const error = await rejectionOf(db.adapter.write(batch("Lakeview")));
+      expect(error.message).toContain(
+        `\n  pid ${otherPid} (user ${process.env.USER}, AccessExclusiveLock, waiting): TRUNCATE features\n`,
+      );
+    } finally {
+      await lock.release();
+      await otherTruncate;
+    }
+  });
+
+  it("neither reads nor writes features once released, or once a write has failed", async () => {
+    const lock = await held();
+    const other = await otherSession();
+    const otherPid = await pidOf(other);
+    const otherWrite = other.query(
+      `UPDATE features SET tags = tags || '{"name:en": "Other"}' WHERE osm_id = 1`,
+    );
+    await waitUntilWaiting(otherPid);
+    await rejectionOf(db.adapter.write(batch("First")));
+    const notHeld =
+      /^features is no longer held by this run, so the run may neither read nor write it any more$/;
+    expect((await rejectionOf(db.adapter.write(batch("Second")))).message).toMatch(notHeld);
+    await lock.release();
+    await otherWrite;
+    expect((await rejectionOf(db.adapter.write(batch("Third")))).message).toMatch(notHeld);
+    expect((await rejectionOf(db.adapter.findCountryBoundary("xx"))).message).toMatch(notHeld);
+    expect((await tagsOfN1())["name:de"]).toBeUndefined();
+  });
+
+  it("bounds every lock wait of its pool by the same timeout", async () => {
+    const adapter = createPostgresAdapter({ dbUrl: db.url, featuresLockTimeoutMs: 300 });
+    extraAdapters.push(adapter);
+    const { rows } = await adapter.pool.query<{ lock_timeout: string }>(`SHOW lock_timeout`);
+    expect(rows).toEqual([{ lock_timeout: "300ms" }]);
+  });
+
+  it("keeps its lock connection through the server's idle and transaction timeouts", async () => {
+    const name = db.url.slice(db.url.lastIndexOf("/") + 1);
+    const settings = [
+      "idle_session_timeout",
+      "idle_in_transaction_session_timeout",
+      "transaction_timeout",
+    ];
+    for (const setting of settings) {
+      await db.client.query(`ALTER DATABASE ${name} SET ${setting} = '300ms'`);
+    }
+    const adapter = createPostgresAdapter({ dbUrl: db.url });
+    adapter.pool.on("error", () => undefined);
+    extraAdapters.push(adapter);
+    try {
+      const lock = await adapter.lockRun();
+      if (!lock.acquired) throw new Error("expected the lock");
+      await new Promise(resolve => setTimeout(resolve, 800));
+      await lock.holdFeatures();
+      await new Promise(resolve => setTimeout(resolve, 800));
+      await lock.confirm();
+      expect(await adapter.write(batch("Lakeview"))).toBe(1);
+      await new Promise(resolve => setTimeout(resolve, 800));
+      await lock.confirm();
+      await lock.release();
+    } finally {
+      for (const setting of settings) {
+        await db.client.query(`ALTER DATABASE ${name} RESET ${setting}`);
+      }
+    }
+  });
+
+  it("lets other sessions write again once released", async () => {
+    const lock = await held();
+    await lock.release();
+    const other = await otherSession();
+    await other.query(`SET statement_timeout = 2000`);
+    await other.query(`UPDATE features SET tags = tags || '{"name:en": "Other"}' WHERE osm_id = 1`);
+    expect((await tagsOfN1())["name:en"]).toBe("Other");
   });
 });

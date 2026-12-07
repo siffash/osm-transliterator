@@ -33,6 +33,20 @@ describe("adapter/nominatim against the real instance", () => {
     expect(findCountryBoundary).toHaveBeenCalledWith("ca");
   });
 
+  it("reads the data date from /status as an exact UTC time", async () => {
+    const { adapter } = adapterWith();
+    const dataDate = await adapter.readDataDate();
+    console.log("Nominatim data date:", dataDate);
+    expect(dataDate).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00$/);
+  });
+
+  it("finds Quebec's default_language fr for the style check, and leaves out an unknown relation", async () => {
+    const { adapter } = adapterWith();
+    expect(await adapter.findDefaultLanguages([QUEBEC, "R999999999999"])).toStrictEqual(
+      new Map([[QUEBEC, "fr"]]),
+    );
+  });
+
   it("gives no hierarchy for open water", async () => {
     const { adapter, findCountryBoundary } = adapterWith({ ca: CANADA });
     expect(await adapter.locate(OPEN_WATER.lat, OPEN_WATER.lon)).toStrictEqual({ chain: [] });
