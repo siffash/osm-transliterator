@@ -6,7 +6,9 @@ import {
   type CountryBoundary,
   createNominatimAdapter,
   type Fetch,
+  NominatimUnavailableError,
   REQUEST_TIMEOUT_MS,
+  RETRY_DELAYS_MS,
 } from "./nominatim";
 
 const BASE_URL = "http://nominatim.test";
@@ -120,6 +122,7 @@ const setUp = (
 ) => {
   const nominatim = fakeNominatim(world);
   const adapter = createNominatimAdapter({
+    retryDelaysMs: [],
     nominatimUrl,
     findCountryBoundary,
     fetch: nominatim.fetch,
@@ -153,6 +156,7 @@ describe("timeout", () => {
     async path => {
       vi.useFakeTimers();
       const adapter = createNominatimAdapter({
+        retryDelaysMs: [],
         nominatimUrl: BASE_URL,
         findCountryBoundary: fakeCountries({ ca: { id: "R1" } }),
         fetch: answeringUntil(path),
@@ -176,6 +180,7 @@ describe("timeout", () => {
   it("times out when the headers arrive but the body never does", async () => {
     vi.useFakeTimers();
     const adapter = createNominatimAdapter({
+      retryDelaysMs: [],
       nominatimUrl: BASE_URL,
       findCountryBoundary: fakeCountries(),
       fetch: async () => ({ status: 200, text: () => new Promise<string>(() => {}) }),
@@ -209,6 +214,7 @@ describe("timeout", () => {
 
   it("names the request when fetch itself fails", async () => {
     const adapter = createNominatimAdapter({
+      retryDelaysMs: [],
       nominatimUrl: BASE_URL,
       findCountryBoundary: fakeCountries(),
       fetch: async () => {
@@ -222,6 +228,7 @@ describe("timeout", () => {
 describe("the cause of a failed fetch", () => {
   const failingWith = (thrown: unknown) =>
     createNominatimAdapter({
+      retryDelaysMs: [],
       nominatimUrl: BASE_URL,
       findCountryBoundary: fakeCountries(),
       fetch: async () => {
@@ -274,12 +281,242 @@ describe("the cause of a failed fetch", () => {
     const { port } = server.address() as AddressInfo;
     await new Promise<void>(resolve => server.close(() => resolve()));
     const adapter = createNominatimAdapter({
+      retryDelaysMs: [],
       nominatimUrl: `http://127.0.0.1:${port}`,
       findCountryBoundary: fakeCountries(),
     });
     await expect(adapter.locate(1, 2)).rejects.toThrow(
       /request failed: fetch failed \(cause: .*ECONNREFUSED/,
     );
+  });
+});
+
+describe("retries", () => {
+  const WORLD: World = {
+    reverse: { "1,2": place(10) },
+    details: { 10: detailsReply([admin("R4", 4)], "ca") },
+    lookup: { R4: "fr" },
+  };
+
+  const failingFirst = (path: string, failures: (() => ReturnType<Fetch>)[]) => {
+    const nominatim = fakeNominatim(WORLD);
+    const pending = [...failures];
+    const fetch: Fetch = (url, init) => {
+      nominatim.calls.push(new URL(url));
+      const failure = route(new URL(url)) === path ? pending.shift() : undefined;
+      if (failure) return failure();
+      nominatim.calls.pop();
+      return nominatim.fetch(url, init);
+    };
+    return { ...nominatim, fetch };
+  };
+
+  const fetchFailed = () => Promise.reject(new TypeError("fetch failed"));
+  const status = (code: number) => () =>
+    Promise.resolve({ status: code, text: async () => "unavailable" });
+
+  const adapterWith = (fetch: Fetch, retryDelaysMs?: number[]) => {
+    const warnings: string[] = [];
+    const adapter = createNominatimAdapter({
+      nominatimUrl: BASE_URL,
+      findCountryBoundary: fakeCountries({ ca: CANADA }),
+      fetch,
+      ...(retryDelaysMs === undefined ? {} : { retryDelaysMs }),
+      warn: line => warnings.push(line),
+    });
+    return { adapter, warnings };
+  };
+
+  it.each(["/reverse", "/details", "/lookup"])(
+    "retries a %s request after a failed fetch, HTTP 503 and HTTP 429, waiting the given delays",
+    async path => {
+      vi.useFakeTimers();
+      const { fetch, callsTo } = failingFirst(path, [fetchFailed, status(503), status(429)]);
+      const { adapter, warnings } = adapterWith(fetch, [1_000, 2_000, 4_000, 8_000]);
+      let settled = false;
+      const location = adapter.locate(1, 2).finally(() => (settled = true));
+      await vi.advanceTimersByTimeAsync(6_999);
+      expect(settled).toBe(false);
+      expect(callsTo(path)).toHaveLength(3);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await location).toEqual({
+        chain: [{ id: "R4", defaultLanguage: "fr" }, CANADA],
+        countryCode: "ca",
+      });
+      expect(callsTo(path)).toHaveLength(4);
+      expect(warnings).toHaveLength(4);
+      expect(warnings[0]).toMatch(
+        new RegExp(
+          `^Nominatim GET .*${path}\\?.*: request failed: fetch failed; retry 1 of 4 in 1 s$`,
+        ),
+      );
+      expect(warnings[1]).toMatch(/: HTTP 503: unavailable; retry 2 of 4 in 2 s$/);
+      expect(warnings[2]).toMatch(/: HTTP 429: unavailable; retry 3 of 4 in 4 s$/);
+      expect(warnings[3]).toMatch(
+        new RegExp(`^Nominatim GET .*${path}\\?.*: answered on retry 3 of 4$`),
+      );
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
+  it("retries a request that timed out", async () => {
+    vi.useFakeTimers();
+    const hanging = () => new Promise<never>(() => {});
+    const { fetch, callsTo } = failingFirst("/reverse", [hanging]);
+    const { adapter, warnings } = adapterWith(fetch, [1_000]);
+    const location = adapter.locate(1, 2);
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS + 1_000);
+    expect((await location).countryCode).toBe("ca");
+    expect(callsTo("/reverse")).toHaveLength(2);
+    expect(warnings[0]).toMatch(/\(timed out\); retry 1 of 1 in 1 s$/);
+  });
+
+  it("gives up after the last retry with a NominatimUnavailableError", async () => {
+    vi.useFakeTimers();
+    const { fetch, callsTo } = failingFirst("/reverse", Array(3).fill(status(502)));
+    const { adapter, warnings } = adapterWith(fetch, [1_000, 2_000]);
+    const failure = adapter.locate(1, 2).catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(3_000);
+    const error = await failure;
+    expect(error).toBeInstanceOf(NominatimUnavailableError);
+    expect((error as Error).message).toMatch(
+      /^Nominatim GET .*\/reverse\?.*: HTTP 502: unavailable \(still failing after 2 retries over 3 s\)$/,
+    );
+    expect(callsTo("/reverse")).toHaveLength(3);
+    expect(warnings).toHaveLength(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("counts the time spent on timed-out requests in the time it gives up after", async () => {
+    vi.useFakeTimers();
+    const hanging = () => new Promise<never>(() => {});
+    const { fetch } = failingFirst("/reverse", [hanging, hanging]);
+    const { adapter } = adapterWith(fetch, [1_000]);
+    const failure = adapter.locate(1, 2).catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(2 * REQUEST_TIMEOUT_MS + 1_000);
+    expect(((await failure) as Error).message).toMatch(
+      /\(timed out\) \(still failing after 1 retry over 2 min 1 s\)$/,
+    );
+  });
+
+  it("keeps a failed fetch's error as the cause when it gives up", async () => {
+    const thrown = new TypeError("fetch failed");
+    const { adapter } = adapterWith(() => Promise.reject(thrown), []);
+    const error = await adapter.locate(1, 2).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(NominatimUnavailableError);
+    expect((error as Error).message).toMatch(/: request failed: fetch failed$/);
+    expect((error as Error).cause).toBe(thrown);
+  });
+
+  it("retries for five minutes by default, eleven requests in all", async () => {
+    vi.useFakeTimers();
+    expect(RETRY_DELAYS_MS.reduce((sum, delay) => sum + delay, 0)).toBe(300_000);
+    const { fetch, callsTo } = failingFirst("/reverse", Array(20).fill(fetchFailed));
+    const { adapter, warnings } = adapterWith(fetch);
+    let settled = false;
+    const failure = adapter.locate(1, 2).catch((error: unknown) => {
+      settled = true;
+      return error;
+    });
+    await vi.advanceTimersByTimeAsync(299_999);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await failure).toBeInstanceOf(NominatimUnavailableError);
+    expect(((await failure) as Error).message).toMatch(
+      /\(still failing after 10 retries over 5 min\)$/,
+    );
+    expect(callsTo("/reverse")).toHaveLength(11);
+    expect(warnings.at(-1)).toMatch(/; retry 10 of 10 in 1 min$/);
+  });
+
+  const withCode = (message: string, code: string) => Object.assign(new Error(message), { code });
+
+  it.each<[string, unknown]>([
+    ["a blocked port", new Error("bad port")],
+    ["a URL without a scheme fetch knows", new Error("unknown scheme")],
+    ["a URL that does not parse", withCode("Invalid URL", "ERR_INVALID_URL")],
+    [
+      "a self-signed certificate",
+      withCode("self-signed certificate", "DEPTH_ZERO_SELF_SIGNED_CERT"),
+    ],
+    ["a certificate chain with a self-signed root", withCode("x", "SELF_SIGNED_CERT_IN_CHAIN")],
+    ["an expired certificate", withCode("certificate has expired", "CERT_HAS_EXPIRED")],
+    [
+      "an unknown issuer",
+      withCode("unable to get local issuer", "UNABLE_TO_GET_ISSUER_CERT_LOCALLY"),
+    ],
+    [
+      "a host name mismatch",
+      withCode("Hostname/IP does not match", "ERR_TLS_CERT_ALTNAME_INVALID"),
+    ],
+    ["https to an http port", withCode("packet length too long", "ERR_SSL_PACKET_LENGTH_TOO_LONG")],
+    [
+      "a certificate error inside an AggregateError",
+      new AggregateError([withCode("certificate has expired", "CERT_HAS_EXPIRED")]),
+    ],
+  ])("never retries a failed fetch caused by %s, and keeps the cause", async (_, cause) => {
+    const thrown = new TypeError("fetch failed", { cause });
+    const { fetch, callsTo } = failingFirst("/reverse", [() => Promise.reject(thrown)]);
+    const { adapter, warnings } = adapterWith(fetch, [1_000]);
+    const error = await adapter.locate(1, 2).catch((caught: unknown) => caught);
+    expect(error).not.toBeInstanceOf(NominatimUnavailableError);
+    expect((error as Error).message).toMatch(
+      /^Nominatim GET .*\/reverse\?.*: request failed: fetch failed \(cause: /,
+    );
+    expect((error as Error).cause).toBe(thrown);
+    expect(callsTo("/reverse")).toHaveLength(1);
+    expect(warnings).toEqual([]);
+  });
+
+  it("fails at once, without retrying, when the real fetch refuses the port", async () => {
+    const warnings: string[] = [];
+    const adapter = createNominatimAdapter({
+      nominatimUrl: "http://127.0.0.1:6000",
+      findCountryBoundary: fakeCountries(),
+      retryDelaysMs: [60_000],
+      warn: line => warnings.push(line),
+    });
+    const error = await adapter.locate(1, 2).catch((caught: unknown) => caught);
+    expect(error).not.toBeInstanceOf(NominatimUnavailableError);
+    expect((error as Error).message).toMatch(/request failed: fetch failed \(cause: bad port\)$/);
+    expect(warnings).toEqual([]);
+  });
+
+  it("still retries a failed fetch whose cause has an unrelated code", async () => {
+    vi.useFakeTimers();
+    const reset = new TypeError("fetch failed", {
+      cause: withCode("read ECONNRESET", "ECONNRESET"),
+    });
+    const { fetch, callsTo } = failingFirst("/reverse", [() => Promise.reject(reset)]);
+    const { adapter, warnings } = adapterWith(fetch, [1_000]);
+    const location = adapter.locate(1, 2);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect((await location).countryCode).toBe("ca");
+    expect(callsTo("/reverse")).toHaveLength(2);
+    expect(warnings).toHaveLength(2);
+  });
+
+  it.each<[string, () => ReturnType<Fetch>, RegExp]>([
+    ["HTTP 400", status(400), /HTTP 400/],
+    ["HTTP 404", status(404), /HTTP 404/],
+    [
+      "a reply that is not JSON",
+      () => Promise.resolve({ status: 200, text: async () => "<x/>" }),
+      /not valid JSON/,
+    ],
+    [
+      "a reply of the wrong shape",
+      () => Promise.resolve({ status: 200, text: async () => "[]" }),
+      /not a JSON object/,
+    ],
+  ])("never retries %s", async (_, reply, message) => {
+    const { fetch, callsTo } = failingFirst("/reverse", [reply]);
+    const { adapter, warnings } = adapterWith(fetch, [1_000]);
+    const error = await adapter.locate(1, 2).catch((caught: unknown) => caught);
+    expect((error as Error).message).toMatch(message);
+    expect(error).not.toBeInstanceOf(NominatimUnavailableError);
+    expect(callsTo("/reverse")).toHaveLength(1);
+    expect(warnings).toEqual([]);
   });
 });
 

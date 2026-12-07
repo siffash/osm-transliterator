@@ -16,6 +16,8 @@ export type NominatimAdapterOptions = {
   nominatimUrl: string;
   findCountryBoundary: FindCountryBoundary;
   fetch?: Fetch;
+  retryDelaysMs?: readonly number[];
+  warn?: (line: string) => void;
 };
 
 export type NominatimAdapter = {
@@ -24,6 +26,19 @@ export type NominatimAdapter = {
 };
 
 export const REQUEST_TIMEOUT_MS = 60_000;
+
+export const RETRY_DELAYS_MS: readonly number[] = [
+  1_000, 2_000, 4_000, 8_000, 15_000, 30_000, 60_000, 60_000, 60_000, 60_000,
+];
+
+export class NominatimUnavailableError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "NominatimUnavailableError";
+  }
+}
+
+class TemporaryRequestError extends Error {}
 
 const NO_DATA_ERROR = "Unable to geocode";
 const LOOKUP_BATCH_SIZE = 50;
@@ -48,6 +63,37 @@ type ReverseResult =
   | { kind: "country"; countryCode?: string };
 
 type Reply = { label: string; body: unknown };
+
+const isTemporaryStatus = (status: number): boolean => status === 429 || status >= 500;
+
+const PERMANENT_FETCH_CODE =
+  /^(ERR_INVALID_URL|ERR_SSL_.+|ERR_TLS_.+|CERT_.+|UNABLE_TO_.+|DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|HOSTNAME_MISMATCH)$/;
+
+const PERMANENT_FETCH_MESSAGES = new Set(["bad port", "unknown scheme"]);
+
+const isPermanentFetchFailure = (thrown: unknown): boolean => {
+  const seen = new Set<unknown>();
+  const pending: unknown[] = [thrown];
+  while (pending.length > 0) {
+    const next = pending.pop();
+    if (!(next instanceof Error) || seen.has(next)) continue;
+    seen.add(next);
+    const code = (next as { code?: unknown }).code;
+    if (PERMANENT_FETCH_MESSAGES.has(next.message)) return true;
+    if (typeof code === "string" && PERMANENT_FETCH_CODE.test(code)) return true;
+    pending.push(next.cause);
+    if (next instanceof AggregateError) pending.push(...next.errors);
+  }
+  return false;
+};
+
+const describeDuration = (ms: number): string => {
+  const seconds = Math.round(ms / 1000);
+  if (seconds < 60) return `${seconds} s`;
+  const minutes = Math.floor(seconds / 60);
+  const rest = seconds % 60;
+  return rest === 0 ? `${minutes} min` : `${minutes} min ${rest} s`;
+};
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
@@ -130,6 +176,8 @@ export const createNominatimAdapter = ({
   nominatimUrl,
   findCountryBoundary,
   fetch: fetchFn = fetch,
+  retryDelaysMs = RETRY_DELAYS_MS,
+  warn = () => {},
 }: NominatimAdapterOptions): NominatimAdapter => {
   const baseUrl = nominatimUrl.replace(/\/+$/, "");
   const detailsCache = new Map<string, DetailsData>();
@@ -137,9 +185,7 @@ export const createNominatimAdapter = ({
   const countryBoundaries = new Map<string, BoundaryChainItem | null>();
   const counts = new Map<string, number>();
 
-  const get = async (path: string, query: string): Promise<Reply> => {
-    const url = `${baseUrl}${path}?${query}`;
-    const label = `Nominatim GET ${url}`;
+  const request = async (url: string, label: string): Promise<Reply> => {
     const controller = new AbortController();
     let rejectOnTimeout: (error: Error) => void = () => {};
     const timedOut = new Promise<never>((_, reject) => {
@@ -160,12 +206,15 @@ export const createNominatimAdapter = ({
       ({ status, text } = await Promise.race([exchange, timedOut]));
     } catch (error) {
       if (controller.signal.aborted) {
-        throw new Error(
+        throw new TemporaryRequestError(
           `${label}: no complete reply within ${REQUEST_TIMEOUT_MS / 1000} seconds (timed out)`,
           { cause: error },
         );
       }
-      throw new Error(`${label}: request failed: ${describeThrown(error)}`, { cause: error });
+      const message = `${label}: request failed: ${describeThrown(error)}`;
+      throw isPermanentFetchFailure(error)
+        ? new Error(message, { cause: error })
+        : new TemporaryRequestError(message, { cause: error });
     } finally {
       clearTimeout(timer);
     }
@@ -179,10 +228,39 @@ export const createNominatimAdapter = ({
     if (status !== 200) {
       const detail =
         isJson && isObject(body) && "error" in body ? describeError(body.error) : excerpt(text);
-      throw new Error(`${label}: HTTP ${status}: ${detail}`);
+      const message = `${label}: HTTP ${status}: ${detail}`;
+      throw isTemporaryStatus(status) ? new TemporaryRequestError(message) : new Error(message);
     }
     if (!isJson) throw new Error(`${label}: the reply is not valid JSON: ${excerpt(text)}`);
     return { label, body };
+  };
+
+  const get = async (path: string, query: string): Promise<Reply> => {
+    const url = `${baseUrl}${path}?${query}`;
+    const label = `Nominatim GET ${url}`;
+    const startedAt = Date.now();
+    for (let retry = 0; ; retry++) {
+      try {
+        const reply = await request(url, label);
+        if (retry > 0) warn(`${label}: answered on retry ${retry} of ${retryDelaysMs.length}`);
+        return reply;
+      } catch (error) {
+        if (!(error instanceof TemporaryRequestError)) throw error;
+        if (retry === retryDelaysMs.length) {
+          throw new NominatimUnavailableError(
+            retry === 0
+              ? error.message
+              : `${error.message} (still failing after ${retry} ${retry === 1 ? "retry" : "retries"} over ${describeDuration(Date.now() - startedAt)})`,
+            { cause: error.cause ?? error },
+          );
+        }
+        const delayMs = retryDelaysMs[retry];
+        warn(
+          `${error.message}; retry ${retry + 1} of ${retryDelaysMs.length} in ${describeDuration(delayMs)}`,
+        );
+        await new Promise(resolve => setTimeout(resolve, delayMs));
+      }
+    }
   };
 
   const reverse = async (lat: number, lon: number): Promise<ReverseResult> => {

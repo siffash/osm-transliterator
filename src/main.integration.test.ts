@@ -20,6 +20,7 @@ import {
 import type { FeatureLocation } from "./index";
 import * as pipeline from "./index";
 import {
+  exitCodeFor,
   formatSummary,
   libraryTransliterateFunction,
   parseFlags,
@@ -115,7 +116,7 @@ const runOptions = (extra: Partial<RunOptions> = {}): RunOptions => ({
 });
 
 const parsedOptions = (...args: string[]): RunOptions => {
-  const parsed = parseFlags(["--db-url", "unused", "--nominatim-url", "unused", ...args]);
+  const parsed = parseFlags(["--db-url", "unused", "--nominatim-url", "http://unused", ...args]);
   if (parsed.help) throw new Error("unexpected --help");
   return parsed.options;
 };
@@ -262,6 +263,7 @@ describe("run", () => {
       const error = await rejection(run(second, depsFor(postgres, nominatim)));
       expect(error.message).toContain("osm_transliterator_checkpoint (at N2)");
       expect(error.message).toMatch(/different flags/);
+      expect(exitCodeFor(error)).toBe(2);
       expect(error.message).toMatch(/rerun with the original flags/);
       expect(error.message).toMatch(/delete the checkpoint row/);
       expect(error.message.split("\n")).toEqual(
@@ -795,6 +797,7 @@ describe("a restart doesn't change output", () => {
       nominatimUrl: NOMINATIM_URL,
       findCountryBoundary: postgres.findCountryBoundary,
       fetch,
+      retryDelaysMs: [],
     }),
     postgres,
     getTransliterate: () => libraryTransliterateFunction,

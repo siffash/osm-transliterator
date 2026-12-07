@@ -1,7 +1,11 @@
 import os from "node:os";
 import { parseArgs } from "node:util";
 import { transliterate as libraryTransliterate } from "transliterate-any-to-any";
-import { createNominatimAdapter, type NominatimAdapter } from "./adapter/nominatim";
+import {
+  createNominatimAdapter,
+  type NominatimAdapter,
+  NominatimUnavailableError,
+} from "./adapter/nominatim";
 import {
   type CheckpointFlags,
   createPostgresAdapter,
@@ -40,6 +44,15 @@ export type MainIo = {
 
 export const DEFAULT_BATCH_SIZE = 500;
 
+export const EXIT_CODES = { ok: 0, failed: 1, usage: 2, unavailable: 3 } as const;
+
+export class UsageError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UsageError";
+  }
+}
+
 export const USAGE = `Usage: osm-transliterator --db-url <connection-string> --nominatim-url <url> [options]
 
 Fills in missing name:<lang> tags of OpenStreetMap features in a PostgreSQL database.
@@ -58,6 +71,12 @@ Flags:
   --concurrency <n>              Worker threads for transliteration only; 1 = no worker
                                  threads (default: os.availableParallelism())
   --help                         Print this usage and exit
+
+Exit codes:
+  0  finished, or --help
+  1  stopped by an error that needs a fix before rerunning
+  2  invalid flags, or flags that differ from the saved checkpoint
+  3  Nominatim or the database could not be reached; rerun later to resume
 `;
 
 const ALL_LANGUAGES_KEY = [...SUPPORTED_LANGUAGES].sort().join(",");
@@ -98,6 +117,22 @@ const requireValue = (flag: string, value: string | undefined): string => {
     throw new Error(`Missing required flag --${flag}`);
   }
   return value;
+};
+
+const checkNominatimUrl = (value: string): string => {
+  const trimmed = value.trim();
+  let url: URL | undefined;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    url = undefined;
+  }
+  if (url?.protocol !== "http:" && url?.protocol !== "https:") {
+    throw new Error(
+      `--nominatim-url must be an http:// or https:// URL, e.g. http://localhost:8080, got "${value}"`,
+    );
+  }
+  return trimmed;
 };
 
 const endOfFlags = (args: readonly string[]) => {
@@ -142,6 +177,7 @@ export const parseFlags = (args: readonly string[]): ParsedArgs => {
     const targetLangs = normalizeTargetLangs(targetLangsFlag);
     if (targetLangs) options.targetLangs = targetLangs;
   }
+  options.nominatimUrl = checkNominatimUrl(options.nominatimUrl);
   return { help: false, options };
 };
 
@@ -234,7 +270,7 @@ const flagMismatchError = (
   saved: CheckpointFlags,
   current: CheckpointFlags,
 ): Error =>
-  new Error(
+  new UsageError(
     `The saved checkpoint in ${CHECKPOINT_TABLE} (at ${position.osmType}${position.osmId}) was made with different flags.\n` +
       `  Saved:    ${describeFlags(saved)}\n` +
       `  This run: ${describeFlags(current)}\n` +
@@ -356,6 +392,64 @@ export const formatSummary = (summary: RunSummary): string => {
   return `${lines.join("\n")}\n`;
 };
 
+const UNAVAILABLE_SYSTEM_CODES = new Set([
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "ECONNABORTED",
+  "ETIMEDOUT",
+  "EPIPE",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ENETDOWN",
+  "EAI_AGAIN",
+  "ENOTFOUND",
+]);
+
+const UNAVAILABLE_SQLSTATES = new Set(["57P01", "57P02", "57P03", "53300"]);
+
+const UNAVAILABLE_PG_MESSAGES = new Set([
+  "Connection terminated unexpectedly",
+  "Connection terminated due to connection timeout",
+  "timeout exceeded when trying to connect",
+  "Client has encountered a connection error and is not queryable",
+]);
+
+const isUnavailableError = (error: Error): boolean => {
+  if (error instanceof NominatimUnavailableError) return true;
+  if (UNAVAILABLE_PG_MESSAGES.has(error.message)) return true;
+  const { code, syscall } = error as { code?: unknown; syscall?: unknown };
+  if (typeof code !== "string") return false;
+  if (code === "ENOENT") return syscall === "connect";
+  return (
+    UNAVAILABLE_SYSTEM_CODES.has(code) ||
+    UNAVAILABLE_SQLSTATES.has(code) ||
+    (/^08[0-9A-Z]{3}$/.test(code) && code !== "08P01")
+  );
+};
+
+const errorsWithin = (error: unknown): Error[] => {
+  const found: Error[] = [];
+  const pending: unknown[] = [error];
+  while (pending.length > 0) {
+    const next = pending.pop();
+    if (!(next instanceof Error) || found.includes(next)) continue;
+    found.push(next);
+    pending.push(next.cause);
+    if (next instanceof AggregateError) pending.push(...next.errors);
+  }
+  return found;
+};
+
+export const exitCodeFor = (error: unknown): number => {
+  const errors = errorsWithin(error);
+  if (errors.some(inner => inner instanceof UsageError)) return EXIT_CODES.usage;
+  if (errors.some(isUnavailableError)) return EXIT_CODES.unavailable;
+  return EXIT_CODES.failed;
+};
+
+export const UNAVAILABLE_NOTE =
+  "This looks temporary: rerun the same command later; it continues from the last saved position, if there is one.";
+
 const processIo: MainIo = {
   stdout: text => process.stdout.write(text),
   stderr: text => process.stderr.write(text),
@@ -373,13 +467,13 @@ export const main = async (
     const parsed = parseFlags(args);
     if (parsed.help) {
       io.stdout(USAGE);
-      io.setExitCode(0);
+      io.setExitCode(EXIT_CODES.ok);
       return;
     }
     options = parsed.options;
   } catch (error) {
     io.stderr(`Error: ${errorMessage(error)}\nRun with --help to see the usage.\n`);
-    io.setExitCode(1);
+    io.setExitCode(EXIT_CODES.usage);
     return;
   }
   let postgres: PostgresAdapter | undefined;
@@ -387,9 +481,11 @@ export const main = async (
   try {
     postgres = createPostgresAdapter({ dbUrl: options.dbUrl });
     postgres.pool.on("error", () => undefined);
+    const warn = (line: string) => io.stderr(`${line}\n`);
     const nominatim = createNominatimAdapter({
       nominatimUrl: options.nominatimUrl,
       findCountryBoundary: postgres.findCountryBoundary,
+      warn,
     });
     const summary = await run(options, {
       nominatim,
@@ -399,13 +495,15 @@ export const main = async (
         pool = createTransliterationPool({ concurrency });
         return pool.transliterate;
       },
-      warn: line => io.stderr(`${line}\n`),
+      warn,
     });
     io.stdout(formatSummary(summary));
-    io.setExitCode(0);
+    io.setExitCode(EXIT_CODES.ok);
   } catch (error) {
-    io.stderr(`Error: ${errorMessage(error)}\n`);
-    io.setExitCode(1);
+    const exitCode = exitCodeFor(error);
+    const note = exitCode === EXIT_CODES.unavailable ? `${UNAVAILABLE_NOTE}\n` : "";
+    io.stderr(`Error: ${errorMessage(error)}\n${note}`);
+    io.setExitCode(exitCode);
   } finally {
     await pool?.close().catch(() => undefined);
     await postgres?.close().catch(() => undefined);

@@ -40,14 +40,14 @@ Known limit, accepted (do not try to prevent it): the chain holds only the bound
 
   Nothing detects a change: the checkpoint stores only the flags. Guarded writes never replace what an earlier run wrote, so to regenerate under changed inputs, start again from a fresh import of `features` (deleting the row, as above).
 
-**Failures.** These stop the whole run, with no retry and no skipping:
+**Failures.** These stop the whole run, with no skipping:
 
-- a Nominatim error or timeout (Section 7.1);
+- a Nominatim error or timeout (Section 7.1). A request that failed in a way that may pass (no connection, a timeout, HTTP 429 or 5xx) is retried first, for about five minutes; only then does it stop the run (Section 7.1, "Retries");
 - a failed database write;
 - a failed worker pool: a worker that crashes, exits or cannot be started (Section 7, `adapter/transliteration-pool`);
 - any other error, such as a lost connection, or an error thrown by `planFeature`.
 
-Restarting is cheap, thanks to the checkpoint; skipping would move the checkpoint past features that were never properly handled. A failure that one record causes comes back at the same feature on every restart, so the error must make it easy to find:
+Restarting is cheap, thanks to the checkpoint; skipping would move the checkpoint past features that were never properly handled. The exit code tells a failure that a later rerun may get past (Nominatim or the database could not be reached) from one that needs a fix first (Section 5). A failure that one record causes comes back at the same feature on every restart, so the error must make it easy to find:
 
 **What the error says.**
 

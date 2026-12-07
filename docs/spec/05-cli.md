@@ -23,9 +23,14 @@ A single command, no subcommands:
 **Other validation, errors and exit codes.**
 
 - `--batch-size` and `--concurrency` must be whole numbers of at least 1. Anything else is a startup error that names the flag, before the database is touched.
+- `--nominatim-url` must parse as a URL whose scheme is `http` or `https`; anything else is a startup error naming the flag. It is trimmed first, and the run uses the trimmed value, so the value checked is the value used. It is checked after every other flag, so another flag's error comes first. Without this check, a value such as `localhost:8080` would only fail at the first request, after the database has been touched.
 - Unknown flags and stray positional arguments are errors.
 - Error messages go to stderr.
-- Exit code 0 after a clean finish and after `--help`. Exit code 1 after any error: invalid flags, a flag mismatch with the saved checkpoint, or any failure that stops the run (Section 3). Skips never change the exit code.
+- Exit codes, so that a wrapper script can tell what to do next. Skips never change the exit code.
+  - **0**: a clean finish, or `--help`.
+  - **1**: a failure that stops the run (Section 3) and needs a fix before a rerun, because a rerun would most likely stop at the same place: a Nominatim reply with an HTTP status other than 200, 429 or 5xx, a malformed reply, a `fetch` failure that cannot pass on its own (Section 7.1, "Retries"), a failed database write, a failed worker pool, an error from `planFeature`, or anything else not listed under 3.
+  - **2**: the command line is wrong: invalid flags, or a flag mismatch with the saved checkpoint. No names were written.
+  - **3**: a service could not be reached: Nominatim still failing after its retries (Section 7.1), or a lost or refused database connection (a system error such as `ECONNREFUSED`, `ECONNRESET`, `ETIMEDOUT`, `EAI_AGAIN` or `ENOTFOUND`, or `ENOENT` from `connect`, which is how a refused Unix socket fails; SQLSTATE class `08` except `08P01` (a protocol violation, which a rerun would hit again), `57P01`–`57P03` or `53300`; or `pg`'s own lost-connection and connection-timeout errors, anywhere in the error's cause chain). The checkpoint is kept, so rerunning the same command later continues from the last saved position; stderr says so after the error. A wrapper that reruns on 3 should cap how often it does: a wrong host or port also gives 3. `ENOTFOUND` counts as unreachable on purpose: a container name stops resolving while its container restarts.
 
 **End-of-run summary** (stdout):
 

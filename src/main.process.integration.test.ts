@@ -11,6 +11,7 @@ import {
   type ThrowawayDatabase,
   throwawayDatabases,
 } from "../test/throwaway-db";
+import { createPostgresAdapter } from "./adapter/postgres";
 
 const CLI = fileURLToPath(new URL("../dist/cli.mjs", import.meta.url));
 const PROCESS_TIMEOUT_MS = 60_000;
@@ -116,15 +117,88 @@ const cliArgs = () => [
 
 describe("the built CLI as a child process", () => {
   it(
-    "prints a Nominatim failure on stderr and exits with code 1",
+    "prints a Nominatim failure that a retry cannot fix on stderr and exits with code 1 at once",
     async () => {
-      reply = () => ({ status: 500, body: { error: "internal error" } });
+      reply = () => ({ status: 400, body: { error: { code: 400, message: "bad request" } } });
       const result = await runCli(cliArgs());
       expect(result.signal).toBeNull();
       expect(result.code).toBe(1);
-      expect(requests.length).toBeGreaterThan(0);
-      expect(result.stderr).toMatch(/^Error: N1: Nominatim GET .*\/reverse\?.*HTTP 500/);
-      expect(result.stderr).not.toMatch(/^\s+at /m);
+      expect(requests).toHaveLength(1);
+      expect(result.stderr).toMatch(
+        /^Error: N1: Nominatim GET .*\/reverse\?.*HTTP 400: error code 400: bad request\n$/,
+      );
+      expect(result.stdout).toBe("");
+    },
+    PROCESS_TIMEOUT_MS + 10_000,
+  );
+
+  it(
+    "retries Nominatim after HTTP 503, reports each retry on stderr and finishes with code 0",
+    async () => {
+      let failures = 2;
+      reply = path => {
+        if (path !== "/reverse") return { status: 404, body: { error: "unexpected request" } };
+        if (failures-- > 0) return { status: 503, body: { error: "starting up" } };
+        return NO_DATA;
+      };
+      const result = await runCli(cliArgs());
+      expect(result.signal).toBeNull();
+      expect(result.code).toBe(0);
+      expect(requests).toHaveLength(3);
+      const lines = result.stderr.trimEnd().split("\n");
+      expect(lines).toHaveLength(3);
+      expect(lines[0]).toMatch(
+        /^Nominatim GET .*\/reverse\?.*: HTTP 503: .*; retry 1 of 10 in 1 s$/,
+      );
+      expect(lines[1]).toMatch(/; retry 2 of 10 in 2 s$/);
+      expect(lines[2]).toMatch(/: answered on retry 2 of 10$/);
+      expect(result.stdout).toContain("  de: 1\n");
+      expect(await readCheckpointRows(db.client)).toEqual([]);
+    },
+    PROCESS_TIMEOUT_MS + 10_000,
+  );
+
+  it(
+    "exits with code 2 when the flags differ from the saved checkpoint, asking Nominatim nothing",
+    async () => {
+      reply = () => NO_DATA;
+      const postgres = createPostgresAdapter({ dbUrl: db.url });
+      try {
+        await postgres.createCheckpointTable();
+        await postgres.saveCheckpoint(
+          { osmType: "N", osmId: 1 },
+          { includePoi: false, prefixed: true, targetLangs: ["de", "ru"] },
+        );
+      } finally {
+        await postgres.close();
+      }
+      const result = await runCli(cliArgs());
+      expect(result.signal).toBeNull();
+      expect(result.code).toBe(2);
+      expect(requests).toEqual([]);
+      expect(result.stderr).toMatch(
+        /^Error: The saved checkpoint .* was made with different flags\./,
+      );
+      expect(result.stdout).toBe("");
+      expect(await readCheckpointRows(db.client)).toHaveLength(1);
+    },
+    PROCESS_TIMEOUT_MS + 10_000,
+  );
+
+  it(
+    "exits with code 3 when the database cannot be reached, saying a rerun resumes",
+    async () => {
+      reply = () => NO_DATA;
+      const args = cliArgs();
+      args[1] = "postgresql://127.0.0.1:1/osm";
+      const result = await runCli(args);
+      expect(result.signal).toBeNull();
+      expect(result.code).toBe(3);
+      expect(requests).toEqual([]);
+      expect(result.stderr).toMatch(/^Error: .*ECONNREFUSED/);
+      expect(result.stderr).toMatch(
+        /\nThis looks temporary: rerun the same command later; it continues from the last saved position, if there is one\.\n$/,
+      );
       expect(result.stdout).toBe("");
     },
     PROCESS_TIMEOUT_MS + 10_000,

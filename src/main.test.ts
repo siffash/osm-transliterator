@@ -1,9 +1,13 @@
 import os from "node:os";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { NominatimUnavailableError } from "./adapter/nominatim";
+import { TransliteratorUnavailableError } from "./core/transliteration-engine";
 import { SUPPORTED_LANGUAGES } from "./core/language-resolver";
 import {
   type CliOptions,
   DEFAULT_BATCH_SIZE,
+  EXIT_CODES,
+  exitCodeFor,
   formatSummary,
   main,
   type MainIo,
@@ -11,7 +15,9 @@ import {
   parseFlags,
   RESUMED_NOTE,
   type RunSummary,
+  UNAVAILABLE_NOTE,
   USAGE,
+  UsageError,
 } from "./main";
 
 const REQUIRED = [
@@ -222,6 +228,31 @@ describe("startup errors", () => {
     ],
     ["no --db-url", ["--nominatim-url", "http://localhost:8080"], "--db-url"],
     ["no --nominatim-url", ["--db-url", "postgres://localhost/osm"], "--nominatim-url"],
+    [
+      "a --nominatim-url without a scheme",
+      ["--db-url", "postgres://localhost/osm", "--nominatim-url", "localhost:8080"],
+      '--nominatim-url must be an http:// or https:// URL, e.g. http://localhost:8080, got "localhost:8080"',
+    ],
+    [
+      "a --nominatim-url that is not a URL",
+      ["--db-url", "postgres://localhost/osm", "--nominatim-url", "y"],
+      "--nominatim-url must be an http:// or https:// URL",
+    ],
+    [
+      "a --nominatim-url with another scheme",
+      ["--db-url", "postgres://localhost/osm", "--nominatim-url", "ftp://localhost"],
+      "--nominatim-url must be an http:// or https:// URL",
+    ],
+    [
+      "a bad --batch-size before a bad --nominatim-url",
+      ["--db-url", "x", "--nominatim-url", "y", "--batch-size", "0"],
+      "--batch-size must be a whole number",
+    ],
+    [
+      "a bad --target-langs before a bad --nominatim-url",
+      ["--db-url", "x", "--nominatim-url", "y", "--target-langs", "fr,,de"],
+      "has an empty item",
+    ],
     ["a blank --db-url", ["--db-url=", "--nominatim-url", "http://localhost:8080"], "--db-url"],
     [
       "a repeated --target-langs",
@@ -269,14 +300,29 @@ describe("startup errors", () => {
     expect(parseError(args)).toContain(named);
   });
 
-  it.each(cases)("%s: exit code 1, the message on stderr, no stack trace", async (_, args) => {
+  it.each(cases)("%s: exit code 2, the message on stderr, no stack trace", async (_, args) => {
     const result = await runMain(args);
     const message = parseError(args);
-    expect(result.exitCodes).toEqual([1]);
+    expect(result.exitCodes).toEqual([2]);
     expect(result.stdout).toBe("");
     expect(result.stderr).toContain(message);
     expect(result.stderr).not.toMatch(/^\s+at /m);
     expect(result.stderr).not.toContain("main.ts");
+  });
+});
+
+describe("--nominatim-url", () => {
+  it.each(["http://localhost:8080", "https://example.org/nominatim/", "HTTP://127.0.0.1:8080"])(
+    "accepts %s as it is given",
+    url => {
+      const parsed = parseFlags(["--db-url", "postgres://localhost/osm", "--nominatim-url", url]);
+      expect(parsed.help ? undefined : parsed.options.nominatimUrl).toBe(url);
+    },
+  );
+
+  it("is trimmed, so the run uses the value that was checked", () => {
+    const parsed = parseFlags(["--db-url", "x", "--nominatim-url", "  http://localhost:8080 "]);
+    expect(parsed).toMatchObject({ options: { nominatimUrl: "http://localhost:8080" } });
   });
 });
 
@@ -303,7 +349,7 @@ describe("--help", () => {
 });
 
 describe("a valid command line", () => {
-  it("goes on to the run: an unreachable database is an error on stderr and exit code 1", async () => {
+  it("goes on to the run: an unreachable database is an error on stderr and exit code 3", async () => {
     const result = await runMain([
       "--db-url",
       "postgresql://127.0.0.1:1/osm",
@@ -314,9 +360,90 @@ describe("a valid command line", () => {
     ]);
     expect(result.stdout).toBe("");
     expect(result.stderr).toMatch(/^Error: \S.*ECONNREFUSED/);
+    expect(result.stderr).toContain(`\n${UNAVAILABLE_NOTE}\n`);
     expect(result.stderr).not.toContain("--help");
     expect(result.stderr).not.toMatch(/^\s+at /m);
-    expect(result.exitCodes).toEqual([1]);
+    expect(result.exitCodes).toEqual([3]);
+  });
+});
+
+describe("exitCodeFor", () => {
+  const withCode = (message: string, code: string) => Object.assign(new Error(message), { code });
+  const wrapped = (cause: unknown) =>
+    new Error("N1: outer", { cause: new Error("middle", { cause }) });
+
+  it("has 0 for a clean finish, 1 for a failure, 2 for usage, 3 for an unreachable service", () => {
+    expect(EXIT_CODES).toEqual({ ok: 0, failed: 1, usage: 2, unavailable: 3 });
+  });
+
+  it.each<[string, unknown]>([
+    ["a UsageError", new UsageError("different flags")],
+    ["a UsageError as a cause", wrapped(new UsageError("different flags"))],
+  ])("gives 2 for %s", (_, error) => {
+    expect(exitCodeFor(error)).toBe(2);
+  });
+
+  it.each<[string, unknown]>([
+    ["a NominatimUnavailableError", new NominatimUnavailableError("gave up")],
+    [
+      "a NominatimUnavailableError under a feature error",
+      wrapped(new NominatimUnavailableError("x")),
+    ],
+    ["ECONNREFUSED", withCode("connect ECONNREFUSED 127.0.0.1:5432", "ECONNREFUSED")],
+    [
+      "ECONNREFUSED inside an AggregateError",
+      new AggregateError([withCode("connect ECONNREFUSED ::1:5432", "ECONNREFUSED")]),
+    ],
+    ["ECONNRESET under a failed write", wrapped(withCode("read ECONNRESET", "ECONNRESET"))],
+    ["ETIMEDOUT", withCode("connect ETIMEDOUT", "ETIMEDOUT")],
+    ["EAI_AGAIN", withCode("getaddrinfo EAI_AGAIN db", "EAI_AGAIN")],
+    ["ENOTFOUND", withCode("getaddrinfo ENOTFOUND nominatim", "ENOTFOUND")],
+    [
+      "a refused Unix socket (ENOENT on connect)",
+      Object.assign(withCode("connect ENOENT /tmp/.s.PGSQL.5432", "ENOENT"), {
+        syscall: "connect",
+      }),
+    ],
+    ["SQLSTATE 57P01 (admin shutdown)", withCode("terminating connection", "57P01")],
+    ["SQLSTATE 57P03 (starting up)", withCode("the database system is starting up", "57P03")],
+    ["SQLSTATE 53300 (too many connections)", withCode("too many clients", "53300")],
+    ["SQLSTATE class 08", withCode("connection failure", "08006")],
+    ["pg's lost connection", wrapped(new Error("Connection terminated unexpectedly"))],
+    ["pg's connection timeout", new Error("Connection terminated due to connection timeout")],
+    ["pg-pool's connection timeout", new Error("timeout exceeded when trying to connect")],
+    [
+      "pg's query on a client whose connection broke",
+      new Error("Client has encountered a connection error and is not queryable"),
+    ],
+  ])("gives 3 for %s", (_, error) => {
+    expect(exitCodeFor(error)).toBe(3);
+  });
+
+  it.each<[string, unknown]>([
+    ["a plain error", new Error("boom")],
+    ["a Nominatim HTTP 400", wrapped(new Error("Nominatim GET x: HTTP 400: bad"))],
+    ["a failed worker", new TransliteratorUnavailableError("A transliteration worker failed")],
+    [
+      "ENOENT outside a connection",
+      Object.assign(withCode("open ENOENT x", "ENOENT"), { syscall: "open" }),
+    ],
+    ["a password failure (28P01)", withCode("password authentication failed", "28P01")],
+    ["a missing database (3D000)", withCode('database "osm" does not exist', "3D000")],
+    ["a missing table (42P01)", withCode('relation "features" does not exist', "42P01")],
+    ["a protocol violation (08P01)", withCode("invalid message format", "08P01")],
+    ["pg's deliberately ended client", new Error("Connection terminated")],
+    ["a numeric code", Object.assign(new Error("x"), { code: 8 })],
+    ["a thrown string", "boom"],
+    [
+      "an error whose cause is itself",
+      (() => {
+        const error = new Error("loop");
+        error.cause = error;
+        return error;
+      })(),
+    ],
+  ])("gives 1 for %s", (_, error) => {
+    expect(exitCodeFor(error)).toBe(1);
   });
 });
 
@@ -410,11 +537,11 @@ describe("main with the real process", () => {
     });
   });
 
-  it("prints an error on process.stderr and sets process.exitCode to 1", async () => {
+  it("prints an error on process.stderr and sets process.exitCode to 2", async () => {
     const result = await withProcess([...REQUIRED, "--batch-size", "0"], () => main());
     expect(result.stdout).toBe("");
     expect(result.stderr).toContain("--batch-size must be a whole number");
-    expect(result.exitCode).toBe(1);
+    expect(result.exitCode).toBe(2);
   });
 
   it("does nothing when imported", async () => {
