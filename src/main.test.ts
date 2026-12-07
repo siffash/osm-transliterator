@@ -8,6 +8,8 @@ import {
   DEFAULT_BATCH_SIZE,
   EXIT_CODES,
   exitCodeFor,
+  exitCodeForSignal,
+  formatProgress,
   formatSummary,
   main,
   type MainIo,
@@ -15,6 +17,7 @@ import {
   parseFlags,
   RESUMED_NOTE,
   type RunSummary,
+  STOPPED_NOTE,
   UNAVAILABLE_NOTE,
   USAGE,
   UsageError,
@@ -449,6 +452,8 @@ describe("exitCodeFor", () => {
 
 const summaryOf = (extra: Partial<RunSummary> = {}): RunSummary => ({
   resumed: false,
+  stopped: false,
+  processed: 20,
   totals: { fr: 12, de: 3, sr: 0 },
   skips: { wholeFeature: 4, validation: 1, emptyResult: 2, transliterationError: 0 },
   transliterationErrorsByPair: {},
@@ -460,6 +465,7 @@ describe("formatSummary", () => {
   it("lists the totals per language and the four skip counts", () => {
     expect(formatSummary(summaryOf())).toBe(
       [
+        "Features processed: 20",
         "Names filled per language:",
         "  de: 3",
         "  fr: 12",
@@ -507,6 +513,94 @@ describe("formatSummary", () => {
     expect(formatSummary(summaryOf({ resumed: true })).split("\n")[0]).toBe(RESUMED_NOTE);
     expect(formatSummary(summaryOf())).not.toContain(RESUMED_NOTE);
   });
+
+  it("puts the stop note first, above the resume note, for a stopped run only", () => {
+    const lines = formatSummary(summaryOf({ stopped: true, resumed: true })).split("\n");
+    expect(lines.slice(0, 3)).toEqual([STOPPED_NOTE, RESUMED_NOTE, "Features processed: 20"]);
+    expect(formatSummary(summaryOf())).not.toContain(STOPPED_NOTE);
+  });
+});
+
+describe("formatProgress", () => {
+  const state = { done: 0, counting: false, processedThisRun: 0, elapsedMs: 30_000 };
+
+  it("gives the count, the share of the total, the rate and the time left", () => {
+    expect(
+      formatProgress({
+        ...state,
+        done: 1_500_000,
+        total: 12_000_000,
+        processedThisRun: 900_000,
+        elapsedMs: 3_600_000,
+      }),
+    ).toBe(
+      "Progress: 1,500,000 of 12,000,000 features (12.5%), 250 features/second, about 11 h 40 min left",
+    );
+  });
+
+  it("rates only this run's features, and counts those done before a resume as done", () => {
+    expect(formatProgress({ ...state, done: 1_030, total: 2_000, processedThisRun: 30 })).toBe(
+      "Progress: 1,030 of 2,000 features (51.5%), 1.0 features/second, about 16 min left",
+    );
+  });
+
+  it("says when the features in scope are still being counted", () => {
+    expect(formatProgress({ ...state, done: 600, counting: true, processedThisRun: 600 })).toBe(
+      "Progress: 600 features done (still counting the features in scope), 20 features/second",
+    );
+  });
+
+  it("gives no total after the count failed", () => {
+    expect(formatProgress({ ...state, done: 600, processedThisRun: 600 })).toBe(
+      "Progress: 600 features done, 20 features/second",
+    );
+  });
+
+  it("gives no rate before the first feature of this run", () => {
+    expect(formatProgress({ ...state, done: 40, total: 100 })).toBe(
+      "Progress: 40 of 100 features (40.0%)",
+    );
+  });
+
+  it("rounds the share down, so it reads 100% only at the end", () => {
+    expect(formatProgress({ ...state, done: 9_999, total: 10_000, processedThisRun: 9_999 })).toBe(
+      "Progress: 9,999 of 10,000 features (99.9%), 333 features/second, less than a minute left",
+    );
+  });
+
+  it("never shows more done than in scope", () => {
+    expect(formatProgress({ ...state, done: 12, total: 10, processedThisRun: 12 })).toBe(
+      "Progress: 12 of 12 features (100.0%), 0.4 features/second, less than a minute left",
+    );
+  });
+
+  it.each([
+    [1, 30_000, "under 0.1 features/second"],
+    [4, 30_000, "0.1 features/second"],
+    [299, 30_000, "10 features/second"],
+  ])("writes %i features in %i ms as %s", (processed, elapsedMs, rate) => {
+    expect(
+      formatProgress({ ...state, done: processed, processedThisRun: processed, elapsedMs }),
+    ).toBe(`Progress: ${processed} features done, ${rate}`);
+  });
+
+  it.each([
+    [3_599, "about 1 h left"],
+    [3_630, "about 1 h 1 min left"],
+    [600, "about 10 min left"],
+    [29, "less than a minute left"],
+  ])("writes %i seconds left as %s", (seconds, left) => {
+    expect(
+      formatProgress({ ...state, total: seconds, processedThisRun: 30, elapsedMs: 30_000 }),
+    ).toMatch(new RegExp(`, ${left}$`));
+  });
+});
+
+describe("exitCodeForSignal", () => {
+  it("gives 130 for SIGINT and 143 for SIGTERM", () => {
+    expect(exitCodeForSignal("SIGINT")).toBe(130);
+    expect(exitCodeForSignal("SIGTERM")).toBe(143);
+  });
 });
 
 describe("main with the real process", () => {
@@ -535,6 +629,28 @@ describe("main with the real process", () => {
       stderr: "",
       exitCode: 0,
     });
+  });
+
+  it("listens for SIGINT and SIGTERM only while the run is going", async () => {
+    const before = [process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")];
+    const result = await withProcess(
+      ["--db-url", "postgresql://127.0.0.1:1/osm", "--nominatim-url", "http://127.0.0.1:1"],
+      async () => {
+        const running = main();
+        expect(process.listenerCount("SIGINT")).toBe(before[0] + 1);
+        expect(process.listenerCount("SIGTERM")).toBe(before[1] + 1);
+        await running;
+      },
+    );
+    expect(result.exitCode).toBe(3);
+    expect([process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")]).toEqual(before);
+  });
+
+  it("listens for no signal for --help or a flag error", async () => {
+    const before = process.listenerCount("SIGINT");
+    const running = withProcess(["--help"], () => main());
+    expect(process.listenerCount("SIGINT")).toBe(before);
+    await running;
   });
 
   it("prints an error on process.stderr and sets process.exitCode to 2", async () => {

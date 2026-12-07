@@ -38,10 +38,15 @@ export type CliOptions = {
 
 export type ParsedArgs = { help: true } | { help: false; options: CliOptions };
 
+export const STOP_SIGNALS = ["SIGINT", "SIGTERM"] as const;
+
+export type StopSignal = (typeof STOP_SIGNALS)[number];
+
 export type MainIo = {
   stdout: (text: string) => void;
   stderr: (text: string) => void;
   setExitCode: (code: number) => void;
+  onStopSignal?: (listener: (signal: StopSignal) => void) => () => void;
 };
 
 export const DEFAULT_BATCH_SIZE = 500;
@@ -74,12 +79,18 @@ Flags:
                                  threads (default: os.availableParallelism())
   --help                         Print this usage and exit
 
+A progress line goes to stderr every 30 seconds. Ctrl+C (or SIGTERM) stops after the
+current feature, saves the position and prints the summary; a second Ctrl+C stops
+at once.
+
 Exit codes:
-  0  finished, or --help
-  1  stopped by an error that needs a fix before rerunning
-  2  invalid flags, or flags that differ from the saved checkpoint
-  3  Nominatim or the database could not be reached, or another session kept
-     features locked; rerun later to resume
+  0    finished, or --help
+  1    stopped by an error that needs a fix before rerunning
+  2    invalid flags, or flags that differ from the saved checkpoint
+  3    Nominatim or the database could not be reached, or another session kept
+       features locked; rerun later to resume
+  130  stopped by Ctrl+C (SIGINT) after saving the position; rerun to resume
+  143  the same, for SIGTERM
 `;
 
 const ALL_LANGUAGES_KEY = [...SUPPORTED_LANGUAGES].sort().join(",");
@@ -197,6 +208,7 @@ export type RunDeps = {
   postgres: Pick<
     PostgresAdapter,
     | "readFeatures"
+    | "countFeatures"
     | "write"
     | "createCheckpointTable"
     | "readCheckpoint"
@@ -209,6 +221,9 @@ export type RunDeps = {
   installedPackages: readonly string[];
   getTransliterate: (concurrency: number) => Transliterate;
   warn: Warn;
+  stopSignal?: AbortSignal;
+  progress?: (line: string) => void;
+  now?: () => number;
 };
 
 export type RunInputs = { dataDate: string; featuresTable: number; packages: string[] };
@@ -220,13 +235,25 @@ export type RunSkips = {
   transliterationError: number;
 };
 
-export type RunSummary = {
-  resumed: boolean;
+export type RunCounts = {
+  processed: number;
   totals: Record<string, number>;
   skips: RunSkips;
   transliterationErrorsByPair: Record<string, number>;
   ignoredEntries: Record<string, number>;
 };
+
+export type RunSummary = RunCounts & { resumed: boolean; stopped: boolean };
+
+export type ProgressState = {
+  done: number;
+  total?: number;
+  counting: boolean;
+  processedThisRun: number;
+  elapsedMs: number;
+};
+
+export const PROGRESS_INTERVAL_MS = 30_000;
 
 const CHECKPOINT_TABLE = "osm_transliterator_checkpoint";
 
@@ -410,12 +437,79 @@ const packageChanges = (saved: readonly string[], current: readonly string[]): s
     );
 };
 
-const inputChanges = (saved: unknown, current: RunInputs): string[] => {
-  if (!isRecord(saved)) {
-    return [
-      "the checkpoint was saved by an earlier osm-transliterator, which did not record its inputs",
-    ];
+const SKIP_KEYS = ["wholeFeature", "validation", "emptyResult", "transliterationError"] as const;
+
+const isCount = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+const isCountRecord = (value: unknown): value is Record<string, number> =>
+  isRecord(value) && Object.values(value).every(isCount);
+
+const readSavedCounts = (value: unknown): RunCounts | undefined => {
+  if (!isRecord(value)) return undefined;
+  const { processed, totals, skips, transliterationErrorsByPair, ignoredEntries } = value;
+  if (
+    !isCount(processed) ||
+    !isCountRecord(totals) ||
+    !isCountRecord(transliterationErrorsByPair) ||
+    !isCountRecord(ignoredEntries) ||
+    !isRecord(skips) ||
+    !SKIP_KEYS.every(key => isCount(skips[key]))
+  ) {
+    return undefined;
   }
+  return {
+    processed,
+    totals,
+    skips: {
+      wholeFeature: skips.wholeFeature as number,
+      validation: skips.validation as number,
+      emptyResult: skips.emptyResult as number,
+      transliterationError: skips.transliterationError as number,
+    },
+    transliterationErrorsByPair,
+    ignoredEntries,
+  };
+};
+
+const NO_COUNTS: RunCounts = {
+  processed: 0,
+  totals: {},
+  skips: { wholeFeature: 0, validation: 0, emptyResult: 0, transliterationError: 0 },
+  transliterationErrorsByPair: {},
+  ignoredEntries: {},
+};
+
+const addRecords = (
+  a: Record<string, number>,
+  b: Record<string, number>,
+): Record<string, number> => {
+  const sums = new Map(Object.entries(a));
+  for (const [key, count] of Object.entries(b)) sums.set(key, (sums.get(key) ?? 0) + count);
+  return Object.fromEntries(sums);
+};
+
+const addCounts = (a: RunCounts, b: RunCounts): RunCounts => ({
+  processed: a.processed + b.processed,
+  totals: addRecords(a.totals, b.totals),
+  skips: {
+    wholeFeature: a.skips.wholeFeature + b.skips.wholeFeature,
+    validation: a.skips.validation + b.skips.validation,
+    emptyResult: a.skips.emptyResult + b.skips.emptyResult,
+    transliterationError: a.skips.transliterationError + b.skips.transliterationError,
+  },
+  transliterationErrorsByPair: addRecords(
+    a.transliterationErrorsByPair,
+    b.transliterationErrorsByPair,
+  ),
+  ignoredEntries: addRecords(a.ignoredEntries, b.ignoredEntries),
+});
+
+const EARLIER_VERSION_CHANGE =
+  "the checkpoint was saved by an earlier osm-transliterator, which did not record its inputs and counts";
+
+const inputChanges = (saved: unknown, current: RunInputs): string[] => {
+  if (!isRecord(saved)) return [EARLIER_VERSION_CHANGE];
   const savedPackages = Array.isArray(saved.packages) ? saved.packages.map(String) : [];
   return [...dataChanges(saved, current), ...packageChanges(savedPackages, current.packages)];
 };
@@ -450,6 +544,50 @@ const featureError = ({ osmType, osmId }: Feature, error: unknown): Error =>
 
 const NO_LOCATION: FeatureLocation = { chain: [] };
 
+const formatCount = (count: number): string => count.toLocaleString("en-US");
+
+const describeRate = (perSecond: number): string => {
+  if (perSecond >= 9.95) return `${Math.round(perSecond)} features/second`;
+  if (perSecond >= 0.1) return `${perSecond.toFixed(1)} features/second`;
+  return "under 0.1 features/second";
+};
+
+const describeTimeLeft = (ms: number): string => {
+  const minutes = Math.round(ms / 60_000);
+  if (minutes < 1) return "less than a minute left";
+  if (minutes < 60) return `about ${minutes} min left`;
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  return rest === 0 ? `about ${hours} h left` : `about ${hours} h ${rest} min left`;
+};
+
+export const formatProgress = ({
+  done,
+  total,
+  counting,
+  processedThisRun,
+  elapsedMs,
+}: ProgressState): string => {
+  const parts: string[] = [];
+  if (total === undefined) {
+    parts.push(
+      `${formatCount(done)} features done${counting ? " (still counting the features in scope)" : ""}`,
+    );
+  } else {
+    const whole = Math.max(total, done);
+    const percent = whole === 0 ? 100 : Math.floor((done * 1000) / whole) / 10;
+    parts.push(`${formatCount(done)} of ${formatCount(whole)} features (${percent.toFixed(1)}%)`);
+  }
+  const perSecond = elapsedMs > 0 ? (processedThisRun * 1000) / elapsedMs : 0;
+  if (perSecond > 0) {
+    parts.push(describeRate(perSecond));
+    if (total !== undefined) {
+      parts.push(describeTimeLeft((Math.max(total - done, 0) / perSecond) * 1000));
+    }
+  }
+  return `Progress: ${parts.join(", ")}`;
+};
+
 export const run = async (options: RunOptions, deps: RunDeps): Promise<RunSummary> => {
   const { postgres } = deps;
   const lock = await postgres.lockRun();
@@ -466,7 +604,9 @@ const runLocked = async (
   deps: RunDeps,
   lock: Pick<Extract<RunLock, { acquired: true }>, "holdFeatures" | "confirm">,
 ): Promise<RunSummary> => {
-  const { nominatim, postgres } = deps;
+  const { nominatim, postgres, stopSignal } = deps;
+  const progress = deps.progress ?? (() => undefined);
+  const now = deps.now ?? Date.now;
   const flags = checkpointFlagsOf(options);
   const inputs: RunInputs = {
     ...(await readDataInputs(deps)),
@@ -479,15 +619,21 @@ const runLocked = async (
   if (checkpoint && !sameFlags(checkpoint.flags, flags)) {
     throw flagMismatchError(checkpoint.position, checkpoint.flags, flags);
   }
+  let saved = NO_COUNTS;
   if (checkpoint) {
-    const changes = inputChanges(checkpoint.inputs, inputs);
-    if (changes.length > 0) {
+    const savedCounts = readSavedCounts(checkpoint.counts);
+    const changes =
+      savedCounts === undefined
+        ? [EARLIER_VERSION_CHANGE]
+        : inputChanges(checkpoint.inputs, inputs);
+    if (savedCounts === undefined || changes.length > 0) {
       const { osmType, osmId } = checkpoint.position;
       throw inputsChangedError(
         `The saved checkpoint in ${CHECKPOINT_TABLE} (at ${osmType}${osmId}) was made with different inputs`,
         changes,
       );
     }
+    saved = savedCounts;
   }
   const engine = createTransliterationEngine({
     batchSize: options.batchSize,
@@ -495,57 +641,113 @@ const runLocked = async (
     write: postgres.write,
     warn: deps.warn,
   });
+  let processed = 0;
+  let wholeFeatureSkips = 0;
+  const countsSoFar = (): RunCounts => {
+    const skips = engine.getSkipCounts();
+    return addCounts(saved, {
+      processed,
+      totals: engine.getTotals(),
+      skips: {
+        wholeFeature: wholeFeatureSkips,
+        validation: skips.validation,
+        emptyResult: skips.emptyResult,
+        transliterationError: skips.transliterationError,
+      },
+      transliterationErrorsByPair: skips.transliterationErrorsByPair,
+      ignoredEntries: nominatim.ignoredEntryCounts(),
+    });
+  };
   const saveProgress = async (position: FeaturePosition | undefined): Promise<void> => {
     await engine.flushAll();
     await confirmDataUnchanged(deps, inputs);
     await lock.confirm();
-    if (position) await postgres.saveCheckpoint(position, flags, inputs);
+    if (position) await postgres.saveCheckpoint(position, flags, inputs, countsSoFar());
     else await postgres.deleteCheckpoint();
   };
+  const counting = new AbortController();
+  let inScope: number | undefined;
+  let countFailed = false;
+  const counted = postgres
+    .countFeatures({ includePoi: options.includePoi, signal: counting.signal })
+    .then(
+      count => {
+        inScope = count;
+      },
+      (error: unknown) => {
+        if (counting.signal.aborted) return;
+        countFailed = true;
+        progress(
+          `Progress: could not count the features in scope, so the progress lines give no total: ${errorMessage(error)}`,
+        );
+      },
+    );
   const pipelineOptions = { prefixed: options.prefixed, targetLangs: options.targetLangs };
-  let processed = 0;
-  let wholeFeatureSkips = 0;
-  for await (const row of postgres.readFeatures({
-    includePoi: options.includePoi,
-    after: checkpoint?.position,
-  })) {
-    const feature: Feature = { osmType: row.osmType, osmId: row.osmId, tags: row.tags };
-    let plan: PipelineResult;
-    try {
-      const location =
-        row.lat === null || row.lon === null
-          ? NO_LOCATION
-          : await nominatim.locate(row.lat, row.lon);
-      plan = planFeature(feature, location, pipelineOptions);
-    } catch (error) {
-      throw featureError(feature, error);
+  const startedAt = now();
+  let nextReportAt = startedAt + PROGRESS_INTERVAL_MS;
+  let unsaved: FeaturePosition | undefined;
+  let stopped = false;
+  try {
+    for await (const row of postgres.readFeatures({
+      includePoi: options.includePoi,
+      after: checkpoint?.position,
+    })) {
+      if (stopSignal?.aborted) {
+        stopped = true;
+        break;
+      }
+      const feature: Feature = { osmType: row.osmType, osmId: row.osmId, tags: row.tags };
+      let plan: PipelineResult;
+      try {
+        const location =
+          row.lat === null || row.lon === null
+            ? NO_LOCATION
+            : await nominatim.locate(row.lat, row.lon, stopSignal);
+        plan = planFeature(feature, location, pipelineOptions);
+      } catch (error) {
+        if (stopSignal?.aborted && error === stopSignal.reason) {
+          stopped = true;
+          break;
+        }
+        throw featureError(feature, error);
+      }
+      if (plan.noPrimarySource) wholeFeatureSkips++;
+      await engine.addFeature(plan);
+      processed++;
+      unsaved = { osmType: feature.osmType, osmId: feature.osmId };
+      if (processed % options.batchSize === 0) {
+        await saveProgress(unsaved);
+        unsaved = undefined;
+      }
+      const time = now();
+      if (time >= nextReportAt) {
+        progress(
+          formatProgress({
+            done: saved.processed + processed,
+            total: inScope,
+            counting: inScope === undefined && !countFailed,
+            processedThisRun: processed,
+            elapsedMs: time - startedAt,
+          }),
+        );
+        nextReportAt = time + PROGRESS_INTERVAL_MS;
+      }
     }
-    if (plan.noPrimarySource) wholeFeatureSkips++;
-    await engine.addFeature(plan);
-    processed++;
-    if (processed % options.batchSize === 0) {
-      await saveProgress({ osmType: feature.osmType, osmId: feature.osmId });
-    }
+    if (!stopped) await saveProgress(undefined);
+    else if (unsaved) await saveProgress(unsaved);
+  } finally {
+    counting.abort();
+    await counted;
   }
-  await saveProgress(undefined);
-  const skips = engine.getSkipCounts();
+  const counts = countsSoFar();
   const totals: Record<string, number> = Object.fromEntries(
     (options.targetLangs ?? SUPPORTED_LANGUAGES).map(language => [language, 0]),
   );
-  for (const [language, count] of Object.entries(engine.getTotals())) {
-    totals[language] = (totals[language] ?? 0) + count;
-  }
   return {
+    ...counts,
+    totals: addRecords(totals, counts.totals),
     resumed: checkpoint !== undefined,
-    totals,
-    skips: {
-      wholeFeature: wholeFeatureSkips,
-      validation: skips.validation,
-      emptyResult: skips.emptyResult,
-      transliterationError: skips.transliterationError,
-    },
-    transliterationErrorsByPair: skips.transliterationErrorsByPair,
-    ignoredEntries: nominatim.ignoredEntryCounts(),
+    stopped,
   };
 };
 
@@ -563,13 +765,17 @@ const compareIgnoredKeys = (a: string, b: string): number => {
 };
 
 export const RESUMED_NOTE =
-  "Resumed run: the counts below cover only the work done since the resume " +
-  "(the counters are not saved in the checkpoint).";
+  "Resumed run: the counts below include the work saved before the resume.";
+
+export const STOPPED_NOTE =
+  "Stopped before the end: the counts below cover the work up to the saved position. " +
+  "Rerun the same command to resume.";
 
 export const formatSummary = (summary: RunSummary): string => {
   const lines: string[] = [];
+  if (summary.stopped) lines.push(STOPPED_NOTE);
   if (summary.resumed) lines.push(RESUMED_NOTE);
-  lines.push("Names filled per language:");
+  lines.push(`Features processed: ${summary.processed}`, "Names filled per language:");
   const languages = Object.keys(summary.totals).sort();
   if (languages.length === 0) lines.push("  (none)");
   for (const language of languages) lines.push(`  ${language}: ${summary.totals[language]}`);
@@ -659,7 +865,29 @@ const processIo: MainIo = {
   setExitCode: code => {
     process.exitCode = code;
   },
+  onStopSignal: listener => {
+    const handlers = new Map<StopSignal, () => void>();
+    const remove = () => {
+      for (const [signal, handler] of handlers) process.off(signal, handler);
+    };
+    for (const signal of STOP_SIGNALS) {
+      const handler = () => {
+        remove();
+        listener(signal);
+      };
+      handlers.set(signal, handler);
+      process.on(signal, handler);
+    }
+    return remove;
+  },
 };
+
+export const exitCodeForSignal = (signal: StopSignal): number => 128 + os.constants.signals[signal];
+
+const stoppingNote = (signal: StopSignal): string =>
+  `Got ${signal}: stopping once the current feature is done and the position is saved, ` +
+  `then printing the summary. ${signal === "SIGINT" ? "Press Ctrl+C" : `Send ${signal}`} again ` +
+  "to stop at once (the position saved last is kept).\n";
 
 export const main = async (
   args: readonly string[] = process.argv.slice(2),
@@ -681,6 +909,13 @@ export const main = async (
   }
   let postgres: PostgresAdapter | undefined;
   let pool: TransliterationPool | undefined;
+  const stopping = new AbortController();
+  let stopSignal: StopSignal | undefined;
+  const stopListening = io.onStopSignal?.(signal => {
+    stopSignal = signal;
+    io.stderr(stoppingNote(signal));
+    stopping.abort(new Error(`Stopped by ${signal}`));
+  });
   try {
     postgres = createPostgresAdapter({ dbUrl: options.dbUrl });
     postgres.pool.on("error", () => undefined);
@@ -700,15 +935,21 @@ export const main = async (
         return pool.transliterate;
       },
       warn,
+      stopSignal: stopping.signal,
+      progress: warn,
     });
+    stopListening?.();
     io.stdout(formatSummary(summary));
-    io.setExitCode(EXIT_CODES.ok);
+    io.setExitCode(
+      summary.stopped && stopSignal !== undefined ? exitCodeForSignal(stopSignal) : EXIT_CODES.ok,
+    );
   } catch (error) {
     const exitCode = exitCodeFor(error);
     const note = exitCode === EXIT_CODES.unavailable ? `${UNAVAILABLE_NOTE}\n` : "";
     io.stderr(`Error: ${errorMessage(error)}\n${note}`);
     io.setExitCode(exitCode);
   } finally {
+    stopListening?.();
     await pool?.close().catch(() => undefined);
     await postgres?.close().catch(() => undefined);
   }

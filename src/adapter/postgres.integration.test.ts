@@ -185,6 +185,14 @@ const collect = async (
   return collected;
 };
 
+const waitUntil = async (condition: () => Promise<boolean>): Promise<void> => {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    if (await condition()) return;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  throw new Error("the condition never came true");
+};
+
 const readAll = (adapter: PostgresAdapter, includePoi: boolean): Promise<FeatureRow[]> =>
   collect(adapter.readFeatures({ includePoi }));
 
@@ -262,6 +270,57 @@ describe("adapter/postgres read query", () => {
       expect(withoutPoi.map(idOf)).toContain("R31");
       expect(withPoi.map(idOf)).not.toContain("R59");
       expect(withPoi.map(idOf)).not.toContain("R60");
+    });
+  });
+
+  describe("countFeatures", () => {
+    it.each([false, true])(
+      "counts exactly the features that readFeatures gives with includePoi %s",
+      async includePoi => {
+        expect(await db.adapter.countFeatures({ includePoi })).toBe(
+          (includePoi ? withPoi : withoutPoi).length,
+        );
+      },
+    );
+
+    it("ends a count that waits for features when its signal is aborted, and leaves the pool working", async () => {
+      const locker = new pg.Client({ connectionString: db.url });
+      await locker.connect();
+      try {
+        await locker.query("BEGIN; LOCK TABLE features IN ACCESS EXCLUSIVE MODE");
+        const stop = new AbortController();
+        const reason = new Error("run over");
+        const counting = db.adapter.countFeatures({ includePoi: false, signal: stop.signal });
+        const settled = counting.catch((error: unknown) => error);
+        await waitUntil(async () => {
+          const { rows } = await db.client.query(
+            `SELECT 1 FROM pg_locks WHERE relation = to_regclass('features') AND NOT granted`,
+          );
+          return rows.length > 0;
+        });
+        const startedAt = Date.now();
+        stop.abort(reason);
+        expect(await settled).toBe(reason);
+        expect(Date.now() - startedAt).toBeLessThan(2_000);
+      } finally {
+        await locker.query("ROLLBACK");
+        await locker.end();
+      }
+      const { rows } = await db.client.query(
+        `SELECT count(*)::int AS waiting FROM pg_locks
+         WHERE relation = to_regclass('features') AND NOT granted`,
+      );
+      expect(rows[0].waiting).toBe(0);
+      expect(await db.adapter.countFeatures({ includePoi: false })).toBe(withoutPoi.length);
+    });
+
+    it("rejects at once with the reason of a signal already aborted", async () => {
+      const stop = new AbortController();
+      const reason = new Error("run over");
+      stop.abort(reason);
+      await expect(
+        db.adapter.countFeatures({ includePoi: false, signal: stop.signal }),
+      ).rejects.toBe(reason);
     });
   });
 

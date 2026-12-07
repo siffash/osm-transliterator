@@ -335,6 +335,13 @@ describe("adapter/postgres checkpoint", () => {
     featuresTable: 16384,
     packages: ["osm-transliterator@1.0.0", "transliterate-any-to-any@1.4.61"],
   };
+  const counts = {
+    processed: 2,
+    totals: { de: 1 },
+    skips: { wholeFeature: 1, validation: 0, emptyResult: 0, transliterationError: 0 },
+    transliterationErrorsByPair: {},
+    ignoredEntries: { country: 2 },
+  };
 
   const rowCount = async (): Promise<number> => {
     const { rows } = await db.client.query<{ count: string }>(
@@ -402,6 +409,12 @@ describe("adapter/postgres checkpoint", () => {
         is_nullable: "YES",
       },
       {
+        column_name: "counts",
+        data_type: "jsonb",
+        character_maximum_length: null,
+        is_nullable: "YES",
+      },
+      {
         column_name: "updated_at",
         data_type: "timestamp with time zone",
         character_maximum_length: null,
@@ -415,7 +428,7 @@ describe("adapter/postgres checkpoint", () => {
     expect(await db.adapter.readCheckpoint()).toBeUndefined();
   });
 
-  it("adds the inputs column to a table made by an earlier version, which reads as null", async () => {
+  it("adds the inputs and counts columns to a table made by an earlier version, which read as null", async () => {
     await db.client.query(
       `CREATE TABLE osm_transliterator_checkpoint (
          id         smallint    PRIMARY KEY DEFAULT 1 CHECK (id = 1),
@@ -432,10 +445,27 @@ describe("adapter/postgres checkpoint", () => {
       position: { osmType: "N", osmId: 3 },
       flags,
       inputs: null,
+      counts: null,
     });
   });
 
-  it("leaves a table that already has the inputs column alone: no ALTER, so no owner's rights or lock needed", async () => {
+  it("adds the counts column to a table that has only the inputs column", async () => {
+    await db.client.query(
+      `CREATE TABLE osm_transliterator_checkpoint (
+         id         smallint    PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+         osm_type   char(1)     NOT NULL,
+         osm_id     bigint      NOT NULL,
+         flags      jsonb       NOT NULL,
+         inputs     jsonb,
+         updated_at timestamptz NOT NULL DEFAULT now()
+       )`,
+    );
+    await db.adapter.createCheckpointTable();
+    await db.adapter.saveCheckpoint({ osmType: "N", osmId: 3 }, flags, inputs, counts);
+    expect((await db.adapter.readCheckpoint())?.counts).toStrictEqual(counts);
+  });
+
+  it("leaves a table that already has the inputs and counts columns alone: no ALTER, so no owner's rights or lock needed", async () => {
     await db.adapter.createCheckpointTable();
     const reader = new pg.Client({ database: db.name });
     await reader.connect();
@@ -452,14 +482,15 @@ describe("adapter/postgres checkpoint", () => {
     }
   });
 
-  it("round-trips the position, the flags and the inputs", async () => {
+  it("round-trips the position, the flags, the inputs and the counts", async () => {
     await db.adapter.createCheckpointTable();
-    await db.adapter.saveCheckpoint({ osmType: "W", osmId: 12345678901 }, flags, inputs);
+    await db.adapter.saveCheckpoint({ osmType: "W", osmId: 12345678901 }, flags, inputs, counts);
     const checkpoint = await db.adapter.readCheckpoint();
     expect(checkpoint).toStrictEqual({
       position: { osmType: "W", osmId: 12345678901 },
       flags,
       inputs,
+      counts,
     });
     expect(typeof checkpoint?.position.osmId).toBe("number");
   });
@@ -467,14 +498,14 @@ describe("adapter/postgres checkpoint", () => {
   it("stores a null targetLangs as null", async () => {
     await db.adapter.createCheckpointTable();
     const allLanguages = { includePoi: false, prefixed: true, targetLangs: null };
-    await db.adapter.saveCheckpoint({ osmType: "N", osmId: 1 }, allLanguages, inputs);
+    await db.adapter.saveCheckpoint({ osmType: "N", osmId: 1 }, allLanguages, inputs, counts);
     expect((await db.adapter.readCheckpoint())?.flags).toStrictEqual(allLanguages);
   });
 
   it("stores a missing targetLangs as null", async () => {
     await db.adapter.createCheckpointTable();
     const missing = { includePoi: false, prefixed: false } as CheckpointFlags;
-    await db.adapter.saveCheckpoint({ osmType: "N", osmId: 1 }, missing, inputs);
+    await db.adapter.saveCheckpoint({ osmType: "N", osmId: 1 }, missing, inputs, counts);
     const { rows } = await db.client.query(`SELECT flags FROM osm_transliterator_checkpoint`);
     expect(rows[0].flags).toStrictEqual({ ...missing, targetLangs: null });
   });
@@ -482,25 +513,27 @@ describe("adapter/postgres checkpoint", () => {
   it("stores the flags in canonical form, without any other field", async () => {
     await db.adapter.createCheckpointTable();
     const extra = { ...flags, batchSize: 500, concurrency: 8 };
-    await db.adapter.saveCheckpoint({ osmType: "N", osmId: 1 }, extra, inputs);
+    await db.adapter.saveCheckpoint({ osmType: "N", osmId: 1 }, extra, inputs, counts);
     const { rows } = await db.client.query(`SELECT flags FROM osm_transliterator_checkpoint`);
     expect(rows[0].flags).toStrictEqual(flags);
   });
 
   it("replaces the old position and flags on overwrite, keeping one row", async () => {
     await db.adapter.createCheckpointTable();
-    await db.adapter.saveCheckpoint({ osmType: "W", osmId: 12345678901 }, flags, inputs);
+    await db.adapter.saveCheckpoint({ osmType: "W", osmId: 12345678901 }, flags, inputs, counts);
     await db.client.query(
       `UPDATE osm_transliterator_checkpoint
           SET flags = flags || '{"stale": true}', updated_at = '2000-01-01T00:00:00Z'`,
     );
     const next = { includePoi: false, prefixed: true, targetLangs: null };
     const nextInputs = { ...inputs, packages: ["osm-transliterator@1.0.1"] };
-    await db.adapter.saveCheckpoint({ osmType: "N", osmId: 7 }, next, nextInputs);
+    const nextCounts = { ...counts, processed: 9 };
+    await db.adapter.saveCheckpoint({ osmType: "N", osmId: 7 }, next, nextInputs, nextCounts);
     expect(await db.adapter.readCheckpoint()).toStrictEqual({
       position: { osmType: "N", osmId: 7 },
       flags: next,
       inputs: nextInputs,
+      counts: nextCounts,
     });
     expect(await rowCount()).toBe(1);
     const { rows } = await db.client.query<{ flags: unknown; updated_at: Date }>(
@@ -512,7 +545,7 @@ describe("adapter/postgres checkpoint", () => {
 
   it("finds nothing after a delete", async () => {
     await db.adapter.createCheckpointTable();
-    await db.adapter.saveCheckpoint({ osmType: "R", osmId: 5 }, flags, inputs);
+    await db.adapter.saveCheckpoint({ osmType: "R", osmId: 5 }, flags, inputs, counts);
     await db.adapter.deleteCheckpoint();
     expect(await db.adapter.readCheckpoint()).toBeUndefined();
     expect(await rowCount()).toBe(0);
@@ -520,7 +553,7 @@ describe("adapter/postgres checkpoint", () => {
 
   it("is refused a second row by the database itself", async () => {
     await db.adapter.createCheckpointTable();
-    await db.adapter.saveCheckpoint({ osmType: "R", osmId: 5 }, flags, inputs);
+    await db.adapter.saveCheckpoint({ osmType: "R", osmId: 5 }, flags, inputs, counts);
     await expect(
       db.client.query(
         `INSERT INTO osm_transliterator_checkpoint (id, osm_type, osm_id, flags)

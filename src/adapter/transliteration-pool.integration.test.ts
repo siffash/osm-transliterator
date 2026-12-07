@@ -248,6 +248,7 @@ describe("the pool behind the engine", () => {
         readFeatures: async function* () {
           yield* rows;
         } as PostgresAdapter["readFeatures"],
+        countFeatures: async () => rows.length,
         write: async batch => {
           outstandingWrites++;
           await delay(15);

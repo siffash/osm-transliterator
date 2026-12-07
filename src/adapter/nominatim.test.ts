@@ -520,6 +520,63 @@ describe("retries", () => {
     expect(callsTo("/reverse")).toHaveLength(1);
     expect(warnings).toEqual([]);
   });
+
+  describe("a stop signal", () => {
+    const stopReason = new Error("Stopped by SIGINT");
+
+    it.each(["/reverse", "/details", "/lookup"])(
+      "ends the wait before a %s retry at once with the signal's reason, and sends no more requests",
+      async path => {
+        vi.useFakeTimers();
+        const { fetch, callsTo } = failingFirst(path, [status(503)]);
+        const { adapter, warnings } = adapterWith(fetch, [60_000]);
+        const stop = new AbortController();
+        const failure = adapter.locate(1, 2, stop.signal).catch((error: unknown) => error);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(warnings).toHaveLength(1);
+        stop.abort(stopReason);
+        expect(await failure).toBe(stopReason);
+        expect(callsTo(path)).toHaveLength(1);
+        expect(vi.getTimerCount()).toBe(0);
+      },
+    );
+
+    it("ends a request that has not answered at once, and aborts its fetch", async () => {
+      vi.useFakeTimers();
+      const signals: AbortSignal[] = [];
+      const hanging: Fetch = (_, init) => {
+        signals.push(init.signal);
+        return new Promise<never>(() => {});
+      };
+      const { adapter, warnings } = adapterWith(hanging, [1_000]);
+      const stop = new AbortController();
+      const failure = adapter.locate(1, 2, stop.signal).catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(1_000);
+      stop.abort(stopReason);
+      expect(await failure).toBe(stopReason);
+      expect(signals.map(signal => signal.aborted)).toEqual([true]);
+      expect(warnings).toEqual([]);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("sends no request once the signal is aborted", async () => {
+      const { fetch, calls } = fakeNominatim(WORLD);
+      const { adapter } = adapterWith(fetch);
+      const stop = new AbortController();
+      stop.abort(stopReason);
+      await expect(adapter.locate(1, 2, stop.signal)).rejects.toBe(stopReason);
+      expect(calls).toEqual([]);
+    });
+
+    it("changes nothing while it is not aborted", async () => {
+      const { fetch } = fakeNominatim(WORLD);
+      const { adapter } = adapterWith(fetch);
+      expect(await adapter.locate(1, 2, new AbortController().signal)).toEqual({
+        chain: [{ id: "R4", defaultLanguage: "fr" }, CANADA],
+        countryCode: "ca",
+      });
+    });
+  });
 });
 
 describe("the no-data reply", () => {

@@ -85,6 +85,7 @@ type FakeNominatimOptions = {
   failOnCall?: number;
   ignored?: Record<string, number>;
   onLocate?: (id: string) => void | Promise<void>;
+  countIgnoredPerCall?: boolean;
   dataDate?: () => string;
   defaultLanguages?: Map<string, string | null>;
 };
@@ -117,7 +118,8 @@ const fakeNominatim = (features: SeedFeature[], options: FakeNominatimOptions = 
       }
       return options.locations?.[id] ?? CANADA_EN;
     },
-    ignoredEntryCounts: () => ({ ...options.ignored }),
+    ignoredEntryCounts: () =>
+      options.countIgnoredPerCall ? { country: calls.length } : { ...options.ignored },
   };
 };
 
@@ -309,13 +311,20 @@ describe("run", () => {
       await seed(FIVE_VILLAGES);
       await postgres.createCheckpointTable();
       await db.client.query(
-        `INSERT INTO osm_transliterator_checkpoint (osm_type, osm_id, flags, inputs)
-         VALUES ('N', 3, '{"targetLangs": ["de", "lt", "ru"], "prefixed": false, "includePoi": false}', $1)`,
+        `INSERT INTO osm_transliterator_checkpoint (osm_type, osm_id, flags, inputs, counts)
+         VALUES ('N', 3, '{"targetLangs": ["de", "lt", "ru"], "prefixed": false, "includePoi": false}', $1, $2)`,
         [
           {
             packages: [...INSTALLED_PACKAGES].reverse(),
             featuresTable: await featuresTableOid(db.client),
             dataDate: SETUP_DATA_DATE,
+          },
+          {
+            processed: 3,
+            totals: { de: 3, lt: 2 },
+            skips: { wholeFeature: 1, validation: 2, emptyResult: 3, transliterationError: 4 },
+            transliterationErrorsByPair: { "en->ru": 4 },
+            ignoredEntries: { "6": 1 },
           },
         ],
       );
@@ -323,6 +332,13 @@ describe("run", () => {
       const summary = await run(runOptions(), depsFor(postgres, nominatim));
       expect(summary.resumed).toBe(true);
       expect(nominatim.calls).toEqual(["N4", "N5"]);
+      expect(summary).toMatchObject({
+        processed: 5,
+        totals: { de: 5, lt: 4, ru: 2 },
+        skips: { wholeFeature: 1, validation: 2, emptyResult: 3, transliterationError: 4 },
+        transliterationErrorsByPair: { "en->ru": 4 },
+        ignoredEntries: { "6": 1 },
+      });
     });
 
     it("resumes with --target-langs en,fr after a run with fr,en", async () => {
@@ -381,7 +397,7 @@ describe("run", () => {
       const fresh = await run(runOptions(), depsFor(postgres, fakeNominatim(FIVE_VILLAGES)));
       expect(fresh.resumed).toBe(false);
       expect(formatSummary(fresh)).not.toContain(RESUMED_NOTE);
-      expect(formatSummary(fresh)).toMatch(/^Names filled per language:/);
+      expect(formatSummary(fresh)).toMatch(/^Features processed: 5\nNames filled per language:/);
 
       await resetDatabase(db.client);
       await seed(FIVE_VILLAGES);
@@ -619,13 +635,18 @@ describe("run", () => {
       );
     });
 
-    it("refuses to resume from a row saved by a version that recorded no inputs", async () => {
+    it.each([
+      ["no inputs", "inputs = NULL"],
+      ["no counts", "counts = NULL"],
+      ["counts it cannot read", `counts = counts || '{"processed": -1}'`],
+      ["counts without a skip count", `counts = counts #- '{skips,validation}'`],
+    ])("refuses to resume from a row with %s, as saved by an earlier version", async (_, set) => {
       await seed(FIVE_VILLAGES);
       await killAfterSecondFeature(runOptions());
-      await db.client.query(`UPDATE osm_transliterator_checkpoint SET inputs = NULL`);
+      await db.client.query(`UPDATE osm_transliterator_checkpoint SET ${set}`);
       const error = await refusedResume(fakeNominatim(FIVE_VILLAGES));
       expect(error.message).toContain(
-        "\n  the checkpoint was saved by an earlier osm-transliterator, which did not record its inputs\n",
+        "\n  the checkpoint was saved by an earlier osm-transliterator, which did not record its inputs and counts\n",
       );
     });
 
@@ -965,6 +986,258 @@ describe("run", () => {
     });
   });
 
+  describe("counts saved with the checkpoint", () => {
+    const features = [
+      village(1, "Lakeview"),
+      village(2, "123"),
+      village(3, "Oakridge"),
+      village(4, "456"),
+      village(5, "Fairfield"),
+    ];
+    const nowhere: FeatureLocation = { chain: [] };
+    const nominatimFor = (options: FakeNominatimOptions = {}) =>
+      fakeNominatim(features, {
+        locations: { N2: nowhere, N4: nowhere },
+        countIgnoredPerCall: true,
+        ...options,
+      });
+    const withoutRunState = (summary: RunSummary) => ({
+      processed: summary.processed,
+      totals: summary.totals,
+      skips: summary.skips,
+      transliterationErrorsByPair: summary.transliterationErrorsByPair,
+      ignoredEntries: summary.ignoredEntries,
+    });
+
+    const uninterrupted = async () => {
+      await resetDatabase(db.client);
+      await seed(features);
+      return withoutRunState(await run(runOptions(), depsFor(postgres, nominatimFor())));
+    };
+
+    it("saves the counts up to the saved position", async () => {
+      await seed(features);
+      await rejection(run(runOptions(), depsFor(postgres, nominatimFor({ failOnCall: 4 }))));
+      const { rows } = await db.client.query(`SELECT counts FROM osm_transliterator_checkpoint`);
+      expect(rows[0].counts).toStrictEqual({
+        processed: 2,
+        totals: { de: 1, lt: 1, ru: 1 },
+        skips: { wholeFeature: 1, validation: 0, emptyResult: 0, transliterationError: 0 },
+        transliterationErrorsByPair: {},
+        ignoredEntries: { country: 2 },
+      });
+    });
+
+    it("gives a run resumed after a failure the counts of a run that was never stopped", async () => {
+      await seed(features);
+      await rejection(run(runOptions(), depsFor(postgres, nominatimFor({ failOnCall: 4 }))));
+      const resumed = await run(runOptions(), depsFor(postgres, nominatimFor()));
+      expect(resumed.resumed).toBe(true);
+      expect(withoutRunState(resumed)).toStrictEqual(await uninterrupted());
+    });
+  });
+
+  describe("a stop signal", () => {
+    const stopReason = new Error("Stopped by SIGINT");
+
+    const stopOn = (id: string, stop: AbortController, rejectWithReason = false) => ({
+      onLocate: (located: string) => {
+        if (located !== id) return;
+        stop.abort(stopReason);
+        if (rejectWithReason) throw stopReason;
+      },
+    });
+
+    it("stops after the current feature, saving its position and the counts, and the rerun resumes after it", async () => {
+      await seed(FIVE_VILLAGES);
+      const stop = new AbortController();
+      const nominatim = fakeNominatim(FIVE_VILLAGES, stopOn("N3", stop));
+      const stopped = await run(
+        runOptions(),
+        depsFor(postgres, nominatim, { stopSignal: stop.signal }),
+      );
+      expect(nominatim.calls).toEqual(["N1", "N2", "N3"]);
+      expect(stopped).toMatchObject({ stopped: true, resumed: false, processed: 3 });
+      expect(await readCheckpointRows(db.client)).toMatchObject([{ position: "N3" }]);
+      expect(Object.keys((await readAllTags(db.client)).N3)).toEqual(
+        expect.arrayContaining(["name:de", "name:lt", "name:ru"]),
+      );
+      expect(formatSummary(stopped).split("\n")[0]).toMatch(/^Stopped before the end/);
+
+      const nominatimAfter = fakeNominatim(FIVE_VILLAGES);
+      const resumed = await run(runOptions(), depsFor(postgres, nominatimAfter));
+      expect(nominatimAfter.calls).toEqual(["N4", "N5"]);
+      expect(resumed).toMatchObject({ stopped: false, resumed: true, processed: 5 });
+      expect(await readCheckpointRows(db.client)).toEqual([]);
+
+      await resetDatabase(db.client);
+      await seed(FIVE_VILLAGES);
+      const whole = await run(runOptions(), depsFor(postgres, fakeNominatim(FIVE_VILLAGES)));
+      expect(resumed.totals).toStrictEqual(whole.totals);
+      expect(resumed.skips).toStrictEqual(whole.skips);
+    });
+
+    it("drops the feature whose Nominatim call the stop ended, and saves the one before it", async () => {
+      await seed(FIVE_VILLAGES);
+      const stop = new AbortController();
+      const nominatim = fakeNominatim(FIVE_VILLAGES, stopOn("N3", stop, true));
+      const stopped = await run(
+        runOptions({ batchSize: 3 }),
+        depsFor(postgres, nominatim, { stopSignal: stop.signal }),
+      );
+      expect(stopped).toMatchObject({ stopped: true, processed: 2 });
+      expect(await readCheckpointRows(db.client)).toMatchObject([{ position: "N2" }]);
+      const tags = await readAllTags(db.client);
+      expect(Object.keys(tags.N2)).toEqual(expect.arrayContaining(["name:de", "name:lt"]));
+      expect(Object.keys(tags.N3)).toEqual(["name", "place"]);
+    });
+
+    it("still stops on another error in a Nominatim call, even after a stop", async () => {
+      await seed(FIVE_VILLAGES);
+      const stop = new AbortController();
+      const nominatim = fakeNominatim(FIVE_VILLAGES, {
+        onLocate: id => {
+          if (id !== "N3") return;
+          stop.abort(stopReason);
+          throw new Error("HTTP 400");
+        },
+      });
+      const error = await rejection(
+        run(runOptions(), depsFor(postgres, nominatim, { stopSignal: stop.signal })),
+      );
+      expect(error.message).toBe("N3: HTTP 400");
+    });
+
+    it("processes no feature and saves nothing when it comes before the first one", async () => {
+      await seed(FIVE_VILLAGES);
+      const stop = new AbortController();
+      stop.abort(stopReason);
+      const nominatim = fakeNominatim(FIVE_VILLAGES);
+      const stopped = await run(
+        runOptions(),
+        depsFor(postgres, nominatim, { stopSignal: stop.signal }),
+      );
+      expect(nominatim.calls).toEqual([]);
+      expect(stopped).toMatchObject({ stopped: true, resumed: false, processed: 0 });
+      expect(await readCheckpointRows(db.client)).toEqual([]);
+    });
+
+    it("keeps a saved position and its counts when it comes before the first feature of a resume", async () => {
+      await seed(FIVE_VILLAGES);
+      await killAfterSecondFeature(runOptions());
+      const saved = await db.client.query(`SELECT * FROM osm_transliterator_checkpoint`);
+      const stop = new AbortController();
+      stop.abort(stopReason);
+      const stopped = await run(
+        runOptions(),
+        depsFor(postgres, fakeNominatim(FIVE_VILLAGES), { stopSignal: stop.signal }),
+      );
+      expect(stopped).toMatchObject({ stopped: true, resumed: true, processed: 2 });
+      expect((await db.client.query(`SELECT * FROM osm_transliterator_checkpoint`)).rows).toEqual(
+        saved.rows,
+      );
+    });
+
+    it("finishes a run whose last feature is done when the stop comes", async () => {
+      await seed(FIVE_VILLAGES);
+      const stop = new AbortController();
+      const summary = await run(
+        runOptions(),
+        depsFor(postgres, fakeNominatim(FIVE_VILLAGES, stopOn("N5", stop)), {
+          stopSignal: stop.signal,
+        }),
+      );
+      expect(summary).toMatchObject({ stopped: false, processed: 5 });
+      expect(await readCheckpointRows(db.client)).toEqual([]);
+    });
+  });
+
+  describe("progress lines", () => {
+    const clockedDeps = (
+      nominatim: ReturnType<typeof fakeNominatim>,
+      count: RunDeps["postgres"]["countFeatures"] = async () => 5,
+    ) => {
+      let time = 1_000_000;
+      const lines: string[] = [];
+      const ticking: RunDeps["nominatim"] = {
+        ...nominatim,
+        locate: async (lat, lon) => {
+          time += 10_000;
+          return nominatim.locate(lat, lon);
+        },
+      };
+      const deps = depsFor({ ...postgres, countFeatures: count }, ticking, {
+        now: () => time,
+        progress: line => lines.push(line),
+      });
+      return { deps, lines };
+    };
+
+    it("go out every 30 seconds with the total, the rate and the time left", async () => {
+      const features = [...FIVE_VILLAGES, village(6, "Westwood"), village(7, "Eastgate")];
+      await seed(features);
+      const { deps, lines } = clockedDeps(fakeNominatim(features), async () => 7);
+      await run(runOptions(), deps);
+      expect(lines).toEqual([
+        "Progress: 3 of 7 features (42.8%), 0.1 features/second, about 1 min left",
+        "Progress: 6 of 7 features (85.7%), 0.1 features/second, less than a minute left",
+      ]);
+      expect(deps.warnings).toEqual([]);
+    });
+
+    it("count the features done before a resume as done", async () => {
+      await seed(FIVE_VILLAGES);
+      await killAfterSecondFeature(runOptions());
+      const { deps, lines } = clockedDeps(fakeNominatim(FIVE_VILLAGES));
+      await run(runOptions(), deps);
+      expect(lines).toEqual([
+        "Progress: 5 of 5 features (100.0%), 0.1 features/second, less than a minute left",
+      ]);
+    });
+
+    it("go on without a total when the count fails, after a line that says so", async () => {
+      await seed(FIVE_VILLAGES);
+      const { deps, lines } = clockedDeps(fakeNominatim(FIVE_VILLAGES), async () => {
+        throw new Error("canceling statement due to lock timeout");
+      });
+      await run(runOptions(), deps);
+      expect(lines).toEqual([
+        "Progress: could not count the features in scope, so the progress lines give no total: canceling statement due to lock timeout",
+        "Progress: 3 features done, 0.1 features/second",
+      ]);
+    });
+
+    it("say the count is still going, and the run ends it when it finishes first", async () => {
+      await seed(FIVE_VILLAGES);
+      const signals: AbortSignal[] = [];
+      const { deps, lines } = clockedDeps(
+        fakeNominatim(FIVE_VILLAGES),
+        ({ signal }) =>
+          new Promise((_, reject) => {
+            if (signal) signals.push(signal);
+            signal?.addEventListener("abort", () => reject(signal.reason));
+          }),
+      );
+      const summary = await run(runOptions(), deps);
+      expect(summary.processed).toBe(5);
+      expect(lines).toEqual([
+        "Progress: 3 features done (still counting the features in scope), 0.1 features/second",
+      ]);
+      expect(signals.map(signal => signal.aborted)).toEqual([true]);
+    });
+
+    it("count the features in scope with the run's --include-poi", async () => {
+      await seed(FIVE_VILLAGES);
+      const asked: boolean[] = [];
+      const { deps } = clockedDeps(fakeNominatim(FIVE_VILLAGES), async ({ includePoi }) => {
+        asked.push(includePoi);
+        return 5;
+      });
+      await run(runOptions({ includePoi: true }), deps);
+      expect(asked).toEqual([true]);
+    });
+  });
+
   describe("per-language totals", () => {
     it("list every target language, with 0 for those that got nothing", async () => {
       const features = [village(1, "123"), village(2, "456")];
@@ -1131,11 +1404,11 @@ describe("run", () => {
       const positions: string[] = [];
       const checking: PostgresAdapter = {
         ...postgres,
-        saveCheckpoint: async (position, flags, inputs) => {
+        saveCheckpoint: async (position, flags, inputs, counts) => {
           const id = `${position.osmType}${position.osmId}`;
           positions.push(id);
           await checkUpTo(features.findIndex(f => `${f.osmType}${f.osmId}` === id) + 1);
-          return postgres.saveCheckpoint(position, flags, inputs);
+          return postgres.saveCheckpoint(position, flags, inputs, counts);
         },
         deleteCheckpoint: async () => {
           positions.push("end");

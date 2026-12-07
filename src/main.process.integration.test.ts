@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -37,11 +37,16 @@ type CliResult = {
   msFromLastOutputToExit: number;
 };
 
-const runCli = (args: string[], nodeOptions: string[] = []): Promise<CliResult> =>
+const runCli = (
+  args: string[],
+  nodeOptions: string[] = [],
+  onSpawn: (child: ChildProcess) => void = () => undefined,
+): Promise<CliResult> =>
   new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [...nodeOptions, CLI, ...args], {
       stdio: ["ignore", "pipe", "pipe"],
     });
+    onSpawn(child);
     let stdout = "";
     let stderr = "";
     let lastOutputAt = Date.now();
@@ -67,7 +72,7 @@ let db: ThrowawayDatabase;
 let server: Server;
 let nominatimUrl: string;
 let reply: (path: string) => Reply | Promise<Reply>;
-let statusReply: () => Reply;
+let statusReply: () => Reply | Promise<Reply>;
 const requests: string[] = [];
 const statusRequests: string[] = [];
 
@@ -83,7 +88,7 @@ beforeAll(async () => {
     const path = new URL(url, "http://localhost").pathname;
     if (path === "/status") {
       statusRequests.push(url);
-      const answer = statusReply();
+      const answer = await statusReply();
       response.writeHead(answer.status, { "content-type": "application/json" });
       response.end(JSON.stringify(answer.body));
       return;
@@ -135,7 +140,89 @@ const cliArgs = () => [
   "1",
 ];
 
+const village = (osmId: number, name: string) => ({
+  osmType: "N" as const,
+  osmId,
+  tags: { place: "village", name },
+  point: { lat: 45.5, lon: -73.5 + osmId / 100 },
+});
+
+const never = new Promise<never>(() => {});
+
 describe("the built CLI as a child process", () => {
+  it.each([
+    ["SIGINT", 130, "Press Ctrl+C again"],
+    ["SIGTERM", 143, "Send SIGTERM again"],
+  ] as const)(
+    "on %s, ends the Nominatim call it waits for, saves the position, prints the summary and exits with code %i",
+    async (signal, exitCode, again) => {
+      await insertFeatures(db.client, [village(2, "Oakridge"), village(3, "Riverside")]);
+      let child: ChildProcess | undefined;
+      reply = path => {
+        if (path !== "/reverse") return { status: 404, body: { error: "unexpected request" } };
+        if (requests.length < 2) return NO_DATA;
+        child?.kill(signal);
+        return never;
+      };
+      const result = await runCli(cliArgs(), [], spawned => {
+        child = spawned;
+      });
+      expect(result.signal).toBeNull();
+      expect(result.code).toBe(exitCode);
+      expect(result.msFromLastOutputToExit).toBeLessThan(PROMPT_EXIT_MS);
+      expect(result.stderr).toBe(
+        `Got ${signal}: stopping once the current feature is done and the position is saved, ` +
+          `then printing the summary. ${again} to stop at once (the position saved last is kept).\n`,
+      );
+      expect(result.stdout).toMatch(
+        /^Stopped before the end: the counts below cover the work up to the saved position\. Rerun the same command to resume\.\nFeatures processed: 1\nNames filled per language:\n {2}de: 1\n {2}ru: 1\n/,
+      );
+      expect(requests.filter(url => url.startsWith("/reverse"))).toHaveLength(2);
+      expect(await readCheckpointRows(db.client)).toMatchObject([{ position: "N1" }]);
+      const tags = await readAllTags(db.client);
+      expect(tags.N1["name:de"]).toBe("Lakeview");
+      expect(tags.N2["name:de"]).toBeUndefined();
+
+      requests.length = 0;
+      reply = path =>
+        path === "/reverse" ? NO_DATA : { status: 404, body: { error: "unexpected request" } };
+      const resumed = await runCli(cliArgs());
+      expect(resumed.code).toBe(0);
+      expect(resumed.stdout).toMatch(
+        /^Resumed run: the counts below include the work saved before the resume\.\nFeatures processed: 3\nNames filled per language:\n {2}de: 3\n {2}ru: 3\n/,
+      );
+      expect(requests).toHaveLength(2);
+      expect(await readCheckpointRows(db.client)).toEqual([]);
+    },
+    PROCESS_TIMEOUT_MS + 10_000,
+  );
+
+  it(
+    "stops at once on a second Ctrl+C while it waits to save the position, keeping the one saved last",
+    async () => {
+      await insertFeatures(db.client, [village(2, "Oakridge")]);
+      let child: ChildProcess | undefined;
+      reply = path =>
+        path === "/reverse" ? NO_DATA : { status: 404, body: { error: "unexpected request" } };
+      statusReply = async () => {
+        if (statusRequests.length < 3) return STATUS_OK;
+        child?.kill("SIGINT");
+        await new Promise(resolve => setTimeout(resolve, 500));
+        child?.kill("SIGINT");
+        return never;
+      };
+      const result = await runCli(cliArgs(), [], spawned => {
+        child = spawned;
+      });
+      expect(result.signal).toBe("SIGINT");
+      expect(result.code).toBeNull();
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toMatch(/^Got SIGINT: stopping once/);
+      expect(await readCheckpointRows(db.client)).toMatchObject([{ position: "N1" }]);
+    },
+    PROCESS_TIMEOUT_MS + 10_000,
+  );
+
   it(
     "prints a Nominatim failure that a retry cannot fix on stderr and exits with code 1 at once",
     async () => {
@@ -188,6 +275,7 @@ describe("the built CLI as a child process", () => {
         await postgres.saveCheckpoint(
           { osmType: "N", osmId: 1 },
           { includePoi: false, prefixed: true, targetLangs: ["de", "ru"] },
+          null,
           null,
         );
       } finally {

@@ -12,7 +12,7 @@ Example: a town (`place=town`) whose only name tag is `name=Saint-Jérôme`, in 
 | What does it read and write?      | The `features` table, built by `osm2pgsql` with this package's `import/features.lua`: it adds keys inside the `tags` jsonb column. It also keeps its progress in a second table it creates, `osm_transliterator_checkpoint`.                                                                                                                      |
 | What else does it need?           | A self-hosted Nominatim, imported from the same `.pbf` file with the `extratags` style. It is only read, to find the administrative boundaries around each feature.                                                                                                                                                                               |
 | Does it overwrite existing names? | No, with one exception, plain `name:sr`, and only when the tool has a Serbian value for it (usually a Cyrillic name converted to Latin): a Cyrillic `name:sr` is replaced after the original is copied to `name:sr-Cyrl`; a blank one, or one with no Latin or Cyrillic letters, is replaced without a copy. A Latin `name:sr` is never replaced. |
-| Is it safe to stop?               | Yes, at any moment (Ctrl+C, kill, crash). Rerun the same command to resume from the last saved position.                                                                                                                                                                                                                                          |
+| Is it safe to stop?               | Yes, at any moment (Ctrl+C, kill, crash). Ctrl+C saves the position and prints the summary. Rerun the same command to resume from the last saved position.                                                                                                                                                                                        |
 | Is a second run safe?             | Yes. It never changes a value that is already there (apart from the `name:sr` rule above). It only fills languages that are still missing, for example ones skipped the first time.                                                                                                                                                               |
 
 ## Requirements
@@ -200,16 +200,16 @@ zsh (the macOS default shell) does not split an unquoted variable into words, so
 
 ### Output and exit codes
 
-- **stdout**: only the summary, at the end (or the usage, for `--help`). Nothing is printed while it runs.
-- **stderr**: errors; each Nominatim retry, and the request that answers after one; and transliteration errors as they happen: the first 10 per language pair, then one line saying that further failures of that pair are only counted.
+- **stdout**: only the summary, at the end or after a stop by Ctrl+C or SIGTERM (or the usage, for `--help`).
+- **stderr**: a progress line every 30 seconds (see Progress); errors; each Nominatim retry, and the request that answers after one; transliteration errors as they happen: the first 10 per language pair, then one line saying that further failures of that pair are only counted; and, on Ctrl+C or SIGTERM, a line saying that the run is stopping.
 
-| Exit code | Meaning                                                                                                                                                       | What to do                                           |
-| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
-| 0         | Clean finish, or `--help`                                                                                                                                     | Nothing                                              |
-| 1         | A failure that a plain rerun would most likely hit again (see "A failure stops the run" and "Checks the tool makes" below)                                    | Fix the cause, then rerun the same command to resume |
-| 2         | Invalid flags, or flags that differ from the saved position. No names were written                                                                            | Correct the command                                  |
-| 3         | Nominatim still failing after 5 minutes of retries, the database refused or lost the connection, or `features` stayed locked by another session for 5 minutes | Rerun the same command later; it resumes             |
-| 130       | Stopped by Ctrl+C (SIGINT). No summary; the saved position is kept                                                                                            | Rerun the same command to resume                     |
+| Exit code | Meaning                                                                                                                                                                 | What to do                                           |
+| --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
+| 0         | Clean finish, or `--help`                                                                                                                                               | Nothing                                              |
+| 1         | A failure that a plain rerun would most likely hit again (see "A failure stops the run" and "Checks the tool makes" below)                                              | Fix the cause, then rerun the same command to resume |
+| 2         | Invalid flags, or flags that differ from the saved position. No names were written                                                                                      | Correct the command                                  |
+| 3         | Nominatim still failing after 5 minutes of retries, the database refused or lost the connection, or `features` stayed locked by another session for 5 minutes           | Rerun the same command later; it resumes             |
+| 130, 143  | Stopped by Ctrl+C (SIGINT) or SIGTERM: the position is saved and the summary printed. A second Ctrl+C stops at once, without a summary, keeping the position saved last | Rerun the same command to resume                     |
 
 After exit 3, stderr has a second line: `This looks temporary: rerun the same command later; it continues from the last saved position, if there is one.` A wrong host or port in `--db-url` or `--nominatim-url` also gives exit 3, so a script that reruns on 3 should give up after a few tries:
 
@@ -226,6 +226,7 @@ echo "exit: $code"
 Summary, as printed on a small test database:
 
 ```
+Features processed: 2
 Names filled per language:
   de: 2
   en: 1
@@ -243,11 +244,23 @@ Ignored boundary entries per admin_level, and features without a country boundar
 - Each total counts rows actually changed, not values attempted.
 - `Transliteration errors per language pair:` follows `Skips:` only when there are any.
 - The `Ignored boundary entries …` line appears only when it has something to count. The numbered keys are Nominatim boundary entries ignored for lacking an OSM ID or a numeric `admin_level`. `country` counts features that got no country boundary: Nominatim gave no country code, or `features` holds no country relation for it. It is large on a database without the country relation, which is normal for a hand-made test database.
-- After a resumed run, the first line is `Resumed run: the counts below cover only the work done since the resume (the counters are not saved in the checkpoint).`
+- `Features processed` counts the in-scope features done.
+- The counts are saved with the position, so after a resume they cover the whole run, and the first line is `Resumed run: the counts below include the work saved before the resume.` One exception: names written after the last saved position by a run that stopped without saving it (a crash, a kill, a failure, a second Ctrl+C) are usually left out.
+- After a stop by Ctrl+C or SIGTERM, the first line is `Stopped before the end: the counts below cover the work up to the saved position. Rerun the same command to resume.`
 
 ### Progress
 
-The tool saves its position every `--batch-size` features in a one-row table:
+Every 30 seconds, a line on stderr says how far the run is:
+
+```
+Progress: 1,500,000 of 12,000,000 features (12.5%), 250 features/second, about 11 h 40 min left
+```
+
+- The first number counts the features done, those before a resume included; the second, the features in scope. The rate is this run's average, and the time left is worked out from it.
+- The features in scope are counted in the background when the run starts (about 12 seconds on Quebec). Until then the line reads `Progress: 600 features done (still counting the features in scope), 20 features/second`. If the count fails, a line says so, and the next lines give no total and no time left.
+- No line comes while one feature takes longer, such as while Nominatim is retried (each retry has a line of its own).
+
+The tool also saves its position every `--batch-size` features in a one-row table:
 
 ```sh
 psql -d osm -c 'SELECT osm_type, osm_id, flags, updated_at FROM osm_transliterator_checkpoint;'
@@ -258,6 +271,8 @@ Features are processed in a fixed order: nodes (`N`), then relations (`R`), then
 ## Stopping, resuming, restarting
 
 - **Stop**: Ctrl+C or kill, at any moment. No data is lost: the position is saved only after every write it covers has finished.
+  - The first Ctrl+C (SIGINT), or a plain `kill` (SIGTERM), stops the run cleanly: the feature in progress is finished (or, while it waits for Nominatim, dropped, to be done again on resume), the position is saved, the summary is printed, and the exit code is 130 (143 for SIGTERM). Waiting for a write or a check to finish can take a moment.
+  - A second Ctrl+C stops at once, keeping the position saved last, without a summary. So do `kill -9` and a crash.
 - **Resume**: run the same command again with the same `--include-poi`, `--target-langs` and `--prefixed`, on the same inputs (see Checks the tool makes). `--batch-size` and `--concurrency` may differ.
 - **Different flags while a position is saved**: refused with exit 2 and a message naming both flag sets. Either rerun with the saved flags, or delete the position to start over:
 
@@ -280,7 +295,7 @@ Names already written are never replaced, so a run made with the wrong inputs co
 - **Same extract.** At the start, `osm2pgsql_properties.current_timestamp` in the database must equal `data_updated` from Nominatim's `/status`. Nominatim takes that date from its own osm2pgsql import, so the two match only when both were imported from the same file and Nominatim has not been updated since. A database without `osm2pgsql_properties` (osm2pgsql older than 1.9, or a table made by hand) is refused.
 - **Nominatim's import style.** At the start, the tool takes the administrative boundary relation with the lowest ID that has a name, a geometry and a `default_language` in `features`, and asks Nominatim's `/lookup` for it. If Nominatim gives no `default_language` for it, Nominatim was not imported with the `extratags` style, and the run stops. If Nominatim does not know that relation at all, the tool only prints a warning on stderr and goes on. If no boundary in `features` has a `default_language`, there is nothing to check.
 - **Nothing changes during the run.** The data date is checked again before every checkpoint is saved, and before the checkpoint is deleted at the end, together with the identity of the `features` table, which a re-import or a restore changes. When either changed, the run stops and the checkpoint stays at its last position.
-- **Nothing changes between resumes.** The checkpoint row also stores, in its `inputs` column, the data date, the identity of the `features` table, and the name and version of every installed package that can change the names written (this package and its transliteration libraries, recursively; not `pg`). A resume is refused when any of them differs, with a message naming each change. A row saved by an earlier version of the tool, which stored no inputs, is refused too.
+- **Nothing changes between resumes.** The checkpoint row also stores, in its `inputs` column, the data date, the identity of the `features` table, and the name and version of every installed package that can change the names written (this package and its transliteration libraries, recursively; not `pg`). A resume is refused when any of them differs, with a message naming each change. A row saved by an earlier version of the tool, which stored no inputs and no counts, is refused too.
 
 Either put back what changed and rerun the same command to resume, or start over: delete the checkpoint row (`DELETE FROM osm_transliterator_checkpoint;`) and run again on a fresh import of `features`.
 
@@ -368,7 +383,7 @@ The database, Nominatim and worker-pool code is internal; the CLI is its only co
 
 - Never point the tool at a database whose current state you need to keep. Copy it first (`createdb -T osm osm_copy`, with no other session connected to `osm`), or use a fresh import.
 - Decide what to do after a run from its exit code: 0 done, 1 fix something first, 2 fix the command, 3 rerun later (it resumes). Lines on stderr ending in `retry <n> of 10 in <wait>` are not errors; the run is waiting for Nominatim.
-- A run on a real extract takes a long time. To check that things work, run it in the background, watch `osm_transliterator_checkpoint`, then stop it with SIGINT. Stopping is safe.
+- A run on a real extract takes a long time. To check that things work, run it in the background, watch the progress lines on stderr (or `osm_transliterator_checkpoint`), then stop it with SIGINT or SIGTERM: it saves its position and prints the summary. Stopping is safe.
 - To check that a run kept existing values, snapshot a random 1% of the rows before it:
 
 ```sql

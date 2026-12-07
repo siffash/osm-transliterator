@@ -32,7 +32,7 @@ Spec: [3 Algorithm](../spec/03-algorithm.md), [5 CLI](../spec/05-cli.md), [7 Mod
   - the engine's per-language totals, each a sum of real affected-row counts, not of entries queued; this includes `sr`, counted from its own write, and the copy-backs, counted under their own language; `name:sr-Cyrl` is not counted for anything;
   - all four skip counts (whole-feature skips from the loop; validation, empty-result and transliteration-error skips from the engine), and, only if there are any, the transliteration errors per language pair;
   - only if there are any, a line listing the ignored boundary entries per `admin_level` and the features without a country boundary, under `country` (from the Nominatim adapter, Task 11);
-  - for a resumed run, a note at the top saying the counts cover only the work done since the resume (the counters aren't saved in the checkpoint).
+  - for a resumed run, a note at the top saying the counts include the work saved before the resume (the counts are saved with each checkpoint, Section 3, and a resume starts from them).
 - [ ] Tests:
   - [ ] Kill a run partway, restart it with the same flags → it picks up right after the saved position, not from the start.
   - [ ] Kill a run partway, restart it with a different `--target-langs` → it refuses to resume and reports the flag mismatch, instead of silently resuming from the old position.
@@ -46,6 +46,6 @@ Spec: [3 Algorithm](../spec/03-algorithm.md), [5 CLI](../spec/05-cli.md), [7 Mod
   - [ ] A feature with null `lat`/`lon` never triggers a Nominatim call (use a fake that records its calls) and is processed with an empty chain and no country code. This includes a `boundary=administrative` feature with its own `default_language`, which is still filled from its own tags.
   - [ ] Checkpoint versus the direct-write queue: in a run where features get Serbian or copy-back writes, every time a checkpoint is saved (and after the final flush), the database already holds the direct writes of every feature up to that position.
   - [ ] When the fake Nominatim adapter reports ignored boundary entries (say two at `admin_level` 6) and features without a country boundary (say three under `country`) → `run`'s summary object carries those counts, and `formatSummary` prints a line for them (the `country` one included). When it reports none → that line is absent.
-  - [ ] `run` reports a resumed run as resumed and a fresh run as not; `formatSummary` puts the "since the resume" note at the top only for a resumed run.
+  - [ ] `run` reports a resumed run as resumed and a fresh run as not; `formatSummary` puts the resume note at the top only for a resumed run.
   - [ ] (process) After a clean finish the process exits by itself, with code 0: no open connection or worker keeps it alive.
   - [ ] On a database without the checkpoint table (run `DROP TABLE IF EXISTS osm_transliterator_checkpoint` first, in case an earlier test made it), the first run creates the table and starts from the beginning instead of failing.

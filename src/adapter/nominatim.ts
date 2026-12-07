@@ -21,7 +21,7 @@ export type NominatimAdapterOptions = {
 };
 
 export type NominatimAdapter = {
-  locate: (lat: number, lon: number) => Promise<FeatureLocation>;
+  locate: (lat: number, lon: number, signal?: AbortSignal) => Promise<FeatureLocation>;
   ignoredEntryCounts: () => Record<string, number>;
   readDataDate: () => Promise<string>;
   findDefaultLanguages: (ids: readonly string[]) => Promise<Map<string, string | null>>;
@@ -65,6 +65,23 @@ type ReverseResult =
   | { kind: "country"; countryCode?: string };
 
 type Reply = { label: string; body: unknown };
+
+const pause = (ms: number, signal: AbortSignal | undefined): Promise<void> =>
+  new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 
 const isTemporaryStatus = (status: number): boolean => status === 429 || status >= 500;
 
@@ -187,16 +204,26 @@ export const createNominatimAdapter = ({
   const countryBoundaries = new Map<string, BoundaryChainItem | null>();
   const counts = new Map<string, number>();
 
-  const request = async (url: string, label: string): Promise<Reply> => {
+  const request = async (
+    url: string,
+    label: string,
+    stopSignal: AbortSignal | undefined,
+  ): Promise<Reply> => {
+    stopSignal?.throwIfAborted();
     const controller = new AbortController();
-    let rejectOnTimeout: (error: Error) => void = () => {};
-    const timedOut = new Promise<never>((_, reject) => {
-      rejectOnTimeout = reject;
+    let rejectEarly: (error: unknown) => void = () => {};
+    const endedEarly = new Promise<never>((_, reject) => {
+      rejectEarly = reject;
     });
     const timer = setTimeout(() => {
-      rejectOnTimeout(new Error("timed out"));
+      rejectEarly(new Error("timed out"));
       controller.abort();
     }, REQUEST_TIMEOUT_MS);
+    const onStop = () => {
+      rejectEarly(stopSignal?.reason);
+      controller.abort();
+    };
+    stopSignal?.addEventListener("abort", onStop, { once: true });
     let status: number;
     let text: string;
     try {
@@ -205,8 +232,9 @@ export const createNominatimAdapter = ({
         return { status: response.status, text: await response.text() };
       })();
       exchange.catch(() => {});
-      ({ status, text } = await Promise.race([exchange, timedOut]));
+      ({ status, text } = await Promise.race([exchange, endedEarly]));
     } catch (error) {
+      if (stopSignal?.aborted) throw stopSignal.reason;
       if (controller.signal.aborted) {
         throw new TemporaryRequestError(
           `${label}: no complete reply within ${REQUEST_TIMEOUT_MS / 1000} seconds (timed out)`,
@@ -219,6 +247,7 @@ export const createNominatimAdapter = ({
         : new TemporaryRequestError(message, { cause: error });
     } finally {
       clearTimeout(timer);
+      stopSignal?.removeEventListener("abort", onStop);
     }
     let body: unknown;
     let isJson = true;
@@ -237,13 +266,13 @@ export const createNominatimAdapter = ({
     return { label, body };
   };
 
-  const get = async (path: string, query: string): Promise<Reply> => {
+  const get = async (path: string, query: string, stopSignal?: AbortSignal): Promise<Reply> => {
     const url = `${baseUrl}${path}?${query}`;
     const label = `Nominatim GET ${url}`;
     const startedAt = Date.now();
     for (let retry = 0; ; retry++) {
       try {
-        const reply = await request(url, label);
+        const reply = await request(url, label, stopSignal);
         if (retry > 0) warn(`${label}: answered on retry ${retry} of ${retryDelaysMs.length}`);
         return reply;
       } catch (error) {
@@ -260,15 +289,20 @@ export const createNominatimAdapter = ({
         warn(
           `${error.message}; retry ${retry + 1} of ${retryDelaysMs.length} in ${describeDuration(delayMs)}`,
         );
-        await new Promise(resolve => setTimeout(resolve, delayMs));
+        await pause(delayMs, stopSignal);
       }
     }
   };
 
-  const reverse = async (lat: number, lon: number): Promise<ReverseResult> => {
+  const reverse = async (
+    lat: number,
+    lon: number,
+    stopSignal: AbortSignal | undefined,
+  ): Promise<ReverseResult> => {
     const { label, body } = await get(
       "/reverse",
       `lat=${encodeURIComponent(String(lat))}&lon=${encodeURIComponent(String(lon))}&zoom=15&layer=address&format=jsonv2`,
+      stopSignal,
     );
     if (!isObject(body)) throw new Error(`${label}: the reply is not a JSON object`);
     if ("error" in body) {
@@ -320,12 +354,16 @@ export const createNominatimAdapter = ({
     return { boundaries, ignoredKeys };
   };
 
-  const details = async (placeId: string): Promise<DetailsData> => {
+  const details = async (
+    placeId: string,
+    stopSignal: AbortSignal | undefined,
+  ): Promise<DetailsData> => {
     const cached = detailsCache.get(placeId);
     if (cached) return cached;
     const { label, body } = await get(
       "/details",
       `place_id=${encodeURIComponent(placeId)}&addressdetails=1&format=json`,
+      stopSignal,
     );
     if (!isObject(body)) throw new Error(`${label}: the reply is not a JSON object`);
     if ("error" in body) throw new Error(`${label}: ${describeError(body.error)}`);
@@ -354,6 +392,7 @@ export const createNominatimAdapter = ({
 
   const findDefaultLanguages = async (
     ids: readonly string[],
+    stopSignal?: AbortSignal,
   ): Promise<Map<string, string | null>> => {
     const unique = [...new Set(ids)];
     const found = new Map<string, string | null>();
@@ -362,6 +401,7 @@ export const createNominatimAdapter = ({
       const { label, body } = await get(
         "/lookup",
         `osm_ids=${batch.join(",")}&extratags=1&format=jsonv2`,
+        stopSignal,
       );
       if (!Array.isArray(body)) {
         throw new Error(
@@ -385,10 +425,13 @@ export const createNominatimAdapter = ({
     return found;
   };
 
-  const lookUpDefaultLanguages = async (ids: string[]): Promise<void> => {
+  const lookUpDefaultLanguages = async (
+    ids: string[],
+    stopSignal: AbortSignal | undefined,
+  ): Promise<void> => {
     const uncached = [...new Set(ids)].filter(id => !defaultLanguages.has(id));
     if (uncached.length === 0) return;
-    const found = await findDefaultLanguages(uncached);
+    const found = await findDefaultLanguages(uncached, stopSignal);
     for (const id of uncached) defaultLanguages.set(id, found.get(id) ?? null);
   };
 
@@ -406,12 +449,16 @@ export const createNominatimAdapter = ({
     return body.data_updated;
   };
 
-  const locate = async (lat: number, lon: number): Promise<FeatureLocation> => {
-    const reverseResult = await reverse(lat, lon);
+  const locate = async (
+    lat: number,
+    lon: number,
+    stopSignal?: AbortSignal,
+  ): Promise<FeatureLocation> => {
+    const reverseResult = await reverse(lat, lon, stopSignal);
     if (reverseResult.kind === "noData") return { chain: [] };
     const { boundaries, ignoredKeys, countryCode } =
       reverseResult.kind === "place"
-        ? await details(reverseResult.placeId)
+        ? await details(reverseResult.placeId, stopSignal)
         : { boundaries: [], ignoredKeys: [], countryCode: reverseResult.countryCode };
     const countKeys = [...ignoredKeys];
     const ids = boundaries.map(boundary => boundary.id);
@@ -420,7 +467,7 @@ export const createNominatimAdapter = ({
       if (country) ids.push(country.id);
       else countKeys.push("country");
     }
-    await lookUpDefaultLanguages(ids);
+    await lookUpDefaultLanguages(ids, stopSignal);
     for (const key of countKeys) counts.set(key, (counts.get(key) ?? 0) + 1);
     const chain = ids.map(id => {
       const defaultLanguage = defaultLanguages.get(id);
@@ -435,6 +482,6 @@ export const createNominatimAdapter = ({
     locate,
     ignoredEntryCounts: () => Object.fromEntries(counts),
     readDataDate,
-    findDefaultLanguages,
+    findDefaultLanguages: ids => findDefaultLanguages(ids),
   };
 };

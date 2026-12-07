@@ -15,6 +15,8 @@ export type ReadFeaturesOptions = {
   pageSize?: number;
 };
 
+export type CountFeaturesOptions = { includePoi: boolean; signal?: AbortSignal };
+
 export type PostgresAdapterOptions = { dbUrl: string; featuresLockTimeoutMs?: number };
 
 export type CheckpointFlags = {
@@ -23,7 +25,12 @@ export type CheckpointFlags = {
   targetLangs: string[] | null;
 };
 
-export type Checkpoint = { position: FeaturePosition; flags: CheckpointFlags; inputs: unknown };
+export type Checkpoint = {
+  position: FeaturePosition;
+  flags: CheckpointFlags;
+  inputs: unknown;
+  counts: unknown;
+};
 
 export type ImportInfo = {
   featuresTable?: number;
@@ -45,6 +52,7 @@ export type RunLock =
 export type PostgresAdapter = {
   pool: pg.Pool;
   readFeatures: (options: ReadFeaturesOptions) => AsyncGenerator<FeatureRow>;
+  countFeatures: (options: CountFeaturesOptions) => Promise<number>;
   findCountryBoundary: (countryCode: string) => Promise<CountryBoundary | undefined>;
   write: Write;
   createCheckpointTable: () => Promise<void>;
@@ -53,6 +61,7 @@ export type PostgresAdapter = {
     position: FeaturePosition,
     flags: CheckpointFlags,
     inputs: unknown,
+    counts: unknown,
   ) => Promise<void>;
   deleteCheckpoint: () => Promise<void>;
   readImportInfo: () => Promise<ImportInfo>;
@@ -114,27 +123,30 @@ const CREATE_CHECKPOINT_TABLE_SQL = `CREATE TABLE IF NOT EXISTS osm_transliterat
     osm_id     bigint      NOT NULL,
     flags      jsonb       NOT NULL,
     inputs     jsonb,
+    counts     jsonb,
     updated_at timestamptz NOT NULL DEFAULT now()
 );`;
 
-const HAS_INPUTS_COLUMN_SQL = `SELECT EXISTS (
-  SELECT 1 FROM pg_attribute
-  WHERE attrelid = to_regclass('osm_transliterator_checkpoint')
-    AND attname = 'inputs'
-    AND NOT attisdropped
-) AS present`;
+const HAS_ADDED_COLUMNS_SQL = `SELECT count(*) = 2 AS present
+FROM pg_attribute
+WHERE attrelid = to_regclass('osm_transliterator_checkpoint')
+  AND attname IN ('inputs', 'counts')
+  AND NOT attisdropped`;
 
-const ADD_INPUTS_COLUMN_SQL = `ALTER TABLE osm_transliterator_checkpoint ADD COLUMN IF NOT EXISTS inputs jsonb`;
+const ADD_COLUMNS_SQL = `ALTER TABLE osm_transliterator_checkpoint
+  ADD COLUMN IF NOT EXISTS inputs jsonb,
+  ADD COLUMN IF NOT EXISTS counts jsonb`;
 
-const READ_CHECKPOINT_SQL = `SELECT osm_type, osm_id, flags, inputs FROM osm_transliterator_checkpoint WHERE id = 1`;
+const READ_CHECKPOINT_SQL = `SELECT osm_type, osm_id, flags, inputs, counts FROM osm_transliterator_checkpoint WHERE id = 1`;
 
-const SAVE_CHECKPOINT_SQL = `INSERT INTO osm_transliterator_checkpoint (id, osm_type, osm_id, flags, inputs)
-VALUES (1, $1, $2, $3::jsonb, $4::jsonb)
+const SAVE_CHECKPOINT_SQL = `INSERT INTO osm_transliterator_checkpoint (id, osm_type, osm_id, flags, inputs, counts)
+VALUES (1, $1, $2, $3::jsonb, $4::jsonb, $5::jsonb)
 ON CONFLICT (id) DO UPDATE
   SET osm_type = EXCLUDED.osm_type,
       osm_id = EXCLUDED.osm_id,
       flags = EXCLUDED.flags,
       inputs = EXCLUDED.inputs,
+      counts = EXCLUDED.counts,
       updated_at = now()`;
 
 const DELETE_CHECKPOINT_SQL = `DELETE FROM osm_transliterator_checkpoint`;
@@ -337,12 +349,22 @@ const canonicalFlags = ({
   targetLangs: targetLangs ?? null,
 });
 
+const scopeConditions = (includePoi: boolean): string[] => [
+  NAMED_CONDITION,
+  `(${classCondition(includePoi)})`,
+];
+
+export const buildCountQuery = (includePoi: boolean): string =>
+  `SELECT count(*) AS count
+FROM features
+WHERE ${scopeConditions(includePoi).join("\n  AND ")}`;
+
 export const buildPageQuery = ({
   includePoi,
   after,
   limit,
 }: PageQueryOptions): { text: string; values: (string | number)[] } => {
-  const conditions = [NAMED_CONDITION, `(${classCondition(includePoi)})`];
+  const conditions = scopeConditions(includePoi);
   const values: (string | number)[] = [];
   if (after) {
     conditions.unshift(`(osm_type, osm_id) > ($1, $2)`);
@@ -509,6 +531,30 @@ export const createPostgresAdapter = ({
     }
   }
 
+  const countFeatures = async ({ includePoi, signal }: CountFeaturesOptions): Promise<number> => {
+    signal?.throwIfAborted();
+    const client = await pool.connect();
+    let cancelled = false;
+    let pid: number | undefined;
+    const cancel = () => {
+      cancelled = true;
+      if (pid !== undefined) void pool.query(CANCEL_SQL, [pid]).catch(() => undefined);
+    };
+    signal?.addEventListener("abort", cancel, { once: true });
+    try {
+      pid = (await client.query<{ pid: number }>(BACKEND_PID_SQL)).rows[0].pid;
+      if (signal?.aborted) throw signal.reason;
+      const { rows } = await client.query<{ count: string }>(buildCountQuery(includePoi));
+      return Number(rows[0].count);
+    } catch (error) {
+      if (signal?.aborted) throw signal.reason;
+      throw error;
+    } finally {
+      signal?.removeEventListener("abort", cancel);
+      client.release(cancelled);
+    }
+  };
+
   const findCountryBoundary = async (countryCode: string): Promise<CountryBoundary | undefined> => {
     const { rows } = await queryFeatures<{ osm_id: string; default_language: string | null }>({
       text: FIND_COUNTRY_BOUNDARY_SQL,
@@ -558,8 +604,8 @@ export const createPostgresAdapter = ({
 
   const createCheckpointTable = async (): Promise<void> => {
     await pool.query(CREATE_CHECKPOINT_TABLE_SQL);
-    const { rows } = await pool.query<{ present: boolean }>(HAS_INPUTS_COLUMN_SQL);
-    if (!rows[0].present) await pool.query(ADD_INPUTS_COLUMN_SQL);
+    const { rows } = await pool.query<{ present: boolean }>(HAS_ADDED_COLUMNS_SQL);
+    if (!rows[0].present) await pool.query(ADD_COLUMNS_SQL);
   };
 
   const readCheckpoint = async (): Promise<Checkpoint | undefined> => {
@@ -568,22 +614,25 @@ export const createPostgresAdapter = ({
       osm_id: string;
       flags: CheckpointFlags;
       inputs: unknown;
+      counts: unknown;
     }>(READ_CHECKPOINT_SQL);
     if (rows.length === 0) return undefined;
-    const { osm_type, osm_id, flags, inputs } = rows[0];
-    return { position: { osmType: osm_type, osmId: Number(osm_id) }, flags, inputs };
+    const { osm_type, osm_id, flags, inputs, counts } = rows[0];
+    return { position: { osmType: osm_type, osmId: Number(osm_id) }, flags, inputs, counts };
   };
 
   const saveCheckpoint = async (
     { osmType, osmId }: FeaturePosition,
     flags: CheckpointFlags,
     inputs: unknown,
+    counts: unknown,
   ): Promise<void> => {
     await pool.query(SAVE_CHECKPOINT_SQL, [
       osmType,
       osmId,
       JSON.stringify(canonicalFlags(flags)),
       JSON.stringify(inputs),
+      JSON.stringify(counts),
     ]);
   };
 
@@ -694,6 +743,7 @@ export const createPostgresAdapter = ({
   return {
     pool,
     readFeatures,
+    countFeatures,
     findCountryBoundary,
     write,
     createCheckpointTable,

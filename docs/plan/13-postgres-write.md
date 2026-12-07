@@ -20,13 +20,16 @@ CREATE TABLE IF NOT EXISTS osm_transliterator_checkpoint (
     osm_id     bigint      NOT NULL,
     flags      jsonb       NOT NULL,
     inputs     jsonb,
+    counts     jsonb,
     updated_at timestamptz NOT NULL DEFAULT now()
 );
-ALTER TABLE osm_transliterator_checkpoint ADD COLUMN IF NOT EXISTS inputs jsonb;
+ALTER TABLE osm_transliterator_checkpoint
+  ADD COLUMN IF NOT EXISTS inputs jsonb,
+  ADD COLUMN IF NOT EXISTS counts jsonb;
 ```
 
 - The `id` column makes the database itself enforce "one row only".
-- Provide functions to: create the table if missing (this statement; its `ALTER TABLE` adds `inputs` to a table made before that column existed); read the current row (`osmId` as a number, as in Task 12); overwrite it with a new position and the current run's flags and inputs (Section 3, "Checkpointing"); delete it.
+- Provide functions to: create the table if missing (this statement; its `ALTER TABLE` adds `inputs` and `counts` to a table made before those columns existed, and is sent only when one of them is missing); read the current row (`osmId` as a number, as in Task 12); overwrite it with a new position and the current run's flags, inputs and counts (Section 3, "Checkpointing"); delete it.
 - Overwrite with `INSERT … ON CONFLICT (id) DO UPDATE`, setting `updated_at = now()`, so the old row is replaced: never merged, never duplicated.
 - `flags` is a JSON object `{ includePoi, prefixed, targetLangs }` in canonical form. `targetLangs` is the normalized, sorted list (Task 14), or `null` when the flag wasn't given or named all 52 languages (both mean "all 52", Section 5). Compare parsed values, not text.
 - Don't store `--batch-size` or `--concurrency` (Section 3).
@@ -40,8 +43,8 @@ ALTER TABLE osm_transliterator_checkpoint ADD COLUMN IF NOT EXISTS inputs jsonb;
   - [ ] A guarded batch where one target row already has the key → that row is untouched, and the rest of the batch still succeeds.
   - [ ] An unguarded batch where the target row already has the key → the existing value is replaced (the opposite of the test above). Once more with an existing value that is blank: replaced too (Section 3).
   - [ ] A write the database rejects (e.g. a value containing a NUL character, which PostgreSQL doesn't accept in text) → an error that starts with the tag key and the number of entries; nothing from the batch is written.
-  - [ ] Write a checkpoint row and read it back: position, flags and inputs round-trip correctly (`osmId` comes back as a number).
-  - [ ] A table made by the statement without `inputs`, holding a row: the create function adds the column, and the row reads back with `inputs` null.
+  - [ ] Write a checkpoint row and read it back: position, flags, inputs and counts round-trip correctly (`osmId` comes back as a number).
+  - [ ] A table made by the statement without `inputs` and `counts`, holding a row: the create function adds both columns, and the row reads back with both null. A table that has `inputs` only gets `counts`.
   - [ ] Overwrite an existing checkpoint row: the old position and flags are fully replaced, not merged, and the table still holds exactly one row.
   - [ ] Delete the checkpoint row: a later read finds nothing.
   - [ ] On a database without the table (run `DROP TABLE IF EXISTS osm_transliterator_checkpoint` first, in case an earlier test made it), the create function can be called twice without error, and the table then has exactly the statement's columns: names, types and nullability, as `information_schema.columns` reports them.
