@@ -139,14 +139,14 @@ describe("adapter/postgres write", () => {
       entry("W", 1, "Улица Сент-Катрин"),
       entry("W", 12345678901, "Автотрасса"),
     ];
-    const count = await db.adapter.write({ key: "name:ru", guarded: true, entries });
+    const count = await db.adapter.write({ key: "name:ru", entries });
     expect(count).toBe(3);
     expect(await readRows(db.client)).toStrictEqual(sorted(withTag(ROWS, entries, "name:ru")));
   });
 
   it("writes exactly the key it is given, name:<lang>:x-translit included", async () => {
     const entries = [entry("N", 1, "Монреаль"), entry("R", 1, "Fleuve")];
-    const count = await db.adapter.write({ key: "name:ru:x-translit", guarded: true, entries });
+    const count = await db.adapter.write({ key: "name:ru:x-translit", entries });
     expect(count).toBe(2);
     const after = await readRows(db.client);
     expect(after).toStrictEqual(sorted(withTag(ROWS, entries, "name:ru:x-translit")));
@@ -156,7 +156,6 @@ describe("adapter/postgres write", () => {
   it("returns the number of rows changed, not the batch size", async () => {
     const count = await db.adapter.write({
       key: "name:fr",
-      guarded: true,
       entries: [entry("N", 1, "Montréal"), entry("N", 2, "Ville de Québec"), entry("W", 1, "Rue")],
     });
     expect(count).toBe(2);
@@ -165,7 +164,6 @@ describe("adapter/postgres write", () => {
   it("leaves a row that already has the key untouched and writes the rest of the batch", async () => {
     await db.adapter.write({
       key: "name:fr",
-      guarded: true,
       entries: [entry("N", 1, "Montréal"), entry("N", 2, "Ville de Québec"), entry("W", 1, "Rue")],
     });
     expect(await tagsOf(db.client, "N", 2)).toStrictEqual(ROWS[1].tags);
@@ -173,52 +171,27 @@ describe("adapter/postgres write", () => {
     expect((await tagsOf(db.client, "W", 1))?.["name:fr"]).toBe("Rue");
   });
 
-  it("changes no row when a guarded key exists with a blank value", async () => {
+  it("changes no row when the key exists, even with a blank value", async () => {
     const count = await db.adapter.write({
       key: "name:de",
-      guarded: true,
       entries: [entry("N", 3, "Laval")],
     });
     expect(count).toBe(0);
     expect(await readRows(db.client)).toStrictEqual(original);
   });
 
-  it("replaces an existing value when unguarded", async () => {
-    const count = await db.adapter.write({
-      key: "name:sr",
-      guarded: false,
-      entries: [entry("R", 1, "Reka"), entry("N", 1, "Montreal")],
-    });
-    expect(count).toBe(2);
-    expect((await tagsOf(db.client, "R", 1))?.["name:sr"]).toBe("Reka");
-    expect((await tagsOf(db.client, "N", 1))?.["name:sr"]).toBe("Montreal");
-  });
-
-  it("replaces an existing blank value when unguarded", async () => {
-    const count = await db.adapter.write({
-      key: "name:de",
-      guarded: false,
-      entries: [entry("N", 3, "Laval")],
-    });
-    expect(count).toBe(1);
-    expect(await tagsOf(db.client, "N", 3)).toStrictEqual({ ...ROWS[2].tags, "name:de": "Laval" });
-  });
-
   it("rejects a batch that lists the same feature twice and writes nothing", async () => {
     const batch: WriteBatch = {
       key: "name:ru",
-      guarded: true,
       entries: [entry("N", 1, "Монреаль"), entry("W", 1, "Улица"), entry("N", 1, "Другое")],
     };
     await expect(db.adapter.write(batch)).rejects.toThrow(/^name:ru \(3 entries\): .*N1/);
-    await expect(db.adapter.write({ ...batch, guarded: false })).rejects.toThrow(/N1/);
     expect(await readRows(db.client)).toStrictEqual(original);
   });
 
   it("treats the same ID under different types as different features", async () => {
     const count = await db.adapter.write({
       key: "name:ru",
-      guarded: true,
       entries: [entry("N", 1, "Узел"), entry("W", 1, "Путь"), entry("R", 1, "Отношение")],
     });
     expect(count).toBe(3);
@@ -227,7 +200,6 @@ describe("adapter/postgres write", () => {
   it("puts the key and the entry count in front of a database error and writes nothing", async () => {
     const write = db.adapter.write({
       key: "name:ru",
-      guarded: true,
       entries: [entry("N", 1, "Монреаль"), entry("W", 1, "Bad\u0000value")],
     });
     await expect(write).rejects.toThrow(/^name:ru \(2 entries\): \S/);
@@ -235,7 +207,6 @@ describe("adapter/postgres write", () => {
 
     const single = db.adapter.write({
       key: "name:ru",
-      guarded: false,
       entries: [entry("W", 1, "\u0000")],
     });
     await expect(single).rejects.toThrow(/^name:ru \(1 entry\): \S/);
@@ -244,7 +215,7 @@ describe("adapter/postgres write", () => {
 
   it("keeps the database error as the cause", async () => {
     const error = await db.adapter
-      .write({ key: "name:ru", guarded: true, entries: [entry("W", 1, "\u0000")] })
+      .write({ key: "name:ru", entries: [entry("W", 1, "\u0000")] })
       .catch((caught: unknown) => caught);
     expect(error).toBeInstanceOf(Error);
     const { cause, message } = error as Error;
@@ -254,7 +225,7 @@ describe("adapter/postgres write", () => {
   });
 
   it("does nothing for an empty batch", async () => {
-    expect(await db.adapter.write({ key: "name:ru", guarded: true, entries: [] })).toBe(0);
+    expect(await db.adapter.write({ key: "name:ru", entries: [] })).toBe(0);
     expect(await readRows(db.client)).toStrictEqual(original);
   });
 });
@@ -290,7 +261,6 @@ describe("adapter/postgres write statement plan", () => {
 
   const batch: WriteBatch = {
     key: "name:ru",
-    guarded: true,
     entries: [entry("N", 3, "Один"), entry("R", 4, "Два"), entry("W", 5, "Три")],
   };
 
@@ -306,16 +276,13 @@ describe("adapter/postgres write statement plan", () => {
     await db.client.query("ANALYZE features");
   }, 60_000);
 
-  it.each([true, false])(
-    "joins through an Index Scan on (osm_type, osm_id) (guarded: %s)",
-    async guarded => {
-      const { text, values } = buildWriteQuery({ ...batch, guarded });
-      const scan = await explain(text, values);
-      expect(scan["Node Type"]).toBe("Index Scan");
-      expect(scan["Index Cond"]).toMatch(/osm_type/);
-      expect(scan["Index Cond"]).toMatch(/osm_id/);
-    },
-  );
+  it("joins through an Index Scan on (osm_type, osm_id)", async () => {
+    const { text, values } = buildWriteQuery(batch);
+    const scan = await explain(text, values);
+    expect(scan["Node Type"]).toBe("Index Scan");
+    expect(scan["Index Cond"]).toMatch(/osm_type/);
+    expect(scan["Index Cond"]).toMatch(/osm_id/);
+  });
 
   it("loses osm_type from the Index Cond when the types are cast to text[]", async () => {
     const { text, values } = buildWriteQuery(batch);
@@ -329,7 +296,7 @@ describe("adapter/postgres write statement plan", () => {
 describe("adapter/postgres checkpoint", () => {
   let db: TestDatabase;
 
-  const flags = { includePoi: true, prefixed: false, targetLangs: ["de", "fr"] };
+  const flags = { includePoi: true, targetLangs: ["de", "fr"] };
   const inputs = {
     dataDate: "2026-12-04T21:19:52Z",
     featuresTable: 16384,
@@ -438,7 +405,7 @@ describe("adapter/postgres checkpoint", () => {
          updated_at timestamptz NOT NULL DEFAULT now()
        );
        INSERT INTO osm_transliterator_checkpoint (osm_type, osm_id, flags)
-       VALUES ('N', 3, '{"includePoi": true, "prefixed": false, "targetLangs": ["de", "fr"]}')`,
+       VALUES ('N', 3, '{"includePoi": true, "targetLangs": ["de", "fr"]}')`,
     );
     await db.adapter.createCheckpointTable();
     expect(await db.adapter.readCheckpoint()).toStrictEqual({
@@ -497,14 +464,14 @@ describe("adapter/postgres checkpoint", () => {
 
   it("stores a null targetLangs as null", async () => {
     await db.adapter.createCheckpointTable();
-    const allLanguages = { includePoi: false, prefixed: true, targetLangs: null };
+    const allLanguages = { includePoi: false, targetLangs: null };
     await db.adapter.saveCheckpoint({ osmType: "N", osmId: 1 }, allLanguages, inputs, counts);
     expect((await db.adapter.readCheckpoint())?.flags).toStrictEqual(allLanguages);
   });
 
   it("stores a missing targetLangs as null", async () => {
     await db.adapter.createCheckpointTable();
-    const missing = { includePoi: false, prefixed: false } as CheckpointFlags;
+    const missing = { includePoi: false } as CheckpointFlags;
     await db.adapter.saveCheckpoint({ osmType: "N", osmId: 1 }, missing, inputs, counts);
     const { rows } = await db.client.query(`SELECT flags FROM osm_transliterator_checkpoint`);
     expect(rows[0].flags).toStrictEqual({ ...missing, targetLangs: null });
@@ -512,7 +479,7 @@ describe("adapter/postgres checkpoint", () => {
 
   it("stores the flags in canonical form, without any other field", async () => {
     await db.adapter.createCheckpointTable();
-    const extra = { ...flags, batchSize: 500, concurrency: 8 };
+    const extra = { ...flags, prefixed: true, batchSize: 500, concurrency: 8 };
     await db.adapter.saveCheckpoint({ osmType: "N", osmId: 1 }, extra, inputs, counts);
     const { rows } = await db.client.query(`SELECT flags FROM osm_transliterator_checkpoint`);
     expect(rows[0].flags).toStrictEqual(flags);
@@ -525,7 +492,7 @@ describe("adapter/postgres checkpoint", () => {
       `UPDATE osm_transliterator_checkpoint
           SET flags = flags || '{"stale": true}', updated_at = '2000-01-01T00:00:00Z'`,
     );
-    const next = { includePoi: false, prefixed: true, targetLangs: null };
+    const next = { includePoi: false, targetLangs: null };
     const nextInputs = { ...inputs, packages: ["osm-transliterator@1.0.1"] };
     const nextCounts = { ...counts, processed: 9 };
     await db.adapter.saveCheckpoint({ osmType: "N", osmId: 7 }, next, nextInputs, nextCounts);

@@ -4,7 +4,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { loadFixture } from "../../test/fixtures";
 import {
   findSerbianVariant,
-  hasCyrillicLetter,
   hasLatinLetter,
   isCyrillicScript,
   resolveLanguageVariant,
@@ -329,18 +328,11 @@ describe("script tests", () => {
       expect(hasLatinLetter(text)).toBe(false);
   });
 
-  it("hasCyrillicLetter", () => {
-    for (const text of ["Яя", "Монреал", "Sofiя"]) expect(hasCyrillicLetter(text)).toBe(true);
-    for (const text of ["Montréal", "Αθήνα", "123", "", "  ", "\u0483"])
-      expect(hasCyrillicLetter(text)).toBe(false);
-  });
-
   it("never relies on SerbianTransliteration.isCyrillic", () => {
     expect(SerbianTransliteration.isCyrillic("Яя")).toBe(false);
     const spy = vi.spyOn(SerbianTransliteration, "isCyrillic");
     expect(isCyrillicScript("Яя")).toBe(true);
     expect(hasLatinLetter("Яя")).toBe(false);
-    expect(hasCyrillicLetter("Яя")).toBe(true);
     expect(spy).not.toHaveBeenCalled();
     spy.mockRestore();
   });

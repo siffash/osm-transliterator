@@ -1,11 +1,7 @@
 import os from "node:os";
 import { parseArgs } from "node:util";
 import { transliterate as libraryTransliterate } from "transliterate-any-to-any";
-import {
-  createNominatimAdapter,
-  type NominatimAdapter,
-  NominatimUnavailableError,
-} from "./adapter/nominatim";
+import { createNominatimAdapter, type NominatimAdapter } from "./adapter/nominatim";
 import { readInstalledPackages } from "./adapter/installed-packages";
 import {
   type CheckpointFlags,
@@ -24,45 +20,56 @@ import {
   type Transliterate,
   type Warn,
 } from "./core/transliteration-engine";
+import {
+  endOfFlags,
+  errorMessage,
+  EXIT_CODES,
+  exitCodeFor,
+  exitCodeForSignal,
+  lockedError,
+  type MainIo,
+  normalizeDate,
+  processIo,
+  rejectRepeatedFlags,
+  requireValue,
+  type StopSignal,
+  UNAVAILABLE_NOTE,
+  UsageError,
+} from "./cli-common";
+import { EXPORT_USAGE_LINE, mainExport } from "./export";
 import { type Feature, type FeatureLocation, planFeature, type PipelineResult } from "./index";
+
+export {
+  EXIT_CODES,
+  exitCodeFor,
+  exitCodeForSignal,
+  type MainIo,
+  STOP_SIGNALS,
+  type StopSignal,
+  UNAVAILABLE_NOTE,
+  UsageError,
+} from "./cli-common";
 
 export type CliOptions = {
   dbUrl: string;
   nominatimUrl: string;
   includePoi: boolean;
   targetLangs?: string[];
-  prefixed: boolean;
   batchSize: number;
   concurrency: number;
 };
 
 export type ParsedArgs = { help: true } | { help: false; options: CliOptions };
 
-export const STOP_SIGNALS = ["SIGINT", "SIGTERM"] as const;
-
-export type StopSignal = (typeof STOP_SIGNALS)[number];
-
-export type MainIo = {
-  stdout: (text: string) => void;
-  stderr: (text: string) => void;
-  setExitCode: (code: number) => void;
-  onStopSignal?: (listener: (signal: StopSignal) => void) => () => void;
-};
-
 export const DEFAULT_BATCH_SIZE = 500;
 
-export const EXIT_CODES = { ok: 0, failed: 1, usage: 2, unavailable: 3 } as const;
-
-export class UsageError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "UsageError";
-  }
-}
-
 export const USAGE = `Usage: osm-transliterator --db-url <connection-string> --nominatim-url <url> [options]
+       ${EXPORT_USAGE_LINE}
 
-Fills in missing name:<lang> tags of OpenStreetMap features in a PostgreSQL database.
+Fills in missing names of OpenStreetMap features in a PostgreSQL database, under
+name:<lang>:x-translit (name:sr-Latn:x-translit for Serbian), so they stay apart from
+human ones. The export command writes them into a copy of the .osm.pbf file; see
+osm-transliterator export --help.
 
 Flags:
   --db-url <connection-string>   PostgreSQL connection string (required)
@@ -70,8 +77,6 @@ Flags:
   --include-poi                  Also process POI classes (default: off)
   --target-langs <list>          Comma-separated subset of the 52 languages, e.g. fr,de,sr
                                  (default: all 52)
-  --prefixed                     Write name:<lang>:x-translit instead of name:<lang>
-                                 (default: off)
   --batch-size <n>               Entries per bucket, and in the direct-write queue, before
                                  flushing; also the number of features between checkpoints
                                  (default: ${DEFAULT_BATCH_SIZE})
@@ -126,13 +131,6 @@ const parsePositiveInteger = (flag: string, value: string | undefined, fallback:
   return number;
 };
 
-const requireValue = (flag: string, value: string | undefined): string => {
-  if (value === undefined || value.trim() === "") {
-    throw new Error(`Missing required flag --${flag}`);
-  }
-  return value;
-};
-
 const checkNominatimUrl = (value: string): string => {
   const trimmed = value.trim();
   let url: URL | undefined;
@@ -149,11 +147,6 @@ const checkNominatimUrl = (value: string): string => {
   return trimmed;
 };
 
-const endOfFlags = (args: readonly string[]) => {
-  const index = args.indexOf("--");
-  return index === -1 ? args : args.slice(0, index);
-};
-
 export const parseFlags = (args: readonly string[]): ParsedArgs => {
   if (endOfFlags(args).includes("--help")) return { help: true };
   const { values, tokens } = parseArgs({
@@ -166,24 +159,17 @@ export const parseFlags = (args: readonly string[]): ParsedArgs => {
       "nominatim-url": { type: "string" },
       "include-poi": { type: "boolean", default: false },
       "target-langs": { type: "string" },
-      prefixed: { type: "boolean", default: false },
       "batch-size": { type: "string" },
       concurrency: { type: "string" },
       help: { type: "boolean", default: false },
     },
   });
-  const seen = new Set<string>();
-  for (const token of tokens) {
-    if (token.kind !== "option") continue;
-    if (seen.has(token.name)) throw new Error(`--${token.name} is given more than once`);
-    seen.add(token.name);
-  }
+  rejectRepeatedFlags(tokens);
   const targetLangsFlag = values["target-langs"];
   const options: CliOptions = {
     dbUrl: requireValue("db-url", values["db-url"]),
     nominatimUrl: requireValue("nominatim-url", values["nominatim-url"]),
     includePoi: values["include-poi"],
-    prefixed: values.prefixed,
     batchSize: parsePositiveInteger("batch-size", values["batch-size"], DEFAULT_BATCH_SIZE),
     concurrency: parsePositiveInteger("concurrency", values.concurrency, os.availableParallelism()),
   };
@@ -197,7 +183,7 @@ export const parseFlags = (args: readonly string[]): ParsedArgs => {
 
 export type RunOptions = Pick<
   CliOptions,
-  "includePoi" | "targetLangs" | "prefixed" | "batchSize" | "concurrency"
+  "includePoi" | "targetLangs" | "batchSize" | "concurrency"
 >;
 
 export type RunDeps = {
@@ -260,21 +246,8 @@ const CHECKPOINT_TABLE = "osm_transliterator_checkpoint";
 export const libraryTransliterateFunction: Transliterate = (texts, options) =>
   libraryTransliterate(texts, options);
 
-const errorMessage = (error: unknown): string => {
-  if (error instanceof AggregateError && error.message.trim() === "" && error.errors.length > 0) {
-    return error.errors.map(errorMessage).join("; ");
-  }
-  if (error instanceof Error) {
-    if (error.message.trim() !== "") return error.message;
-    const code = (error as { code?: unknown }).code;
-    return typeof code === "string" && code !== "" ? code : error.name;
-  }
-  return String(error);
-};
-
-const checkpointFlagsOf = ({ includePoi, prefixed, targetLangs }: RunOptions): CheckpointFlags => ({
+const checkpointFlagsOf = ({ includePoi, targetLangs }: RunOptions): CheckpointFlags => ({
   includePoi,
-  prefixed,
   targetLangs: targetLangs ?? null,
 });
 
@@ -287,7 +260,6 @@ const sameTargetLangs = (saved: unknown, current: readonly string[] | null): boo
 
 const sameFlags = (saved: CheckpointFlags, current: CheckpointFlags): boolean =>
   saved.includePoi === current.includePoi &&
-  saved.prefixed === current.prefixed &&
   sameTargetLangs(saved.targetLangs, current.targetLangs);
 
 const describeTargetLangs = (targetLangs: unknown): string => {
@@ -297,11 +269,10 @@ const describeTargetLangs = (targetLangs: unknown): string => {
     : `--target-langs ${JSON.stringify(targetLangs)}`;
 };
 
-const describeFlags = ({ includePoi, prefixed, targetLangs }: CheckpointFlags): string =>
+const describeFlags = ({ includePoi, targetLangs }: CheckpointFlags): string =>
   [
     includePoi === true ? "--include-poi" : "no --include-poi",
     describeTargetLangs(targetLangs),
-    prefixed === true ? "--prefixed" : "no --prefixed",
   ].join(", ");
 
 const flagMismatchError = (
@@ -318,15 +289,6 @@ const flagMismatchError = (
   );
 
 const SETUP_STEP_2 = "README, Setup step 2";
-
-const normalizeDate = (text: string): string | undefined => {
-  const trimmed = text.trim();
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/.test(trimmed)) {
-    return undefined;
-  }
-  const time = Date.parse(trimmed);
-  return Number.isNaN(time) ? undefined : new Date(time).toISOString().replace(".000Z", "Z");
-};
 
 const readDataInputs = async ({
   nominatim,
@@ -508,6 +470,10 @@ const addCounts = (a: RunCounts, b: RunCounts): RunCounts => ({
 const EARLIER_VERSION_CHANGE =
   "the checkpoint was saved by an earlier osm-transliterator, which did not record its inputs and counts";
 
+const PLAIN_KEYS_CHANGE =
+  "the checkpoint was saved by an earlier osm-transliterator run without --prefixed, which wrote " +
+  "plain name:<lang> keys; this version writes only name:<lang>:x-translit";
+
 const inputChanges = (saved: unknown, current: RunInputs): string[] => {
   if (!isRecord(saved)) return [EARLIER_VERSION_CHANGE];
   const savedPackages = Array.isArray(saved.packages) ? saved.packages.map(String) : [];
@@ -531,13 +497,6 @@ const confirmDataUnchanged = async (deps: RunDeps, inputs: RunInputs): Promise<v
     );
   }
 };
-
-const lockedError = (holderPid: number | undefined): Error =>
-  new Error(
-    "Another osm-transliterator run is already working on this database" +
-      (holderPid === undefined ? "" : ` (PostgreSQL backend pid ${holderPid})`) +
-      ". Only one run may work on a database at a time: wait for it to finish, or stop it, then rerun.",
-  );
 
 const featureError = ({ osmType, osmId }: Feature, error: unknown): Error =>
   new Error(`${osmType}${osmId}: ${errorMessage(error)}`, { cause: error });
@@ -616,7 +575,7 @@ const runLocked = async (
   await checkNominatimStyle(deps);
   await postgres.createCheckpointTable();
   const checkpoint = await postgres.readCheckpoint();
-  if (checkpoint && !sameFlags(checkpoint.flags, flags)) {
+  if (checkpoint && checkpoint.flags.prefixed !== false && !sameFlags(checkpoint.flags, flags)) {
     throw flagMismatchError(checkpoint.position, checkpoint.flags, flags);
   }
   let saved = NO_COUNTS;
@@ -626,6 +585,7 @@ const runLocked = async (
       savedCounts === undefined
         ? [EARLIER_VERSION_CHANGE]
         : inputChanges(checkpoint.inputs, inputs);
+    if (checkpoint.flags.prefixed === false) changes.push(PLAIN_KEYS_CHANGE);
     if (savedCounts === undefined || changes.length > 0) {
       const { osmType, osmId } = checkpoint.position;
       throw inputsChangedError(
@@ -682,7 +642,7 @@ const runLocked = async (
         );
       },
     );
-  const pipelineOptions = { prefixed: options.prefixed, targetLangs: options.targetLangs };
+  const pipelineOptions = { targetLangs: options.targetLangs };
   const startedAt = now();
   let nextReportAt = startedAt + PROGRESS_INTERVAL_MS;
   let unsaved: FeaturePosition | undefined;
@@ -801,89 +761,6 @@ export const formatSummary = (summary: RunSummary): string => {
   return `${lines.join("\n")}\n`;
 };
 
-const UNAVAILABLE_SYSTEM_CODES = new Set([
-  "ECONNREFUSED",
-  "ECONNRESET",
-  "ECONNABORTED",
-  "ETIMEDOUT",
-  "EPIPE",
-  "EHOSTUNREACH",
-  "ENETUNREACH",
-  "ENETDOWN",
-  "EAI_AGAIN",
-  "ENOTFOUND",
-]);
-
-const UNAVAILABLE_SQLSTATES = new Set(["57P01", "57P02", "57P03", "53300", "55P03"]);
-
-const UNAVAILABLE_PG_MESSAGES = new Set([
-  "Connection terminated unexpectedly",
-  "Connection terminated due to connection timeout",
-  "timeout exceeded when trying to connect",
-  "Client has encountered a connection error and is not queryable",
-]);
-
-const isUnavailableError = (error: Error): boolean => {
-  if (error instanceof NominatimUnavailableError) return true;
-  if (UNAVAILABLE_PG_MESSAGES.has(error.message)) return true;
-  const { code, syscall } = error as { code?: unknown; syscall?: unknown };
-  if (typeof code !== "string") return false;
-  if (code === "ENOENT") return syscall === "connect";
-  return (
-    UNAVAILABLE_SYSTEM_CODES.has(code) ||
-    UNAVAILABLE_SQLSTATES.has(code) ||
-    (/^08[0-9A-Z]{3}$/.test(code) && code !== "08P01")
-  );
-};
-
-const errorsWithin = (error: unknown): Error[] => {
-  const found: Error[] = [];
-  const pending: unknown[] = [error];
-  while (pending.length > 0) {
-    const next = pending.pop();
-    if (!(next instanceof Error) || found.includes(next)) continue;
-    found.push(next);
-    pending.push(next.cause);
-    if (next instanceof AggregateError) pending.push(...next.errors);
-  }
-  return found;
-};
-
-export const exitCodeFor = (error: unknown): number => {
-  const errors = errorsWithin(error);
-  if (errors.some(inner => inner instanceof UsageError)) return EXIT_CODES.usage;
-  if (errors.some(isUnavailableError)) return EXIT_CODES.unavailable;
-  return EXIT_CODES.failed;
-};
-
-export const UNAVAILABLE_NOTE =
-  "This looks temporary: rerun the same command later; it continues from the last saved position, if there is one.";
-
-const processIo: MainIo = {
-  stdout: text => process.stdout.write(text),
-  stderr: text => process.stderr.write(text),
-  setExitCode: code => {
-    process.exitCode = code;
-  },
-  onStopSignal: listener => {
-    const handlers = new Map<StopSignal, () => void>();
-    const remove = () => {
-      for (const [signal, handler] of handlers) process.off(signal, handler);
-    };
-    for (const signal of STOP_SIGNALS) {
-      const handler = () => {
-        remove();
-        listener(signal);
-      };
-      handlers.set(signal, handler);
-      process.on(signal, handler);
-    }
-    return remove;
-  },
-};
-
-export const exitCodeForSignal = (signal: StopSignal): number => 128 + os.constants.signals[signal];
-
 const stoppingNote = (signal: StopSignal): string =>
   `Got ${signal}: stopping once the current feature is done and the position is saved, ` +
   `then printing the summary. ${signal === "SIGINT" ? "Press Ctrl+C" : `Send ${signal}`} again ` +
@@ -893,6 +770,10 @@ export const main = async (
   args: readonly string[] = process.argv.slice(2),
   io: MainIo = processIo,
 ): Promise<void> => {
+  if (args[0] === "export") {
+    await mainExport(args.slice(1), io);
+    return;
+  }
   let options: CliOptions;
   try {
     const parsed = parseFlags(args);

@@ -12,9 +12,6 @@ export const isCyrillicScript = (text: string): boolean =>
 
 export const hasLatinLetter = (text: string): boolean => /(?=\p{L})\p{Script=Latin}/u.test(text);
 
-export const hasCyrillicLetter = (text: string): boolean =>
-  /(?=\p{L})\p{Script=Cyrillic}/u.test(text);
-
 export type VariantCandidate = { key: string; value: string };
 
 const PREFIX = "name:";

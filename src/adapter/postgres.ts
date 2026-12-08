@@ -21,13 +21,12 @@ export type PostgresAdapterOptions = { dbUrl: string; featuresLockTimeoutMs?: nu
 
 export type CheckpointFlags = {
   includePoi: boolean;
-  prefixed: boolean;
   targetLangs: string[] | null;
 };
 
 export type Checkpoint = {
   position: FeaturePosition;
-  flags: CheckpointFlags;
+  flags: CheckpointFlags & { prefixed?: unknown };
   inputs: unknown;
   counts: unknown;
 };
@@ -39,6 +38,16 @@ export type ImportInfo = {
 };
 
 export type DefaultLanguageBoundary = { id: string; defaultLanguage: string };
+
+export type ExportLock =
+  { acquired: true; release: () => Promise<void> } | { acquired: false; holderPid?: number };
+
+export type ExportSnapshot = {
+  importInfo: ImportInfo;
+  checkpoint?: FeaturePosition;
+  readNamedFeatures: () => AsyncGenerator<Feature>;
+  close: () => Promise<void>;
+};
 
 export type RunLock =
   | {
@@ -67,6 +76,8 @@ export type PostgresAdapter = {
   readImportInfo: () => Promise<ImportInfo>;
   findDefaultLanguageBoundary: () => Promise<DefaultLanguageBoundary | undefined>;
   lockRun: () => Promise<RunLock>;
+  lockExport: () => Promise<ExportLock>;
+  openExportSnapshot: () => Promise<ExportSnapshot>;
   close: () => Promise<void>;
 };
 
@@ -169,6 +180,34 @@ LIMIT 1`;
 export const RUN_LOCK_KEY = 0x6f736d747472616en;
 
 const TRY_LOCK_SQL = `SELECT pg_try_advisory_lock($1::bigint) AS acquired`;
+
+const TRY_SHARED_LOCK_SQL = `SELECT pg_try_advisory_lock_shared($1::bigint) AS acquired`;
+
+const RELEASE_SHARED_SQL = `SELECT pg_advisory_unlock_shared(${RUN_LOCK_KEY})`;
+
+export const EXPORT_APPLICATION = "osm-transliterator export";
+
+const EXPORT_PAGE_SIZE = 1000;
+
+const BEGIN_SNAPSHOT_SQL = `BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY`;
+
+const CHECKPOINT_EXISTS_SQL = `SELECT to_regclass('osm_transliterator_checkpoint') IS NOT NULL AS present`;
+
+const READ_CHECKPOINT_POSITION_SQL = `SELECT osm_type, osm_id FROM osm_transliterator_checkpoint ORDER BY id LIMIT 1`;
+
+const EXPORT_TYPES = ["N", "W", "R"] as const;
+
+export const buildNamedFeaturesCursor = (osmType: OsmType): string =>
+  `DECLARE osm_transliterator_export NO SCROLL CURSOR FOR
+SELECT osm_id, tags
+FROM features
+WHERE osm_type = '${osmType}'
+  AND EXISTS (SELECT 1 FROM jsonb_object_keys(tags) AS k WHERE k LIKE 'name:%')
+ORDER BY osm_id`;
+
+const FETCH_NAMED_FEATURES_SQL = `FETCH FORWARD ${EXPORT_PAGE_SIZE} FROM osm_transliterator_export`;
+
+const CLOSE_NAMED_FEATURES_SQL = `CLOSE osm_transliterator_export`;
 
 const RELEASE_SQL = `ROLLBACK; SELECT pg_advisory_unlock(${RUN_LOCK_KEY})`;
 
@@ -306,16 +345,13 @@ LIMIT 1`;
 
 const WRITE_SQL = `UPDATE features f SET tags = tags || jsonb_build_object($3::text, u.v)
 FROM unnest($1::char(1)[], $2::bigint[], $4::text[]) AS u(osm_type, id, v)
-WHERE f.osm_type = u.osm_type AND f.osm_id = u.id`;
-
-const GUARD = ` AND NOT (f.tags ? $3::text)`;
+WHERE f.osm_type = u.osm_type AND f.osm_id = u.id AND NOT (f.tags ? $3::text)`;
 
 export const buildWriteQuery = ({
   key,
-  guarded,
   entries,
 }: WriteBatch): { text: string; values: [string[], number[], string, string[]] } => ({
-  text: guarded ? WRITE_SQL + GUARD : WRITE_SQL,
+  text: WRITE_SQL,
   values: [
     entries.map(entry => entry.osmType),
     entries.map(entry => entry.osmId),
@@ -339,13 +375,8 @@ const assertNoDuplicateFeatures = ({ key, entries }: WriteBatch): void => {
   }
 };
 
-const canonicalFlags = ({
+const canonicalFlags = ({ includePoi, targetLangs }: CheckpointFlags): CheckpointFlags => ({
   includePoi,
-  prefixed,
-  targetLangs,
-}: CheckpointFlags): CheckpointFlags => ({
-  includePoi,
-  prefixed,
   targetLangs: targetLangs ?? null,
 });
 
@@ -443,8 +474,8 @@ export const createPostgresAdapter = ({
     return { client, pid: rows[0].pid };
   };
 
-  const newClient = (): pg.Client => {
-    const client = new pg.Client({ connectionString: dbUrl, application_name: LOCK_APPLICATION });
+  const newClient = (applicationName = LOCK_APPLICATION): pg.Client => {
+    const client = new pg.Client({ connectionString: dbUrl, application_name: applicationName });
     client.on("error", () => undefined);
     lockClients.add(client);
     return client;
@@ -612,7 +643,7 @@ export const createPostgresAdapter = ({
     const { rows } = await pool.query<{
       osm_type: OsmType;
       osm_id: string;
-      flags: CheckpointFlags;
+      flags: Checkpoint["flags"];
       inputs: unknown;
       counts: unknown;
     }>(READ_CHECKPOINT_SQL);
@@ -640,20 +671,23 @@ export const createPostgresAdapter = ({
     await pool.query(DELETE_CHECKPOINT_SQL);
   };
 
-  const readImportInfo = async (): Promise<ImportInfo> => {
-    const { rows } = await pool.query<{ features_table: string | null; has_properties: boolean }>(
-      READ_TABLES_SQL,
-    );
+  const readImportInfoWith = async (client: pg.Client | pg.Pool): Promise<ImportInfo> => {
+    const { rows } = await client.query<{
+      features_table: string | null;
+      has_properties: boolean;
+    }>(READ_TABLES_SQL);
     const { features_table, has_properties } = rows[0];
     const info: ImportInfo = { hasOsm2pgsqlProperties: has_properties };
     if (features_table !== null) info.featuresTable = Number(features_table);
     if (has_properties) {
-      const dates = await pool.query<{ value: string | null }>(READ_DATA_DATE_SQL);
+      const dates = await client.query<{ value: string | null }>(READ_DATA_DATE_SQL);
       const value = dates.rows[0]?.value;
       if (typeof value === "string") info.dataDate = value;
     }
     return info;
   };
+
+  const readImportInfo = (): Promise<ImportInfo> => readImportInfoWith(pool);
 
   const findDefaultLanguageBoundary = async (): Promise<DefaultLanguageBoundary | undefined> => {
     const { rows } = await queryFeatures<{ osm_id: string; default_language: string }>({
@@ -661,6 +695,14 @@ export const createPostgresAdapter = ({
     });
     if (rows.length === 0) return undefined;
     return { id: `R${Number(rows[0].osm_id)}`, defaultLanguage: rows[0].default_language };
+  };
+
+  const findLockHolder = async (client: pg.Client): Promise<number | undefined> => {
+    const holder = await client.query<{ pid: number }>(LOCK_HOLDER_SQL, [
+      String(RUN_LOCK_KEY >> 32n),
+      String(RUN_LOCK_KEY & 0xffffffffn),
+    ]);
+    return holder.rows[0]?.pid;
   };
 
   const lockRun = async (): Promise<RunLock> => {
@@ -672,12 +714,8 @@ export const createPostgresAdapter = ({
         String(RUN_LOCK_KEY),
       ]);
       if (!rows[0].acquired) {
-        const holder = await client.query<{ pid: number }>(LOCK_HOLDER_SQL, [
-          String(RUN_LOCK_KEY >> 32n),
-          String(RUN_LOCK_KEY & 0xffffffffn),
-        ]);
+        const holderPid = await findLockHolder(client);
         await endClient(client);
-        const holderPid = holder.rows[0]?.pid;
         return holderPid === undefined ? { acquired: false } : { acquired: false, holderPid };
       }
     } catch (error) {
@@ -731,6 +769,75 @@ export const createPostgresAdapter = ({
     return { acquired: true, holdFeatures, confirm, release };
   };
 
+  const lockExport = async (): Promise<ExportLock> => {
+    const client = newClient(EXPORT_APPLICATION);
+    try {
+      await openSession(client);
+      const { rows } = await client.query<{ acquired: boolean }>(TRY_SHARED_LOCK_SQL, [
+        String(RUN_LOCK_KEY),
+      ]);
+      if (!rows[0].acquired) {
+        const holderPid = await findLockHolder(client);
+        await endClient(client);
+        return holderPid === undefined ? { acquired: false } : { acquired: false, holderPid };
+      }
+    } catch (error) {
+      await endClient(client).catch(() => undefined);
+      throw error;
+    }
+    const release = async (): Promise<void> => {
+      if (!lockClients.has(client)) return;
+      await client.query(RELEASE_SHARED_SQL).catch(() => undefined);
+      await endClient(client);
+    };
+    return { acquired: true, release };
+  };
+
+  const openExportSnapshot = async (): Promise<ExportSnapshot> => {
+    const client = newClient(EXPORT_APPLICATION);
+    try {
+      await openSession(client);
+      await client.query(BEGIN_SNAPSHOT_SQL);
+      const importInfo = await readImportInfoWith(client);
+      const snapshot: ExportSnapshot = {
+        importInfo,
+        readNamedFeatures: async function* () {
+          for (const osmType of EXPORT_TYPES) {
+            await client.query(buildNamedFeaturesCursor(osmType));
+            for (;;) {
+              const { rows } = await client.query<{
+                osm_id: string;
+                tags: Record<string, string>;
+              }>(FETCH_NAMED_FEATURES_SQL);
+              for (const row of rows) yield { osmType, osmId: Number(row.osm_id), tags: row.tags };
+              if (rows.length < EXPORT_PAGE_SIZE) break;
+            }
+            await client.query(CLOSE_NAMED_FEATURES_SQL);
+          }
+        },
+        close: async () => {
+          if (!lockClients.has(client)) return;
+          await client.query("ROLLBACK").catch(() => undefined);
+          await endClient(client);
+        },
+      };
+      const { rows } = await client.query<{ present: boolean }>(CHECKPOINT_EXISTS_SQL);
+      if (rows[0].present) {
+        const saved = await client.query<{ osm_type: OsmType; osm_id: string }>(
+          READ_CHECKPOINT_POSITION_SQL,
+        );
+        const row = saved.rows[0];
+        if (row !== undefined) {
+          snapshot.checkpoint = { osmType: row.osm_type, osmId: Number(row.osm_id) };
+        }
+      }
+      return snapshot;
+    } catch (error) {
+      await endClient(client).catch(() => undefined);
+      throw error;
+    }
+  };
+
   const close = async (): Promise<void> => {
     if (hold !== undefined) hold.held = undefined;
     for (const client of [...lockClients]) {
@@ -753,6 +860,8 @@ export const createPostgresAdapter = ({
     readImportInfo,
     findDefaultLanguageBoundary,
     lockRun,
+    lockExport,
+    openExportSnapshot,
     close,
   };
 };

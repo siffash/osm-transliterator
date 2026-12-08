@@ -36,3 +36,4 @@ Build order for the spec in `docs/spec/`. Each task is in its own file in this f
 
 - [Task 17. Concurrency (Sections 3.3, 7)](17-concurrency.md)
 - [Task 18. Package build](18-package-build.md)
+- [Task 19. Export (Sections 5, 7, 8)](19-export.md)

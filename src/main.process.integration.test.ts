@@ -180,8 +180,8 @@ describe("the built CLI as a child process", () => {
       expect(requests.filter(url => url.startsWith("/reverse"))).toHaveLength(2);
       expect(await readCheckpointRows(db.client)).toMatchObject([{ position: "N1" }]);
       const tags = await readAllTags(db.client);
-      expect(tags.N1["name:de"]).toBe("Lakeview");
-      expect(tags.N2["name:de"]).toBeUndefined();
+      expect(tags.N1["name:de:x-translit"]).toBe("Lakeview");
+      expect(tags.N2["name:de:x-translit"]).toBeUndefined();
 
       requests.length = 0;
       reply = path =>
@@ -274,7 +274,7 @@ describe("the built CLI as a child process", () => {
         await postgres.createCheckpointTable();
         await postgres.saveCheckpoint(
           { osmType: "N", osmId: 1 },
-          { includePoi: false, prefixed: true, targetLangs: ["de", "ru"] },
+          { includePoi: true, targetLangs: ["de", "ru"] },
           null,
           null,
         );
@@ -408,7 +408,7 @@ describe("the built CLI as a child process", () => {
       expect(result.stdout).toContain("Names filled per language:");
       expect(result.stdout).toContain("  de: 1\n");
       expect(result.stdout).toContain("  ru: 1\n");
-      expect((await readAllTags(db.client)).N1["name:de"]).toBe("Lakeview");
+      expect((await readAllTags(db.client)).N1["name:de:x-translit"]).toBe("Lakeview");
       expect(await readCheckpointRows(db.client)).toEqual([]);
     },
     PROCESS_TIMEOUT_MS + 10_000,
@@ -426,7 +426,7 @@ describe("the built CLI as a child process", () => {
       expect(result.msFromLastOutputToExit).toBeLessThan(PROMPT_EXIT_MS);
       expect(result.stdout).toContain("  de: 1\n");
       expect(result.stdout).toContain("  ru: 1\n");
-      expect((await readAllTags(db.client)).N1["name:ru"]).toBe("Лейквью");
+      expect((await readAllTags(db.client)).N1["name:ru:x-translit"]).toBe("Лейквью");
       expect(await readCheckpointRows(db.client)).toEqual([]);
     },
     PROCESS_TIMEOUT_MS + 10_000,
@@ -442,7 +442,7 @@ describe("the built CLI as a child process", () => {
       expect(result.signal).toBeNull();
       expect(result.code).toBe(0);
       expect(result.stdout).toContain("  ru: 1\n");
-      expect((await readAllTags(db.client)).N1["name:ru"]).toBe("Лейквью");
+      expect((await readAllTags(db.client)).N1["name:ru:x-translit"]).toBe("Лейквью");
     },
     PROCESS_TIMEOUT_MS + 10_000,
   );
@@ -459,8 +459,8 @@ describe("the built CLI as a child process", () => {
       expect(result.stderr).toBe("Error: A transliteration worker failed: it exited with code 3\n");
       expect(result.stdout).toBe("");
       const tags = (await readAllTags(db.client)).N1;
-      expect(tags["name:de"]).toBeUndefined();
-      expect(tags["name:ru"]).toBeUndefined();
+      expect(tags["name:de:x-translit"]).toBeUndefined();
+      expect(tags["name:ru:x-translit"]).toBeUndefined();
       expect(await readCheckpointRows(db.client)).toEqual([]);
     },
     PROCESS_TIMEOUT_MS + 10_000,
@@ -511,8 +511,8 @@ describe("the built CLI as a child process", () => {
       expect(result.stdout).toContain("  transliteration error: 1\n");
       expect(result.stdout).toContain("Transliteration errors per language pair:\n  en->ru: 1\n");
       const tags = (await readAllTags(db.client)).N1;
-      expect(tags["name:de"]).toBe("Lakeview");
-      expect(tags["name:ru"]).toBeUndefined();
+      expect(tags["name:de:x-translit"]).toBe("Lakeview");
+      expect(tags["name:ru:x-translit"]).toBeUndefined();
       expect(await readCheckpointRows(db.client)).toEqual([]);
     },
     PROCESS_TIMEOUT_MS + 10_000,

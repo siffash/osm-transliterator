@@ -16,9 +16,9 @@ Spec: [3.3 Fill missing languages](../spec/03.3-fill-missing-languages.md), [3.4
   - one `transliterate()` call per bucket (calls may overlap), every call passing `spelling: 'established'`, including the single-text calls of a retry;
   - the result checks; the one-text-at-a-time retry of a failed batch; the transliteration-error skips, counted per language pair; their reports through `warn`, at most 10 lines per pair; and `TransliteratorUnavailableError`, the one failure that is never retried or skipped;
   - blank results dropped and counted, with no `write` call when nothing is left;
-  - direct writes grouped by `(key, guarded)` and never sent through `transliterate()`;
+  - direct writes grouped by key and never sent through `transliterate()`;
   - the write order, with strictly one `write` call at a time;
-  - each returned row count credited to the bucket's `toLanguage`, or the group's `countsFor` (nothing when that is `null`).
+  - each returned row count credited to the bucket's `toLanguage`, or the group's `countsFor`.
 - [ ] Unit tests:
   - [ ] Entries are grouped correctly by `(from, to)`.
   - [ ] A bucket flushes by itself the instant it reaches `--batch-size` entries (test it with synthetic feature results).
@@ -34,13 +34,13 @@ Spec: [3.3 Fill missing languages](../spec/03.3-fill-missing-languages.md), [3.4
   - [ ] A fill whose text fails `validateLanguage` for its source language is never queued: it is checked once, per `(feature, target)`, at hand-in, not deferred to flush time. The failure is counted as a validation skip.
   - [ ] Bucket targets store only `{ osmType, osmId }`, never a redundant `lang` field.
   - [ ] The direct-write queue, holding Serbian values and copy-backs side by side, flushes when it reaches `--batch-size` entries (a feature adding two entries counts as two), and writes through `write` without calling `transliterate()` for any of them.
-  - [ ] Every direct-write entry carries its own `guarded` flag; only Section 3.4 step 3's plain `name:sr` entry is ever unguarded (copy-backs are guarded, whatever their language).
-  - [ ] A step-4 `sr` fill goes into the ordinary `(fromLanguage, 'sr')` bucket alongside other entries for that pair, is transliterated by a normal `transliterate()` call on flush, and is written guarded, not through the direct-write queue.
+  - [ ] Every direct write `planFeature` plans for the fixtures goes out under its own key, a marker (`name:<lang>:x-translit` or `name:sr-Latn:x-translit`), with its value.
+  - [ ] A step-4 `sr` fill goes into the ordinary `(fromLanguage, 'sr')` bucket alongside other entries for that pair, is transliterated by a normal `transliterate()` call on flush, and is written like any fill, not through the direct-write queue.
   - [ ] Two targets of one feature in different scripts go into different buckets, each with its own per-script source.
-  - [ ] One statement, one key: hand the engine, written by hand in the Section 7.1 shape, the three direct writes that fixture `hr-mixed` should produce (guarded `name:hr`, guarded `name:sr-Cyrl`, unguarded `name:sr`) → three separate `write` calls, one key each. No `write` call ever lists a feature twice.
-  - [ ] Same key, two flags (hand-made entries in the shapes `planFeature` gives, Section 3.3): in one flush, a guarded `name:sr` entry for one feature (a guessed or country-chosen `sr`'s own text, Section 3.4 step 4), and a guarded `name:sr-Cyrl` backup plus an unguarded `name:sr` overwrite for another → two separate `name:sr` calls, one `guarded: true` and one `guarded: false` (never one call with one flag for both), the unguarded one last; both row counts go to `sr`.
-  - [ ] Write order: in a flush covering buckets and direct writes, every unguarded call comes after every guarded call. In particular `name:sr-Cyrl` comes before `name:sr`, even if the direct writes were handed in the opposite order.
-  - [ ] Crash between the two: a fake `write` failing on the unguarded `name:sr` call → the flush rejects, and the `name:sr-Cyrl` call had already completed. Failing on the first call instead → the unguarded call was never made.
-  - [ ] A feature's backup and overwrite are never split across flushes: with `--batch-size 1`, both Serbian entries still go out in the same flush, in the right order.
+  - [ ] One statement, one key: hand the engine, written by hand in the Section 7.1 shape, the two direct writes that fixture `hr-mixed` should produce (`name:hr:x-translit`, `name:sr-Latn:x-translit`) → two separate `write` calls, one key each. No `write` call ever lists a feature twice.
+  - [ ] One key from several features (a step-4 `sr` copy for one feature, a step-3 value for another) → one `write` call holding both; its row count goes to `sr`.
+  - [ ] Write order: in a flush covering buckets and direct writes, the buckets' calls come first, then the direct-write groups, in the order their keys first came.
+  - [ ] A failed `write` rejects the flush, and no later `write` of that flush is made.
+  - [ ] A feature's direct writes are never split across flushes: with `--batch-size 1`, both of `hr-mixed`'s still go out in the same flush.
   - [ ] Never more than one `write` in flight: a fake `write` that counts how many calls are running at once, and takes a moment to finish, never sees more than 1 during a full flush of several buckets and direct-write groups.
-  - [ ] Totals, with a fake `write` returning fixed row counts: a bucket's count goes to its `toLanguage`; a copy-back group's to its own language; the `name:sr` and `name:sr-Latn:x-translit` groups' to `sr`; the `name:sr-Cyrl` group's to no language.
+  - [ ] Totals, with a fake `write` returning fixed row counts: a bucket's count goes to its `toLanguage`; a copy-back group's to its own language; the `name:sr-Latn:x-translit` group's to `sr`.

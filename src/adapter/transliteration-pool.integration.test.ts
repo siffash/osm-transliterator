@@ -57,7 +57,7 @@ const fill = (osmId: number, fromLanguage: string, toLanguage: string, text: str
   fromLanguage,
   toLanguage,
   text,
-  key: `name:${toLanguage}`,
+  key: `name:${toLanguage}:x-translit`,
 });
 
 const plan = (fills: Fill[]): FeaturePlan => ({ fills, directWrites: [] });
@@ -252,7 +252,7 @@ describe("the pool behind the engine", () => {
         write: async batch => {
           outstandingWrites++;
           await delay(15);
-          const language = batch.key.slice("name:".length);
+          const language = batch.key.slice("name:".length).replace(/:x-translit$/, "");
           for (const entry of batch.entries) {
             written.add(`${language}:${entry.value}`);
             filled.add(`${language}:${entry.osmType}${entry.osmId}`);
@@ -283,7 +283,6 @@ describe("the pool behind the engine", () => {
       const summary = await run(
         {
           includePoi: false,
-          prefixed: false,
           targetLangs: ["ka", "ru", "uk"],
           batchSize: 2,
           concurrency: 2,
@@ -350,8 +349,7 @@ describe("a text the library fails for, inside a worker", () => {
       await engine.flushAll();
       expect(batches).toEqual([
         {
-          key: "name:ru",
-          guarded: true,
+          key: "name:ru:x-translit",
           entries: [
             { osmType: "N", osmId: 1, value: "Лейквью" },
             { osmType: "N", osmId: 3, value: "Оквуд" },

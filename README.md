@@ -1,19 +1,20 @@
 # osm-transliterator
 
-A Node.js CLI and TypeScript library that fills in missing `name:<lang>` tags on OpenStreetMap features, for 52 languages, by transliterating a name the feature already has. It works on your own local copy of OSM data in PostgreSQL. It never edits openstreetmap.org.
+A Node.js CLI and TypeScript library that fills in missing names on OpenStreetMap features, for 52 languages, by transliterating a name the feature already has. It writes each one under its own key, `name:<lang>:x-translit`, next to the human `name:<lang>` tags, which it never changes. It works on your own local copy of OSM data in PostgreSQL. It never edits openstreetmap.org. Its `export` command then writes the names into a copy of your `.osm.pbf` file, also under the plain `name:<lang>` keys where the object has none, which tile builders and renderers can read.
 
-Example: a town (`place=town`) whose only name tag is `name=Saint-Jérôme`, in Quebec, gets `name:fr=Saint-Jérôme`, `name:de=Saint-Jérôme`, `name:ru=Сен-Жером`, `name:ka=სენ-ჟერომ`, `name:ja=サンジェローム`, `name:sr=Sen Žerom`, and so on. The tool reads the name as French because Quebec's boundary relation is tagged `default_language=fr`.
+Example: a town (`place=town`) whose only name tag is `name=Saint-Jérôme`, in Quebec, gets `name:fr:x-translit=Saint-Jérôme`, `name:de:x-translit=Saint-Jérôme`, `name:ru:x-translit=Сен-Жером`, `name:ka:x-translit=სენ-ჟერომ`, `name:ja:x-translit=サンジェローム`, `name:sr-Latn:x-translit=Sen Žerom`, and so on. `export` also writes them out as plain `name:fr`, `name:ru`, … where the object has none. The tool reads the name as French because Quebec's boundary relation is tagged `default_language=fr`.
 
 ## Quick facts
 
-| Question                          | Answer                                                                                                                                                                                                                                                                                                                                            |
-| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| How do I install it?              | `npm install -g osm-transliterator` (Node.js 22.18 or later); see Install.                                                                                                                                                                                                                                                                        |
-| What does it read and write?      | The `features` table, built by `osm2pgsql` with this package's `import/features.lua`: it adds keys inside the `tags` jsonb column. It also keeps its progress in a second table it creates, `osm_transliterator_checkpoint`.                                                                                                                      |
-| What else does it need?           | A self-hosted Nominatim, imported from the same `.pbf` file with the `extratags` style. It is only read, to find the administrative boundaries around each feature.                                                                                                                                                                               |
-| Does it overwrite existing names? | No, with one exception, plain `name:sr`, and only when the tool has a Serbian value for it (usually a Cyrillic name converted to Latin): a Cyrillic `name:sr` is replaced after the original is copied to `name:sr-Cyrl`; a blank one, or one with no Latin or Cyrillic letters, is replaced without a copy. A Latin `name:sr` is never replaced. |
-| Is it safe to stop?               | Yes, at any moment (Ctrl+C, kill, crash). Ctrl+C saves the position and prints the summary. Rerun the same command to resume from the last saved position.                                                                                                                                                                                        |
-| Is a second run safe?             | Yes. It never changes a value that is already there (apart from the `name:sr` rule above). It only fills languages that are still missing, for example ones skipped the first time.                                                                                                                                                               |
+| Question                          | Answer                                                                                                                                                                                                                       |
+| --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| How do I install it?              | `npm install -g osm-transliterator` (Node.js 22.18 or later); see Install.                                                                                                                                                   |
+| What does it read and write?      | The `features` table, built by `osm2pgsql` with this package's `import/features.lua`: it adds keys inside the `tags` jsonb column. It also keeps its progress in a second table it creates, `osm_transliterator_checkpoint`. |
+| What else does it need?           | A self-hosted Nominatim, imported from the same `.pbf` file with the `extratags` style. It is only read, to find the administrative boundaries around each feature. The export also needs `osmium` (osmium-tool).            |
+| How do I use the names?           | `osm-transliterator export` writes them into a copy of the `.osm.pbf` file, for Planetiler, tilemaker, an osm2pgsql rendering import or any other tool that reads OSM files; see Using the results.                          |
+| Does it overwrite existing names? | No. Every generated name goes under `name:<lang>:x-translit` (`name:sr-Latn:x-translit` for Serbian), a key of its own, and only where that key is missing. Human tags, `name:sr` included, are never changed.               |
+| Is it safe to stop?               | Yes, at any moment (Ctrl+C, kill, crash). Ctrl+C saves the position and prints the summary. Rerun the same command to resume from the last saved position.                                                                   |
+| Is a second run safe?             | Yes. It never changes a value that is already there, and never takes a generated name as a source. It only fills languages that are still missing, for example ones skipped the first time.                                  |
 
 ## Requirements
 
@@ -24,6 +25,7 @@ Example: a town (`place=town`) whose only name tag is `name=Saint-Jérôme`, in 
 | PostGIS    | tested with 3.7.0 (GEOS 3.15.1)                                                |
 | osm2pgsql  | flex output, 1.9 or later; tested with 2.3.1                                   |
 | Nominatim  | tested with 5.3.3 (`mediagis/nominatim:5.3.3` Docker image), style `extratags` |
+| osmium     | only for `export`; osmium-tool, tested with 1.19.1                             |
 
 Exact tested versions are kept in [`docs/tested-with.md`](https://github.com/siffash/osm-transliterator/blob/main/docs/tested-with.md).
 
@@ -163,16 +165,15 @@ The database user in `--db-url` must be able to read and update `features`, and 
 
 ### Flags
 
-| Flag                    | Meaning                                                                                       | Default                     |
-| ----------------------- | --------------------------------------------------------------------------------------------- | --------------------------- |
-| `--db-url <connection>` | PostgreSQL connection string                                                                  | required                    |
-| `--nominatim-url <url>` | Base URL of your Nominatim                                                                    | required                    |
-| `--include-poi`         | Also process `amenity`, `shop`, `tourism`, `office`, `craft`, `healthcare` features           | off                         |
-| `--target-langs <list>` | Only fill these languages, comma-separated base codes, e.g. `fr,de,sr`                        | all 52                      |
-| `--prefixed`            | Write `name:<lang>:x-translit` instead of `name:<lang>` (for `sr`: `name:sr-Latn:x-translit`) | off                         |
-| `--batch-size <n>`      | Entries per write batch, and features between checkpoints                                     | 500                         |
-| `--concurrency <n>`     | Worker threads for transliteration; `1` means none. Database writes are always one at a time  | `os.availableParallelism()` |
-| `--help`                | Print usage and exit 0                                                                        |                             |
+| Flag                    | Meaning                                                                                      | Default                     |
+| ----------------------- | -------------------------------------------------------------------------------------------- | --------------------------- |
+| `--db-url <connection>` | PostgreSQL connection string                                                                 | required                    |
+| `--nominatim-url <url>` | Base URL of your Nominatim                                                                   | required                    |
+| `--include-poi`         | Also process `amenity`, `shop`, `tourism`, `office`, `craft`, `healthcare` features          | off                         |
+| `--target-langs <list>` | Only fill these languages, comma-separated base codes, e.g. `fr,de,sr`                       | all 52                      |
+| `--batch-size <n>`      | Entries per write batch, and features between checkpoints                                    | 500                         |
+| `--concurrency <n>`     | Worker threads for transliteration; `1` means none. Database writes are always one at a time | `os.availableParallelism()` |
+| `--help`                | Print usage and exit 0                                                                       |                             |
 
 Rules:
 
@@ -188,12 +189,6 @@ Only a few languages, without worker threads:
 
 ```sh
 osm-transliterator --db-url postgresql://localhost/osm --nominatim-url http://localhost:8080 --target-langs en,de,ru,ka,sr --concurrency 1
-```
-
-Keep generated names apart from human ones:
-
-```sh
-osm-transliterator --db-url postgresql://localhost/osm --nominatim-url http://localhost:8080 --prefixed
 ```
 
 zsh (the macOS default shell) does not split an unquoted variable into words, so `osm-transliterator $FLAGS` passes all flags as one argument and fails with `Unknown option`. Write the flags out, or use a zsh array.
@@ -273,7 +268,7 @@ Features are processed in a fixed order: nodes (`N`), then relations (`R`), then
 - **Stop**: Ctrl+C or kill, at any moment. No data is lost: the position is saved only after every write it covers has finished.
   - The first Ctrl+C (SIGINT), or a plain `kill` (SIGTERM), stops the run cleanly: the feature in progress is finished (or, while it waits for Nominatim, dropped, to be done again on resume), the position is saved, the summary is printed, and the exit code is 130 (143 for SIGTERM). Waiting for a write or a check to finish can take a moment.
   - A second Ctrl+C stops at once, keeping the position saved last, without a summary. So do `kill -9` and a crash.
-- **Resume**: run the same command again with the same `--include-poi`, `--target-langs` and `--prefixed`, on the same inputs (see Checks the tool makes). `--batch-size` and `--concurrency` may differ.
+- **Resume**: run the same command again with the same `--include-poi` and `--target-langs`, on the same inputs (see Checks the tool makes). `--batch-size` and `--concurrency` may differ.
 - **Different flags while a position is saved**: refused with exit 2 and a message naming both flag sets. Either rerun with the saved flags, or delete the position to start over:
 
 ```sh
@@ -290,12 +285,12 @@ psql -d osm -c 'DELETE FROM osm_transliterator_checkpoint;'
 
 Names already written are never replaced, so a run made with the wrong inputs could only be undone by a fresh import. The tool therefore checks its inputs, and stops with exit 1 before it writes anything when one is wrong:
 
-- **One run per database.** Each run holds a PostgreSQL advisory lock on its database until it ends. A second run on the same database stops at once, naming the PostgreSQL backend pid of the run that holds the lock. If the connection holding the lock is lost, the run stops at its next write or checkpoint, with exit 3; if its second connection (below) is lost, at its next write.
+- **One run per database.** Each run holds a PostgreSQL advisory lock on its database until it ends. A second run on the same database stops at once, naming the PostgreSQL backend pid of the run that holds the lock. An export (see Using the results) holds the same lock in shared mode, so a run can't start while an export goes either, and an export can't start while a run goes. If the connection holding the lock is lost, the run stops at its next write or checkpoint, with exit 3; if its second connection (below) is lost, at its next write.
 - **No other writer to `features`.** Once the same-extract check below has passed, the run holds `features` in `SHARE` mode until it ends, on two connections of its own (both shown as application `osm-transliterator run lock` in `pg_stat_activity`). Reading `features` stays possible, but any other session's `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `COPY` or `DROP` on it has to wait. The run's own writes go through whichever connection holds `features`, each committed at once. Before that commit, the other connection already asks for `features`, so it takes the lock over ahead of any session that asked later: `features` is never free while the run goes on. Before every commit the run also looks for a session waiting to write; if there is one, it undoes its own unfinished write and stops with exit 1, naming that session's pid, user, application and query. The run also refuses to start while another session has an unfinished write to `features`. It reads `features` through the connection that holds it, so a session waiting to `DROP` or `TRUNCATE` it cannot make the run hang.
 - **Same extract.** At the start, `osm2pgsql_properties.current_timestamp` in the database must equal `data_updated` from Nominatim's `/status`. Nominatim takes that date from its own osm2pgsql import, so the two match only when both were imported from the same file and Nominatim has not been updated since. A database without `osm2pgsql_properties` (osm2pgsql older than 1.9, or a table made by hand) is refused.
 - **Nominatim's import style.** At the start, the tool takes the administrative boundary relation with the lowest ID that has a name, a geometry and a `default_language` in `features`, and asks Nominatim's `/lookup` for it. If Nominatim gives no `default_language` for it, Nominatim was not imported with the `extratags` style, and the run stops. If Nominatim does not know that relation at all, the tool only prints a warning on stderr and goes on. If no boundary in `features` has a `default_language`, there is nothing to check.
 - **Nothing changes during the run.** The data date is checked again before every checkpoint is saved, and before the checkpoint is deleted at the end, together with the identity of the `features` table, which a re-import or a restore changes. When either changed, the run stops and the checkpoint stays at its last position.
-- **Nothing changes between resumes.** The checkpoint row also stores, in its `inputs` column, the data date, the identity of the `features` table, and the name and version of every installed package that can change the names written (this package and its transliteration libraries, recursively; not `pg`). A resume is refused when any of them differs, with a message naming each change. A row saved by an earlier version of the tool, which stored no inputs and no counts, is refused too.
+- **Nothing changes between resumes.** The checkpoint row also stores, in its `inputs` column, the data date, the identity of the `features` table, and the name and version of every installed package that can change the names written (this package and its transliteration libraries, recursively; not `pg`). A resume is refused when any of them differs, with a message naming each change. A row saved by an earlier version of the tool, which stored no inputs and no counts, is refused too, and so is one saved by an earlier version's run without `--prefixed`, which wrote plain `name:<lang>` keys (that flag is gone: every name now goes under its marker key).
 
 Either put back what changed and rerun the same command to resume, or start over: delete the checkpoint row (`DELETE FROM osm_transliterator_checkpoint;`) and run again on a fresh import of `features`.
 
@@ -308,20 +303,84 @@ Side effects of these locks:
 
 What is still up to you:
 
-- To regenerate names after changing inputs (a new extract, a new library version), start from a fresh import: names already written, the tool's own included, are never replaced (apart from the `name:sr` rule).
+- To regenerate names after changing inputs (a new extract, a new library version), start from a fresh import: names already written, the tool's own included, are never replaced.
 
 ## What it writes
 
 - **Scope.** Features with a `name` or any `name:*` key, and at least one of: `place`, `boundary=administrative`, `natural`, `highway`, `waterway` (or a `type=waterway` relation), `historic`, `leisure`, `man_made`, `aeroway`, `railway`. With `--include-poi`, also `amenity`, `shop`, `tourism`, `office`, `craft`, `healthcare`. No other feature is changed.
 - **Source language.** Taken, in order, from: the nearest boundary's `default_language` (or the country's single official language when no boundary has one); a single `name:<lang>` tag equal to `name`; the letters of `name`; a fixed order of the feature's own language tags (the list under Supported languages); and last, a guess from the letters of a tag whose script does not fit its language. A feature where none of these finds anything gets no write at all (`no usable source`).
-- **Copy-back.** The source language itself gets the source text as `name:<source>`, when it has no valid name of its own (for example when the source was the bare `name`). Not for `sr`, which has its own rule.
+- **Keys.** Every name is written as `name:<lang>:x-translit` (Serbian: `name:sr-Latn:x-translit`), only where that key is missing. A language counts as present, and gets nothing, when it has a valid `name:<lang>` tag (or a variant such as `name:de-AT`) or its `:x-translit` key. A value that fails its language's script check, such as a pinyin `name:zh`, makes the language missing: the generated name then goes next to it, and the mapper's value stays.
+- **Copy-back.** The source language itself gets the source text as `name:<source>:x-translit`, when it has no valid name of its own (for example when the source was the bare `name`). Not for `sr`, which has its own rule.
 - **Other languages.** A missing language with a non-Latin script is transliterated from an existing tag in the same script when the feature has one (e.g. `name:uk` from `name:ru`), otherwise from the source. Latin-script languages always come from the source: most keep a Latin name unchanged, while `az`, `lt`, `lv`, `sq` and `sr` re-spell it by its pronunciation in the source language.
-- **Serbian (`name:sr`).** The output is Latin script. A Cyrillic `name:sr` is converted to Latin, with the original kept in `name:sr-Cyrl`. Where a Latin `name:sr*` tag already exists, nothing is done. Otherwise `name:sr` is filled like the other Latin-script languages.
-- **Never written**: `not:name*`, `old_name*`, any column of `features` other than `tags`, any table other than `features` and `osm_transliterator_checkpoint`, anything in Nominatim.
-
-Without `--prefixed`, generated names look like human ones on later runs and may be used as sources. With `--prefixed`, they never are.
+- **Serbian.** The output is Latin script, under `name:sr-Latn:x-translit`. A Cyrillic `name:sr*` tag (or a Cyrillic `name`, where the region's languages include Serbian) is converted to Latin; the Cyrillic tag stays as it is. Where a Latin `name:sr*` tag already exists, nothing is done. Otherwise the Serbian name is filled like the other Latin-script languages.
+- **Never written**: `not:name*`, `old_name*`, any column of `features` other than `tags`, any table other than `features` and `osm_transliterator_checkpoint`, anything in Nominatim. The export writes nothing to the database; it writes only its output file.
 
 Full rules: [`docs/spec/`](https://github.com/siffash/osm-transliterator/blob/main/docs/spec/README.md), sections 3 to 3.5.
+
+## Using the results
+
+The names end up in `features`, a table that only this tool creates. To use them with other tools, export them into a copy of the `.osm.pbf` file that `features` was imported from, once a run has finished:
+
+```sh
+osm-transliterator export --db-url postgresql://localhost/osm --input region-latest.osm.pbf --output region-named.osm.pbf
+```
+
+Then give `region-named.osm.pbf` to your tile builder or renderer in place of the original: Planetiler, tilemaker, an OpenMapTiles build, or an osm2pgsql import with your own rendering style. A style that reads `name:<lang>` picks up the new names with no change.
+
+The export needs `osmium` on `PATH` (Homebrew: `brew install osmium-tool`; Debian and Ubuntu: `apt install osmium-tool`). It doesn't need Nominatim. The database user only needs to read `features`, `osm2pgsql_properties` and `osm_transliterator_checkpoint`.
+
+**Never upload the output to openstreetmap.org.** Its names are generated, which OpenStreetMap's rules on imports and automated edits do not allow.
+
+| Flag                    | Meaning                                         | Default  |
+| ----------------------- | ----------------------------------------------- | -------- |
+| `--db-url <connection>` | PostgreSQL connection string                    | required |
+| `--input <file>`        | The file osm2pgsql imported into `features`     | required |
+| `--output <file>`       | The `.pbf` file to write; it must not exist yet | required |
+| `--help`                | Print usage and exit 0                          |          |
+
+What the output holds:
+
+- Every object of the input, in the same order, with its coordinates, members, version and timestamp unchanged, and all its tags.
+- Added: every `name:<lang>:x-translit` (and `name:sr-Latn:x-translit`) key that `features` has and the file lacks, and the plain key of every marker the object then has, one the file already had included (`name:<lang>`; `name:sr-Latn` for Serbian), where the object has no value of its own there, after the object's own tags, sorted by key. Nothing else changes.
+- The input's bounding box and replication fields (timestamp, sequence number and base URL) in the header, which also says the file is sorted.
+- To bring the names up to date with newer OSM data, import a newer extract, run, and export again. Don't apply the extract's change files to the output.
+
+**Generated names under their own keys.** A run writes the names under `name:<lang>:x-translit` (`name:sr-Latn:x-translit` for Serbian). The export writes each such value under the plain key too (`name:<lang>`; `name:sr-Latn` for Serbian), only where the object has no value of its own there, and keeps the marker beside it, so a style can still tell generated names from human ones. The database keeps only the `:x-translit` keys, so later runs never take them as sources.
+
+**Serving tiles straight from PostGIS** (Martin, pg_tileserv and the like) needs no export: the names are in `features`. For example:
+
+```sql
+SELECT osm_type, osm_id, geom, coalesce(tags->>'name:fr', tags->>'name:fr:x-translit', tags->>'name') AS name_fr
+FROM features
+WHERE tags ? 'place';
+```
+
+Checks before the file is written (exit 1 when one fails):
+
+- **The right file.** The newest object in the input must have the time of `osm2pgsql_properties.current_timestamp`. Every feature in `features` that has a `name:*` key must be in the file, with the same tags apart from the `:x-translit` names a run added. The file must be sorted by type and ID, as osm2pgsql needs it to be. Otherwise the export stops, naming the first feature that differs. So does a database filled by an earlier version of the tool without `--prefixed`, which wrote plain `name:<lang>` keys: re-import it and run again.
+- **No run going or unfinished.** While a checkpoint row exists, the export stops: finish the run first. The export holds the run lock (see Checks the tool makes) in shared mode: it can't start while a run goes, and a run can't start while an export goes. Several exports may go at once.
+- **One picture of the table.** The export reads `features` in one read-only transaction (application `osm-transliterator export` in `pg_stat_activity`), so other sessions' writes during the export don't reach the file.
+- **No half-written file.** The export writes `<output>.tmp` and renames it to `<output>` only after every check has passed. It removes `<output>.tmp` after a failure or a stop. It never overwrites an existing `<output>`, nor a `<output>.tmp` left behind by an export that was killed (exit 2 for both).
+
+Summary on stdout:
+
+```
+Wrote region-named.osm.pbf
+Objects copied: <objects in the file>
+Features with new names: <objects whose tags changed>
+Name tags added: <:x-translit keys added>
+Plain name tags added: <plain keys added>
+```
+
+For scale: Quebec (149 million objects) takes about 8 minutes and 300 MB of memory. On stderr, every 30 seconds: `Progress: 102,316,592 objects copied (now at nodes), 51,442 of them with new names so far`.
+
+| Exit code | Meaning                                                                                                                    | What to do                            |
+| --------- | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------- |
+| 0         | Written, or `--help`                                                                                                       | Nothing                               |
+| 1         | The input does not match `features`, a run is going or unfinished, or osmium is missing or failed                          | Fix the cause, then rerun             |
+| 2         | Invalid flags, a missing input file, or an output file (or its `.tmp`) that already exists                                 | Correct the command                   |
+| 3         | The database refused or lost the connection                                                                                | Rerun later                           |
+| 130, 143  | Stopped by Ctrl+C (SIGINT) or SIGTERM; nothing written. A second Ctrl+C stops at once, and can leave `<output>.tmp` behind | Delete any `<output>.tmp`, then rerun |
 
 ## Supported languages
 
@@ -352,13 +411,11 @@ import { type Language, transliterate, validateLanguage } from "transliterate-an
 
 const feature = { osmType: "N" as const, osmId: 1, tags: { place: "town", name: "Saint-Jérôme" } };
 const location = { chain: [{ id: "R61549", defaultLanguage: "fr" }], countryCode: "ca" };
-const { fills, directWrites, noPrimarySource } = planFeature(feature, location, {
-  prefixed: false,
-});
+const { fills, directWrites, noPrimarySource } = planFeature(feature, location, {});
 
 const tags: Record<string, string> = { ...feature.tags };
 for (const write of directWrites) {
-  if (!write.guarded || !(write.key in tags)) tags[write.key] = write.value;
+  if (!(write.key in tags)) tags[write.key] = write.value;
 }
 for (const fill of fills) {
   const from = fill.fromLanguage as Language;
@@ -368,12 +425,13 @@ for (const fill of fills) {
 }
 ```
 
-This gives `noPrimarySource === false`, `tags["name:fr"] === "Saint-Jérôme"`, `tags["name:ru"] === "Сен-Жером"`, `tags["name:sr"] === "Sen Žerom"`, and 52 `name:*` keys in all.
+This gives `noPrimarySource === false`, `tags["name:fr:x-translit"] === "Saint-Jérôme"`, `tags["name:ru:x-translit"] === "Сен-Жером"`, `tags["name:sr-Latn:x-translit"] === "Sen Žerom"`, and 52 `:x-translit` keys in all.
 
 - `planFeature` does **not** check scope (What it writes): it plans names for any feature it is given. Pass only the features you want filled.
 - `location.chain`: the administrative boundaries containing the feature, **nearest first**, the country last. `id` is the OSM type letter and ID, like `R61549`; `defaultLanguage` is the boundary's raw `default_language` tag, when it has one. `countryCode` is the lower-case ISO 3166-1 alpha-2 code, used when no boundary has a `default_language`. `{ chain: [] }` means "location unknown".
 - `fills`: values to produce with `transliterate()`. They are **not yet** script-checked: drop any where `validateLanguage(fill.fromLanguage, fill.text)` is false, as above.
-- `directWrites`: values to write as they are (copy-backs, Serbian values). Apply them **in the order given** (the `name:sr-Cyrl` backup comes before the `name:sr` overwrite). `guarded: true` means write only if the key is missing; `false` means overwrite. `countsFor` is the language the write counts towards, or `null`.
+- `directWrites`: values to write as they are (copy-backs, Serbian values), each only if its key is missing. `countsFor` is the language the write counts towards.
+- `options`: `{ targetLangs?: string[] }`, the normalized `--target-langs` list (lower-case, sorted, no repeats), or nothing for all 52. Every key planned is a `:x-translit` key.
 - `noPrimarySource: true` means the feature gets no writes.
 - Types exported: `Feature`, `FeatureLocation`, `BoundaryChainItem`, `PipelineOptions`, `PipelineResult`, `Fill`, `DirectWrite`. `Fill.fromLanguage` and `Fill.toLanguage` are typed `string`; cast them to the library's `Language`, as above.
 
@@ -394,15 +452,15 @@ After the run, both of these must return `0`:
 
 ```sql
 SELECT count(*) FROM tags_before b JOIN features f USING (osm_type, osm_id)
-WHERE NOT (f.tags @> (b.tags - 'name:sr'));
+WHERE NOT (f.tags @> b.tags);
 SELECT count(*) FROM tags_before b JOIN features f USING (osm_type, osm_id)
-WHERE b.tags->>'name:sr' ~ '[\u0400-\u04FF]'
-  AND f.tags->>'name:sr' IS DISTINCT FROM b.tags->>'name:sr'
-  AND f.tags->>'name:sr-Cyrl' IS DISTINCT FROM b.tags->>'name:sr';
+CROSS JOIN LATERAL jsonb_object_keys(f.tags) AS added(key)
+WHERE NOT b.tags ? added.key AND added.key !~ '^name:[a-z]+(-Latn)?:x-translit$';
 ```
 
-The first: every value is still there, except `name:sr`, the one key the tool may replace. The second: every Cyrillic `name:sr` that was replaced is kept in `name:sr-Cyrl`. Drop the snapshot afterwards with `DROP TABLE tags_before;`.
+The first: every value is still there. The second: every key added is a `:x-translit` key. Drop the snapshot afterwards with `DROP TABLE tags_before;`.
 
+- To use the names outside the database, run `osm-transliterator export` after a run has finished with exit 0. The export only reads the database.
 - After a run, `osm_transliterator_checkpoint` still exists. Check `SELECT count(*) FROM osm_transliterator_checkpoint;`, which is `0` after a clean finish; don't test whether the table exists.
 - In zsh, write out every flag; don't store several flags in one variable.
 - To read Nominatim JSON with `grep`, allow a space after the colon (`'"key": *"[^"]*"'`), or use `jq`.
@@ -425,14 +483,14 @@ The first: every value is still there, except `name:sr`, the one key the tool ma
 Integration tests need:
 
 - a local PostgreSQL with PostGIS that the current OS user reaches without a password, as a superuser (the tests create their own temporary databases, enable PostGIS in them, and drop them);
-- `osm2pgsql` on `PATH`;
+- `osm2pgsql` and `osmium` on `PATH`;
 - `NOMINATIM_URL` pointing at a Nominatim built from a Quebec extract (the tests use Quebec places). Without it, two test files fail with `Set NOMINATIM_URL to the Task 10 Nominatim instance`.
 
 Layout:
 
 - `src/core/`: the pure algorithm.
-- `src/adapter/`: PostgreSQL, Nominatim, the worker pool.
-- `src/main.ts`, `src/cli.ts`: the CLI.
+- `src/adapter/`: PostgreSQL, Nominatim, the worker pool, osmium and the OPL and PBF formats.
+- `src/main.ts`, `src/cli.ts`, `src/cli-common.ts`: the CLI; `src/export.ts`: its export command.
 - `import/features.lua`: the osm2pgsql config.
 - `test/`: fixtures and the test schema (`test/setup.sql`).
 - `docs/spec/`: the specification.

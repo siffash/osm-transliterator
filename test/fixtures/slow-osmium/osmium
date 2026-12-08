@@ -1,0 +1,5 @@
+#!/bin/sh
+"$OSMIUM_REAL" "$@" || exit $?
+case " $* " in
+  *" -f opl "*) exec sleep 60 ;;
+esac

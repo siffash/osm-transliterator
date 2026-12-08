@@ -35,7 +35,6 @@ const ALL_FLAGS = [
   "--nominatim-url",
   "--include-poi",
   "--target-langs",
-  "--prefixed",
   "--batch-size",
   "--concurrency",
   "--help",
@@ -183,7 +182,6 @@ describe("other flags", () => {
     expect(
       optionsOf(
         "--include-poi",
-        "--prefixed",
         "--target-langs",
         "sr",
         "--batch-size",
@@ -195,17 +193,20 @@ describe("other flags", () => {
       dbUrl: "postgres://localhost/osm",
       nominatimUrl: "http://localhost:8080",
       includePoi: true,
-      prefixed: true,
       targetLangs: ["sr"],
       batchSize: 20,
       concurrency: 3,
     });
   });
 
-  it("defaults --include-poi and --prefixed to off", () => {
-    const options = optionsOf();
-    expect(options.includePoi).toBe(false);
-    expect(options.prefixed).toBe(false);
+  it("defaults --include-poi to off", () => {
+    expect(optionsOf().includePoi).toBe(false);
+  });
+
+  it("no longer knows --prefixed: marker keys are always written", () => {
+    expect(parseError([...REQUIRED, "--prefixed"])).toMatch(/--prefixed/);
+    expect(USAGE).not.toContain("--prefixed");
+    expect(USAGE).toContain("name:<lang>:x-translit");
   });
 });
 
@@ -293,9 +294,9 @@ describe("startup errors", () => {
       "--include-poi is given more than once",
     ],
     [
-      "a repeated --prefixed",
-      ["--prefixed", ...REQUIRED, "--prefixed"],
-      "--prefixed is given more than once",
+      "a repeated --target-langs",
+      ["--target-langs", "fr", ...REQUIRED, "--target-langs", "de"],
+      "--target-langs is given more than once",
     ],
   ];
 
@@ -342,7 +343,7 @@ describe("--help", () => {
     ["--concurrency -1", ["--concurrency", "-1", "--help"]],
     ["an unsupported language", ["--help", "--target-langs", "xx"]],
     ["a stray positional argument", ["extra", "--help"]],
-    ["a repeated flag", ["--prefixed", "--prefixed", "--help"]],
+    ["a repeated flag", ["--include-poi", "--include-poi", "--help"]],
     ["a repeated --help", ["--help", "--help"]],
     ["the required flags", [...REQUIRED, "--help"]],
   ])("works next to %s, without the required flags", async (_, args) => {

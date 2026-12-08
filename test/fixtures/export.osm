@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<osm version="0.6" generator="hand-written">
+  <bounds minlat="45.4" minlon="-73.8" maxlat="45.7" maxlon="-73.4"/>
+  <node id="1" version="2" timestamp="2026-12-01T10:00:00Z" lat="45.5" lon="-73.6">
+    <tag k="place" v="town"/>
+    <tag k="name" v="Saint-Jérôme, Québec"/>
+  </node>
+  <node id="2" version="1" timestamp="2026-12-04T21:19:52Z" lat="45.51" lon="-73.61"/>
+  <node id="3" version="1" timestamp="2020-01-01T00:00:00Z" lat="45.52" lon="-73.6">
+    <tag k="amenity" v="cafe"/>
+    <tag k="name" v="Café = 100% @ home"/>
+  </node>
+  <node id="4" version="1" timestamp="2020-01-01T00:00:00Z" lat="45.53" lon="-73.6"/>
+  <node id="5" version="1" timestamp="2020-01-01T00:00:00Z" lat="45.54" lon="-73.6">
+    <tag k="natural" v="peak"/>
+    <tag k="name" v="Mont Royal"/>
+    <tag k="name:en:x-translit" v="Mount Royal"/>
+  </node>
+  <way id="10" version="3" timestamp="2025-05-05T05:05:05Z">
+    <nd ref="2"/>
+    <nd ref="4"/>
+    <tag k="highway" v="residential"/>
+    <tag k="name" v="Улица"/>
+    <tag k="name:sr" v="Улица"/>
+  </way>
+  <relation id="20" version="1" timestamp="2024-01-01T00:00:00Z">
+    <member type="way" ref="10" role="outer"/>
+    <tag k="type" v="multipolygon"/>
+    <tag k="natural" v="water"/>
+    <tag k="name" v="北京湖"/>
+    <tag k="name:zh" v="北京湖"/>
+  </relation>
+</osm>

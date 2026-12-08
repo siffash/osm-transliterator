@@ -46,7 +46,7 @@ const fill = (
   fromLanguage: string,
   toLanguage: string,
   text: string,
-  key = `name:${toLanguage}`,
+  key = toLanguage === "sr" ? "name:sr-Latn:x-translit" : `name:${toLanguage}:x-translit`,
   osmType: OsmType = "N",
 ): Fill => ({ osmType, osmId, fromLanguage, toLanguage, text, key });
 
@@ -54,10 +54,9 @@ const direct = (
   osmId: number,
   key: string,
   value: string,
-  guarded: boolean,
-  countsFor: string | null,
+  countsFor: string,
   osmType: OsmType = "N",
-): DirectWrite => ({ osmType, osmId, key, value, guarded, countsFor });
+): DirectWrite => ({ osmType, osmId, key, value, countsFor });
 
 const plan = (fills: Fill[] = [], directWrites: DirectWrite[] = []): FeaturePlan => ({
   fills,
@@ -65,9 +64,9 @@ const plan = (fills: Fill[] = [], directWrites: DirectWrite[] = []): FeaturePlan
   noPrimarySource: false,
 });
 
-const serbianPair = (osmId: number): DirectWrite[] => [
-  direct(osmId, "name:sr-Cyrl", "Грачац", true, null),
-  direct(osmId, "name:sr", "Gračac", false, "sr"),
+const hrMixedWrites = (osmId: number): DirectWrite[] => [
+  direct(osmId, "name:hr:x-translit", "Gračac", "hr"),
+  direct(osmId, "name:sr-Latn:x-translit", "Gračac", "sr"),
 ];
 
 const tag = (text: string, { to }: TransliterateOptions) => `${text}@${to}`;
@@ -139,7 +138,7 @@ const setup = ({
   };
 };
 
-const keysOf = (writes: WriteBatch[]) => writes.map(({ key, guarded }) => ({ key, guarded }));
+const keysOf = (writes: WriteBatch[]) => writes.map(({ key }) => key);
 
 const idsOf = (batch: WriteBatch) => batch.entries.map(entry => entry.osmId);
 
@@ -173,7 +172,7 @@ describe("createTransliterationEngine", () => {
     await engine.addFeature(plan([fill(1, "ru", "pl", "Москва")]));
     await engine.flushAll();
     expect(writes).toHaveLength(1);
-    expect(writes[0].key).toBe("name:pl");
+    expect(writes[0].key).toBe("name:pl:x-translit");
     expect(writes[0].entries[0].value).not.toBe("Москва");
     expect(engine.getTotals()).toEqual({ pl: 1 });
   });
@@ -186,14 +185,11 @@ describe("createTransliterationEngine", () => {
     expect(t.write).not.toHaveBeenCalled();
     await t.engine.addFeature({
       fills: [fill(1, "hr", "ru", "Zagreb")],
-      directWrites: [direct(1, "name:hr", "Zagreb", true, "hr")],
+      directWrites: [direct(1, "name:hr:x-translit", "Zagreb", "hr")],
       noPrimarySource: true,
     });
     await t.engine.flushAll();
-    expect(keysOf(t.writes)).toEqual([
-      { key: "name:ru", guarded: true },
-      { key: "name:hr", guarded: true },
-    ]);
+    expect(keysOf(t.writes)).toEqual(["name:ru:x-translit", "name:hr:x-translit"]);
   });
 });
 
@@ -211,9 +207,9 @@ describe("buckets", () => {
       { texts: ["Kraków"], options: { from: "pl", to: "ru", spelling: "established" } },
     ]);
     expect(t.writes.map(batch => [batch.key, idsOf(batch)])).toEqual([
-      ["name:ru", [1, 2]],
-      ["name:de", [1, 3]],
-      ["name:ru", [2]],
+      ["name:ru:x-translit", [1, 2]],
+      ["name:de:x-translit", [1, 3]],
+      ["name:ru:x-translit", [2]],
     ]);
     await t.engine.flushAll();
     expect(t.transliterate).toHaveBeenCalledTimes(3);
@@ -230,8 +226,7 @@ describe("buckets", () => {
     ]);
     expect(t.writes).toEqual([
       {
-        key: "name:ru",
-        guarded: true,
+        key: "name:ru:x-translit",
         entries: [
           { osmType: "N", osmId: 1, value: "Zagreb@ru" },
           { osmType: "N", osmId: 2, value: "Split@ru" },
@@ -264,23 +259,24 @@ describe("buckets", () => {
     await t.engine.addFeature(
       plan(
         [fill(1, "hr", "ru", "Zagreb"), fill(1, "hr", "de", "Zagreb")],
-        [direct(1, "name:hr", "Zagreb", true, "hr")],
+        [direct(1, "name:hr:x-translit", "Zagreb", "hr")],
       ),
     );
-    await t.engine.addFeature(plan([fill(2, "pl", "ru", "Kraków")], serbianPair(2)));
+    await t.engine.addFeature(
+      plan([fill(2, "pl", "ru", "Kraków")], [direct(2, "name:sr-Latn:x-translit", "Kraków", "sr")]),
+    );
     await t.engine.flushAll();
     expect(keysOf(t.writes)).toEqual([
-      { key: "name:ru", guarded: true },
-      { key: "name:de", guarded: true },
-      { key: "name:ru", guarded: true },
-      { key: "name:hr", guarded: true },
-      { key: "name:sr-Cyrl", guarded: true },
-      { key: "name:sr", guarded: false },
+      "name:ru:x-translit",
+      "name:de:x-translit",
+      "name:ru:x-translit",
+      "name:hr:x-translit",
+      "name:sr-Latn:x-translit",
     ]);
-    expect(t.completed).toHaveLength(6);
+    expect(t.completed).toHaveLength(5);
     await t.engine.flushAll();
     expect(t.transliterate).toHaveBeenCalledTimes(3);
-    expect(t.write).toHaveBeenCalledTimes(6);
+    expect(t.write).toHaveBeenCalledTimes(5);
   });
 
   it("calls transliterate once per bucket for the whole batch and pairs results with targets by index", async () => {
@@ -317,7 +313,7 @@ describe("buckets", () => {
   it("stores bucket targets as { osmType, osmId } only, and writes entries without a language", async () => {
     expectTypeOf<BucketTarget>().toEqualTypeOf<{ osmType: OsmType; osmId: number }>();
     const t = setup();
-    await t.engine.addFeature(plan([fill(1, "hr", "ru", "Zagreb", "name:ru", "W")]));
+    await t.engine.addFeature(plan([fill(1, "hr", "ru", "Zagreb", "name:ru:x-translit", "W")]));
     await t.engine.flushAll();
     expect(t.writes[0].entries).toEqual([{ osmType: "W", osmId: 1, value: "Zagreb@ru" }]);
     expect(Object.keys(t.writes[0].entries[0]).sort()).toEqual(["osmId", "osmType", "value"]);
@@ -335,18 +331,17 @@ describe("buckets", () => {
     ]);
   });
 
-  it("puts a step-4 sr fill into the ordinary (from, 'sr') bucket and writes it guarded", async () => {
+  it("puts a step-4 sr fill into the ordinary (from, 'sr') bucket", async () => {
     const t = setup();
-    await t.engine.addFeature(plan([fill(1, "hr", "sr", "Zagreb", "name:sr")]));
-    await t.engine.addFeature(plan([fill(2, "hr", "sr", "Split", "name:sr")]));
+    await t.engine.addFeature(plan([fill(1, "hr", "sr", "Zagreb", "name:sr-Latn:x-translit")]));
+    await t.engine.addFeature(plan([fill(2, "hr", "sr", "Split", "name:sr-Latn:x-translit")]));
     await t.engine.flushAll();
     expect(t.calls).toEqual([
       { texts: ["Zagreb", "Split"], options: { from: "hr", to: "sr", spelling: "established" } },
     ]);
     expect(t.writes).toEqual([
       {
-        key: "name:sr",
-        guarded: true,
+        key: "name:sr-Latn:x-translit",
         entries: [
           { osmType: "N", osmId: 1, value: "Zagreb@sr" },
           { osmType: "N", osmId: 2, value: "Split@sr" },
@@ -389,7 +384,7 @@ describe("validation at hand-in", () => {
   it("does not check direct writes", async () => {
     const t = setup();
     validateSpy.mockClear();
-    await t.engine.addFeature(plan([], [direct(1, "name:en", "Москва", true, "en")]));
+    await t.engine.addFeature(plan([], [direct(1, "name:en:x-translit", "Москва", "en")]));
     await t.engine.flushAll();
     expect(validateSpy).not.toHaveBeenCalled();
     expect(t.writes).toHaveLength(1);
@@ -410,8 +405,7 @@ describe("result checks", () => {
     await t.engine.flushAll();
     expect(t.writes).toEqual([
       {
-        key: "name:ru",
-        guarded: true,
+        key: "name:ru:x-translit",
         entries: [
           { osmType: "N", osmId: 1, value: "Zagreb@ru" },
           { osmType: "N", osmId: 4, value: "Osijek@ru" },
@@ -450,7 +444,7 @@ describe("result checks", () => {
     await t.engine.addFeature(plan([fill(1, "hr", "ru", "Zagreb"), fill(1, "hr", "de", "Zagreb")]));
     await t.engine.addFeature(plan([fill(2, "hr", "ru", "Split")]));
     await t.engine.flushAll();
-    expect(keysOf(t.writes)).toEqual([{ key: "name:de", guarded: true }]);
+    expect(keysOf(t.writes)).toEqual(["name:de:x-translit"]);
     expect(t.engine.getSkipCounts().emptyResult).toBe(2);
     expect(t.engine.getTotals()).toEqual({ de: 1 });
   });
@@ -510,8 +504,7 @@ describe("result checks", () => {
       ]);
       expect(t.writes).toEqual([
         {
-          key: "name:ru",
-          guarded: true,
+          key: "name:ru:x-translit",
           entries: [
             { osmType: "N", osmId: 1, value: "one:Zagreb" },
             { osmType: "N", osmId: 2, value: "one:Split" },
@@ -558,7 +551,9 @@ describe("result checks", () => {
       });
       const names = ["Zagreb", "Split", "Rijeka", "Osijek", "Zadar"];
       for (const [index, name] of names.entries()) {
-        await t.engine.addFeature(plan([fill(index + 1, "hr", "ru", name, "name:ru", "W")]));
+        await t.engine.addFeature(
+          plan([fill(index + 1, "hr", "ru", name, "name:ru:x-translit", "W")]),
+        );
       }
       await expect(t.engine.flushAll()).resolves.toBeUndefined();
       expect(t.calls.map(call => call.texts)).toEqual([names, ...names.map(name => [name])]);
@@ -637,7 +632,7 @@ describe("result checks", () => {
       );
     }
     await expect(t.engine.flushAll()).resolves.toBeUndefined();
-    expect(keysOf(t.writes)).toEqual([{ key: "name:de", guarded: true }]);
+    expect(keysOf(t.writes)).toEqual(["name:de:x-translit"]);
     expect(t.writes[0].entries).toHaveLength(12);
     expect(t.engine.getSkipCounts()).toMatchObject({
       transliterationError: 12,
@@ -683,7 +678,7 @@ describe("TransliteratorUnavailableError", () => {
     await t.engine.addFeature(plan([fill(2, "hr", "ru", "Split")]));
     await expect(t.engine.flushAll()).rejects.toBe(unavailable);
     expect(t.calls.filter(call => call.options.to === "ru")).toHaveLength(1);
-    expect(t.writes.filter(batch => batch.key === "name:ru")).toEqual([]);
+    expect(t.writes.filter(batch => batch.key === "name:ru:x-translit")).toEqual([]);
     expect(t.engine.getSkipCounts()).toEqual({
       validation: 0,
       emptyResult: 0,
@@ -715,99 +710,78 @@ describe("TransliteratorUnavailableError", () => {
 describe("direct-write queue", () => {
   it("flushes Serbian values and copy-backs at the batch size without transliterating", async () => {
     const t = setup({ batchSize: 4 });
-    await t.engine.addFeature(plan([], serbianPair(1)));
-    await t.engine.addFeature(plan([], [direct(2, "name:hr", "Zagreb", true, "hr")]));
+    await t.engine.addFeature(plan([], hrMixedWrites(1)));
+    await t.engine.addFeature(plan([], [direct(2, "name:hr:x-translit", "Zagreb", "hr")]));
     expect(t.write).not.toHaveBeenCalled();
-    await t.engine.addFeature(plan([], [direct(3, "name:en", "Lakeview", true, "en")]));
+    await t.engine.addFeature(plan([], [direct(3, "name:en:x-translit", "Lakeview", "en")]));
     expect(keysOf(t.writes)).toEqual([
-      { key: "name:sr-Cyrl", guarded: true },
-      { key: "name:hr", guarded: true },
-      { key: "name:en", guarded: true },
-      { key: "name:sr", guarded: false },
+      "name:hr:x-translit",
+      "name:sr-Latn:x-translit",
+      "name:en:x-translit",
     ]);
     expect(t.writes.map(batch => batch.entries)).toEqual([
-      [{ osmType: "N", osmId: 1, value: "Грачац" }],
-      [{ osmType: "N", osmId: 2, value: "Zagreb" }],
-      [{ osmType: "N", osmId: 3, value: "Lakeview" }],
+      [
+        { osmType: "N", osmId: 1, value: "Gračac" },
+        { osmType: "N", osmId: 2, value: "Zagreb" },
+      ],
       [{ osmType: "N", osmId: 1, value: "Gračac" }],
+      [{ osmType: "N", osmId: 3, value: "Lakeview" }],
     ]);
     expect(t.transliterate).not.toHaveBeenCalled();
     await t.engine.flushAll();
-    expect(t.write).toHaveBeenCalledTimes(4);
+    expect(t.write).toHaveBeenCalledTimes(3);
   });
 
-  it("passes each entry's own guard flag through; planned direct writes are unguarded only for name:sr", async () => {
+  it("writes every planned direct write of the fixtures under its own key", async () => {
     let planned = 0;
     for (const name of FIXTURE_NAMES) {
-      for (const prefixed of [false, true]) {
-        const { feature, location } = loadFixture(name);
-        const region = findChainDefaultLanguage(location.chain);
-        const source = resolveSourceLanguage(feature, region, location.countryCode);
-        const { directWrites } = analyzeGaps(feature, source, region, { prefixed });
-        planned += directWrites.length;
-        const t = setup();
-        await t.engine.addFeature(plan([], directWrites));
-        await t.engine.flushAll();
-        for (const entry of directWrites) {
-          expect(typeof entry.guarded).toBe("boolean");
-          expect(entry.guarded).toBe(entry.key !== "name:sr");
-          const batch = t.writes.find(
-            b => b.key === entry.key && b.entries.some(e => e.osmId === entry.osmId),
-          );
-          expect(batch?.guarded).toBe(entry.guarded);
-        }
-        expect(t.writes.filter(batch => !batch.guarded).map(batch => batch.key)).toEqual(
-          directWrites.filter(entry => !entry.guarded).map(entry => entry.key),
-        );
+      const { feature, location } = loadFixture(name);
+      const region = findChainDefaultLanguage(location.chain);
+      const source = resolveSourceLanguage(feature, region, location.countryCode);
+      const { directWrites } = analyzeGaps(feature, source, region, {});
+      planned += directWrites.length;
+      const t = setup();
+      await t.engine.addFeature(plan([], directWrites));
+      await t.engine.flushAll();
+      expect(keysOf(t.writes)).toEqual([...new Set(directWrites.map(entry => entry.key))]);
+      for (const entry of directWrites) {
+        expect(entry.key).toMatch(/^name:[a-z]+(-Latn)?:x-translit$/);
+        const batch = t.writes.find(b => b.key === entry.key);
+        expect(batch?.entries).toContainEqual({
+          osmType: entry.osmType,
+          osmId: entry.osmId,
+          value: entry.value,
+        });
       }
     }
     expect(planned).toBeGreaterThan(0);
   });
 
-  it("writes fixture hr-mixed's three direct writes as three statements, one key each", async () => {
+  it("writes fixture hr-mixed's two direct writes as two statements, one key each", async () => {
     const t = setup();
-    await t.engine.addFeature(
-      plan(
-        [],
-        [
-          direct(-3, "name:hr", "Gračac", true, "hr"),
-          direct(-3, "name:sr-Cyrl", "Грачац", true, null),
-          direct(-3, "name:sr", "Gračac", false, "sr"),
-        ],
-      ),
-    );
+    await t.engine.addFeature(plan([], hrMixedWrites(-3)));
     await t.engine.flushAll();
     expect(t.writes).toEqual([
-      { key: "name:hr", guarded: true, entries: [{ osmType: "N", osmId: -3, value: "Gračac" }] },
-      {
-        key: "name:sr-Cyrl",
-        guarded: true,
-        entries: [{ osmType: "N", osmId: -3, value: "Грачац" }],
-      },
-      { key: "name:sr", guarded: false, entries: [{ osmType: "N", osmId: -3, value: "Gračac" }] },
+      { key: "name:hr:x-translit", entries: [{ osmType: "N", osmId: -3, value: "Gračac" }] },
+      { key: "name:sr-Latn:x-translit", entries: [{ osmType: "N", osmId: -3, value: "Gračac" }] },
     ]);
-    for (const batch of t.writes) {
-      const ids = batch.entries.map(entry => `${entry.osmType}${entry.osmId}`);
-      expect(new Set(ids).size).toBe(ids.length);
-    }
   });
 
-  it("writes one key with two flags as two statements, the unguarded one last", async () => {
-    const t = setup({ rows: batch => (batch.guarded ? 5 : 7) });
-    await t.engine.addFeature(plan([], [direct(1, "name:sr", "Beograd", true, "sr")]));
-    await t.engine.addFeature(plan([], serbianPair(2)));
+  it("writes one key as one statement, whichever features it comes from", async () => {
+    const t = setup({ rows: () => 5 });
+    await t.engine.addFeature(plan([], [direct(1, "name:sr-Latn:x-translit", "Beograd", "sr")]));
+    await t.engine.addFeature(plan([], hrMixedWrites(2)));
     await t.engine.flushAll();
-    expect(t.writes.map(batch => ({ ...batch, ids: idsOf(batch), entries: undefined }))).toEqual([
-      { key: "name:sr", guarded: true, ids: [1], entries: undefined },
-      { key: "name:sr-Cyrl", guarded: true, ids: [2], entries: undefined },
-      { key: "name:sr", guarded: false, ids: [2], entries: undefined },
+    expect(t.writes.map(batch => ({ key: batch.key, ids: idsOf(batch) }))).toEqual([
+      { key: "name:sr-Latn:x-translit", ids: [1, 2] },
+      { key: "name:hr:x-translit", ids: [2] },
     ]);
-    expect(t.engine.getTotals()).toEqual({ sr: 12 });
+    expect(t.engine.getTotals()).toEqual({ sr: 5, hr: 5 });
   });
 });
 
 describe("write order", () => {
-  it("sends buckets first, then guarded groups, then the unguarded group last", async () => {
+  it("sends buckets first, then the direct writes in the order their keys first came", async () => {
     const t = setup({
       transliterate: async (texts, options) => {
         await delay(options.to === "ru" ? 20 : 1);
@@ -818,33 +792,25 @@ describe("write order", () => {
       plan(
         [fill(1, "hr", "ru", "Zagreb"), fill(1, "hr", "de", "Zagreb")],
         [
-          direct(1, "name:sr", "Gračac", false, "sr"),
-          direct(1, "name:sr-Cyrl", "Грачац", true, null),
-          direct(1, "name:hr", "Zagreb", true, "hr"),
+          direct(1, "name:sr-Latn:x-translit", "Zagreb", "sr"),
+          direct(1, "name:hr:x-translit", "Zagreb", "hr"),
         ],
       ),
     );
     await t.engine.flushAll();
     expect(keysOf(t.writes)).toEqual([
-      { key: "name:ru", guarded: true },
-      { key: "name:de", guarded: true },
-      { key: "name:sr-Cyrl", guarded: true },
-      { key: "name:hr", guarded: true },
-      { key: "name:sr", guarded: false },
+      "name:ru:x-translit",
+      "name:de:x-translit",
+      "name:sr-Latn:x-translit",
+      "name:hr:x-translit",
     ]);
-    const lastGuarded = t.writes.map(batch => batch.guarded).lastIndexOf(true);
-    const firstUnguarded = t.writes.findIndex(batch => !batch.guarded);
-    expect(lastGuarded).toBeLessThan(firstUnguarded);
   });
 
   it("writes buckets that fill on the same feature in the order they were first filled", async () => {
     const t = setup({ batchSize: 2 });
     await t.engine.addFeature(plan([fill(1, "hr", "de", "Zagreb"), fill(1, "hr", "ru", "Zagreb")]));
     await t.engine.addFeature(plan([fill(2, "hr", "ru", "Split"), fill(2, "hr", "de", "Split")]));
-    expect(keysOf(t.writes)).toEqual([
-      { key: "name:de", guarded: true },
-      { key: "name:ru", guarded: true },
-    ]);
+    expect(keysOf(t.writes)).toEqual(["name:de:x-translit", "name:ru:x-translit"]);
   });
 
   it("starts the transliterate calls of one flush without waiting for each other", async () => {
@@ -859,28 +825,21 @@ describe("write order", () => {
     expect(t.events).toEqual(["start Zagreb", "start Rijeka", "end Zagreb", "end Rijeka"]);
   });
 
-  it("rejects when the unguarded write fails, after the backup has completed", async () => {
-    const t = setup({ failWrite: batch => !batch.guarded });
-    await t.engine.addFeature(plan([], serbianPair(1)));
-    await expect(t.engine.flushAll()).rejects.toThrow("name:sr: write failed");
-    expect(keysOf(t.completed)).toEqual([{ key: "name:sr-Cyrl", guarded: true }]);
+  it("stops at the first failed write and makes no later one", async () => {
+    const t = setup({ failWrite: batch => batch.key === "name:hr:x-translit" });
+    await t.engine.addFeature(plan([], hrMixedWrites(1)));
+    await expect(t.engine.flushAll()).rejects.toThrow("name:hr:x-translit: write failed");
+    expect(keysOf(t.writes)).toEqual(["name:hr:x-translit"]);
+    expect(t.completed).toEqual([]);
   });
 
-  it("never makes the unguarded write when the backup fails", async () => {
-    const t = setup({ failWrite: batch => batch.key === "name:sr-Cyrl" });
-    await t.engine.addFeature(plan([], serbianPair(1)));
-    await expect(t.engine.flushAll()).rejects.toThrow("name:sr-Cyrl: write failed");
-    expect(keysOf(t.writes)).toEqual([{ key: "name:sr-Cyrl", guarded: true }]);
-  });
-
-  it("never splits a feature's backup and overwrite across flushes, even with batch size 1", async () => {
+  it("never splits a feature's direct writes across flushes, even with batch size 1", async () => {
     const t = setup({ batchSize: 1 });
-    const [backup, overwrite] = serbianPair(1);
-    await t.engine.addFeature(plan([fill(1, "hr", "ru", "Zagreb")], [overwrite, backup]));
+    await t.engine.addFeature(plan([fill(1, "hr", "ru", "Zagreb")], hrMixedWrites(1)));
     expect(keysOf(t.writes)).toEqual([
-      { key: "name:ru", guarded: true },
-      { key: "name:sr-Cyrl", guarded: true },
-      { key: "name:sr", guarded: false },
+      "name:ru:x-translit",
+      "name:hr:x-translit",
+      "name:sr-Latn:x-translit",
     ]);
     await t.engine.flushAll();
     expect(t.write).toHaveBeenCalledTimes(3);
@@ -901,11 +860,11 @@ describe("write order", () => {
           fill(1, "hr", "de", "Zagreb"),
           fill(1, "hr", "fr", "Zagreb"),
         ],
-        [direct(1, "name:hr", "Zagreb", true, "hr"), ...serbianPair(1)],
+        [direct(1, "name:en:x-translit", "Zagreb", "en"), ...hrMixedWrites(1)],
       ),
     );
     await t.engine.addFeature(
-      plan([fill(2, "pl", "ru", "Kraków")], [direct(2, "name:pl", "Kraków", true, "pl")]),
+      plan([fill(2, "pl", "ru", "Kraków")], [direct(2, "name:pl:x-translit", "Kraków", "pl")]),
     );
     await t.engine.flushAll();
     expect(t.write).toHaveBeenCalledTimes(8);
@@ -916,31 +875,26 @@ describe("write order", () => {
 describe("totals", () => {
   it("credits each statement's row count to its language", async () => {
     const counts: Record<string, number> = {
-      "name:ru": 3,
+      "name:ru:x-translit": 3,
       "name:de:x-translit": 8,
-      "name:hr": 2,
-      "name:en": 4,
-      "name:sr": 5,
-      "name:sr-Latn:x-translit": 6,
-      "name:sr-Cyrl": 7,
+      "name:hr:x-translit": 2,
+      "name:en:x-translit": 4,
+      "name:sr-Latn:x-translit": 5,
     };
     const t = setup({ rows: batch => counts[batch.key] });
     await t.engine.addFeature(
-      plan(
-        [fill(1, "hr", "ru", "Zagreb"), fill(1, "hr", "de", "Zagreb", "name:de:x-translit")],
-        [direct(1, "name:hr", "Zagreb", true, "hr"), ...serbianPair(1)],
-      ),
+      plan([fill(1, "hr", "ru", "Zagreb"), fill(1, "hr", "de", "Zagreb")], hrMixedWrites(1)),
     );
     await t.engine.addFeature(
       plan(
         [],
         [
-          direct(2, "name:en", "Lakeview", true, "en"),
-          direct(2, "name:sr-Latn:x-translit", "Beograd", true, "sr"),
+          direct(2, "name:en:x-translit", "Lakeview", "en"),
+          direct(2, "name:sr-Latn:x-translit", "Beograd", "sr"),
         ],
       ),
     );
     await t.engine.flushAll();
-    expect(t.engine.getTotals()).toEqual({ ru: 3, de: 8, hr: 2, en: 4, sr: 11 });
+    expect(t.engine.getTotals()).toEqual({ ru: 3, de: 8, hr: 2, en: 4, sr: 5 });
   });
 });

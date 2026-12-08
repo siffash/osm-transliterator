@@ -7,6 +7,8 @@ import type { WriteBatch } from "../core/transliteration-engine";
 import {
   buildPageQuery,
   createPostgresAdapter,
+  EXPORT_APPLICATION,
+  type ExportSnapshot,
   type FeatureRow,
   GUARDED_COMMIT_SQL,
   HOLD_FEATURES_SQL,
@@ -860,6 +862,169 @@ describe("adapter/postgres lockRun", () => {
   });
 });
 
+describe("adapter/postgres export", () => {
+  let db: TestDatabase;
+  const extraAdapters: PostgresAdapter[] = [];
+
+  const otherAdapter = (): PostgresAdapter => {
+    const adapter = createPostgresAdapter({ dbUrl: db.url });
+    extraAdapters.push(adapter);
+    return adapter;
+  };
+
+  const readAll = async (snapshot: ExportSnapshot): Promise<string[]> => {
+    const ids: string[] = [];
+    for await (const feature of snapshot.readNamedFeatures()) {
+      ids.push(`${feature.osmType}${feature.osmId} ${JSON.stringify(feature.tags)}`);
+    }
+    return ids;
+  };
+
+  beforeAll(async () => {
+    db = await createTestDatabase("export");
+  }, 60_000);
+
+  beforeEach(async () => {
+    await db.client.query("TRUNCATE features");
+    await db.client.query("DROP TABLE IF EXISTS osm_transliterator_checkpoint");
+    await insertRows(db.client, [
+      { osmType: "W", osmId: 7, tags: { highway: "primary", "name:fr": "Rue" }, wkt: null },
+      { osmType: "R", osmId: 3, tags: { "name:en:x-translit": "Lake" }, wkt: null },
+      { osmType: "N", osmId: 20, tags: { place: "town", "name:de": "Stadt" }, wkt: null },
+      { osmType: "N", osmId: 3, tags: { place: "town", "name:ru": "Город" }, wkt: null },
+      { osmType: "N", osmId: 5, tags: { place: "town", name: "Only name" }, wkt: null },
+      { osmType: "W", osmId: 2, tags: { highway: "primary" }, wkt: null },
+    ]);
+  });
+
+  afterAll(async () => {
+    for (const adapter of extraAdapters) await adapter.close().catch(() => undefined);
+  });
+
+  it("reads the features with a name:* key, nodes, then ways, then relations, each by ID", async () => {
+    const snapshot = await db.adapter.openExportSnapshot();
+    try {
+      expect(await readAll(snapshot)).toEqual([
+        'N3 {"place":"town","name:ru":"Город"}',
+        'N20 {"place":"town","name:de":"Stadt"}',
+        'W7 {"highway":"primary","name:fr":"Rue"}',
+        'R3 {"name:en:x-translit":"Lake"}',
+      ]);
+      expect(snapshot.importInfo).toMatchObject({
+        hasOsm2pgsqlProperties: true,
+        dataDate: "2026-12-04T21:19:52Z",
+      });
+      expect(snapshot.importInfo.featuresTable).toEqual(expect.any(Number));
+      expect(snapshot.checkpoint).toBeUndefined();
+    } finally {
+      await snapshot.close();
+    }
+  });
+
+  it("reads more than one page of rows", async () => {
+    for (let id = 100; id < 2600; id++) {
+      await db.client.query(
+        `INSERT INTO features (osm_type, osm_id, tags) VALUES ('N', $1, '{"name:fr": "x"}')`,
+        [id],
+      );
+    }
+    const snapshot = await db.adapter.openExportSnapshot();
+    try {
+      const ids = (await readAll(snapshot)).map(line => line.split(" ")[0]);
+      expect(ids).toHaveLength(2504);
+      expect(ids.slice(0, 3)).toEqual(["N3", "N20", "N100"]);
+      expect(ids.slice(-3)).toEqual(["N2599", "W7", "R3"]);
+    } finally {
+      await snapshot.close();
+    }
+  });
+
+  it("sees the table as it was when the snapshot was opened", async () => {
+    const snapshot = await db.adapter.openExportSnapshot();
+    try {
+      await db.client.query(
+        `INSERT INTO features (osm_type, osm_id, tags) VALUES ('N', 4, '{"name:fr": "Later"}')`,
+      );
+      await db.client.query(`UPDATE features SET tags = tags || '{"name:it": "x"}'`);
+      expect(await readAll(snapshot)).toEqual([
+        'N3 {"place":"town","name:ru":"Город"}',
+        'N20 {"place":"town","name:de":"Stadt"}',
+        'W7 {"highway":"primary","name:fr":"Rue"}',
+        'R3 {"name:en:x-translit":"Lake"}',
+      ]);
+    } finally {
+      await snapshot.close();
+    }
+  });
+
+  it("reports a saved checkpoint, and none for an empty or missing table", async () => {
+    const without = await db.adapter.openExportSnapshot();
+    expect(without.checkpoint).toBeUndefined();
+    await without.close();
+    await db.adapter.createCheckpointTable();
+    const empty = await db.adapter.openExportSnapshot();
+    expect(empty.checkpoint).toBeUndefined();
+    await empty.close();
+    await db.adapter.saveCheckpoint(
+      { osmType: "W", osmId: 7 },
+      { includePoi: false, targetLangs: null },
+      {},
+      {},
+    );
+    const saved = await db.adapter.openExportSnapshot();
+    expect(saved.checkpoint).toEqual({ osmType: "W", osmId: 7 });
+    await saved.close();
+  });
+
+  it("reads in a read-only transaction on a connection named for the export", async () => {
+    const snapshot = await db.adapter.openExportSnapshot();
+    try {
+      const { rows } = await db.client.query<{ state: string }>(
+        `SELECT state FROM pg_stat_activity
+          WHERE application_name = $1 AND datname = current_database()`,
+        [EXPORT_APPLICATION],
+      );
+      expect(rows).toEqual([{ state: "idle in transaction" }]);
+    } finally {
+      await snapshot.close();
+    }
+    const { rows } = await db.client.query(
+      `SELECT 1 FROM pg_stat_activity WHERE application_name = $1 AND datname = current_database()`,
+      [EXPORT_APPLICATION],
+    );
+    expect(rows).toEqual([]);
+  });
+
+  it("lets exports share the lock, and keeps a run out while any export holds it", async () => {
+    const first = await db.adapter.lockExport();
+    const second = await otherAdapter().lockExport();
+    expect([first.acquired, second.acquired]).toEqual([true, true]);
+    const run = await otherAdapter().lockRun();
+    expect(run.acquired).toBe(false);
+    if (first.acquired) await first.release();
+    expect((await otherAdapter().lockRun()).acquired).toBe(false);
+    if (second.acquired) await second.release();
+    const free = await otherAdapter().lockRun();
+    expect(free.acquired).toBe(true);
+    const blocked = await db.adapter.lockExport();
+    const { rows } = await db.client.query<{ pid: number }>(
+      `SELECT pid FROM pg_locks
+        WHERE locktype = 'advisory' AND granted AND database = ${THIS_DATABASE}`,
+    );
+    expect(blocked).toStrictEqual({ acquired: false, holderPid: rows[0].pid });
+    if (free.acquired) await free.release();
+  });
+
+  it("releases the export lock when the adapter is closed", async () => {
+    const adapter = otherAdapter();
+    expect((await adapter.lockExport()).acquired).toBe(true);
+    await adapter.close();
+    const run = await db.adapter.lockRun();
+    expect(run.acquired).toBe(true);
+    if (run.acquired) await run.release();
+  });
+});
+
 describe("adapter/postgres holding features during a run", () => {
   let db: TestDatabase;
   const others: pg.Client[] = [];
@@ -907,9 +1072,8 @@ describe("adapter/postgres holding features during a run", () => {
     (await db.client.query(`SELECT tags FROM features WHERE osm_type = 'N' AND osm_id = 1`)).rows[0]
       .tags;
 
-  const batch = (value: string): WriteBatch => ({
-    key: "name:de",
-    guarded: false,
+  const batch = (value: string, key = "name:de:x-translit"): WriteBatch => ({
+    key,
     entries: [{ osmType: "N", osmId: 1, value }],
   });
 
@@ -936,7 +1100,7 @@ describe("adapter/postgres holding features during a run", () => {
     const lock = await held();
     try {
       expect(await db.adapter.write(batch("Lakeview"))).toBe(1);
-      expect((await tagsOfN1())["name:de"]).toBe("Lakeview");
+      expect((await tagsOfN1())["name:de:x-translit"]).toBe("Lakeview");
       const rows: string[] = [];
       for await (const row of db.adapter.readFeatures({ includePoi: false })) {
         rows.push(`${row.osmType}${row.osmId}`);
@@ -1097,9 +1261,12 @@ describe("adapter/postgres holding features during a run", () => {
       const second = await holders();
       expect(second).toHaveLength(1);
       expect(second).not.toEqual(first);
-      expect(await db.adapter.write(batch("Two"))).toBe(1);
+      expect(await db.adapter.write(batch("Two", "name:fr:x-translit"))).toBe(1);
       expect(await holders()).toEqual(first);
-      expect((await tagsOfN1())["name:de"]).toBe("Two");
+      expect(await tagsOfN1()).toMatchObject({
+        "name:de:x-translit": "One",
+        "name:fr:x-translit": "Two",
+      });
     } finally {
       await lock.release();
     }
@@ -1151,7 +1318,7 @@ describe("adapter/postgres holding features during a run", () => {
     await otherWrite;
     expect((await rejectionOf(db.adapter.write(batch("Third")))).message).toMatch(notHeld);
     expect((await rejectionOf(db.adapter.findCountryBoundary("xx"))).message).toMatch(notHeld);
-    expect((await tagsOfN1())["name:de"]).toBeUndefined();
+    expect((await tagsOfN1())["name:de:x-translit"]).toBeUndefined();
   });
 
   it("bounds every lock wait of its pool by the same timeout", async () => {

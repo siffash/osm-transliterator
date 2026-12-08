@@ -15,7 +15,7 @@ export type Transliterate = (texts: string[], options: TransliterateOptions) => 
 
 export type WriteEntry = { osmType: OsmType; osmId: number; value: string };
 
-export type WriteBatch = { key: string; guarded: boolean; entries: WriteEntry[] };
+export type WriteBatch = { key: string; entries: WriteEntry[] };
 
 export type Write = (batch: WriteBatch) => Promise<number>;
 
@@ -66,7 +66,7 @@ type Bucket = {
   targets: BucketTarget[];
 };
 
-type ReadyWrite = { batch: WriteBatch; countsFor: string | null };
+type ReadyWrite = { batch: WriteBatch; countsFor: string };
 
 type CallOutcome = { ok: true; results: unknown[] } | { ok: false; failure: string };
 
@@ -85,19 +85,14 @@ const isBlank = (value: unknown): boolean => typeof value !== "string" || value.
 const groupDirectWrites = (directWrites: readonly DirectWrite[]): ReadyWrite[] => {
   const groups = new Map<string, ReadyWrite>();
   for (const entry of directWrites) {
-    const id = `${entry.guarded ? "guarded" : "unguarded"}\u0000${entry.key}`;
-    let group = groups.get(id);
+    let group = groups.get(entry.key);
     if (!group) {
-      group = {
-        batch: { key: entry.key, guarded: entry.guarded, entries: [] },
-        countsFor: entry.countsFor,
-      };
-      groups.set(id, group);
+      group = { batch: { key: entry.key, entries: [] }, countsFor: entry.countsFor };
+      groups.set(entry.key, group);
     }
     group.batch.entries.push({ osmType: entry.osmType, osmId: entry.osmId, value: entry.value });
   }
-  const all = [...groups.values()];
-  return [...all.filter(group => group.batch.guarded), ...all.filter(g => !g.batch.guarded)];
+  return [...groups.values()];
 };
 
 class Engine implements TransliterationEngine {
@@ -218,7 +213,7 @@ class Engine implements TransliterationEngine {
 
   private async send({ batch, countsFor }: ReadyWrite): Promise<void> {
     const count = await this.write(batch);
-    if (countsFor !== null) this.totals.set(countsFor, (this.totals.get(countsFor) ?? 0) + count);
+    this.totals.set(countsFor, (this.totals.get(countsFor) ?? 0) + count);
   }
 
   private async prepareBucket(bucket: Bucket): Promise<ReadyWrite | undefined> {
@@ -234,7 +229,7 @@ class Engine implements TransliterationEngine {
       entries.push({ osmType, osmId, value: value as string });
     });
     if (entries.length === 0) return undefined;
-    return { batch: { key: bucket.key, guarded: true, entries }, countsFor: bucket.to };
+    return { batch: { key: bucket.key, entries }, countsFor: bucket.to };
   }
 
   private async transliterateBucket(bucket: Bucket): Promise<unknown[]> {

@@ -125,9 +125,10 @@ const fakeNominatim = (features: SeedFeature[], options: FakeNominatimOptions = 
 
 const INSTALLED_PACKAGES = ["osm-transliterator@1.0.0", "transliterate-any-to-any@1.4.61"];
 
+const MARKERS = ["name:de:x-translit", "name:lt:x-translit", "name:ru:x-translit"];
+
 const runOptions = (extra: Partial<RunOptions> = {}): RunOptions => ({
   includePoi: false,
-  prefixed: false,
   targetLangs: ["de", "lt", "ru"],
   batchSize: 2,
   concurrency: 1,
@@ -224,11 +225,11 @@ describe("run", () => {
       const error = await rejection(
         run(runOptions(), depsFor(killed, fakeNominatim(FIVE_VILLAGES))),
       );
-      expect(error.message).toMatch(/^name:[a-z]+ \(2 entries\): connection lost$/);
+      expect(error.message).toMatch(/^name:[a-z]+:x-translit \(2 entries\): connection lost$/);
       expect(await readCheckpointRows(db.client)).toEqual([
         {
           position: "N2",
-          flags: { includePoi: false, prefixed: false, targetLangs: ["de", "lt", "ru"] },
+          flags: { includePoi: false, targetLangs: ["de", "lt", "ru"] },
         },
       ]);
 
@@ -239,9 +240,7 @@ describe("run", () => {
       expect(await readCheckpointRows(db.client)).toEqual([]);
       const tags = await readAllTags(db.client);
       for (const id of ["N1", "N2", "N3", "N4", "N5"]) {
-        expect(Object.keys(tags[id])).toEqual(
-          expect.arrayContaining(["name:de", "name:lt", "name:ru"]),
-        );
+        expect(Object.keys(tags[id])).toEqual(expect.arrayContaining(MARKERS));
       }
     });
 
@@ -250,29 +249,22 @@ describe("run", () => {
         "--target-langs",
         runOptions({ targetLangs: ["de", "lt"] }),
         runOptions({ targetLangs: ["de", "ru"] }),
-        "no --include-poi, --target-langs de,lt, no --prefixed",
-        "no --include-poi, --target-langs de,ru, no --prefixed",
+        "no --include-poi, --target-langs de,lt",
+        "no --include-poi, --target-langs de,ru",
       ],
       [
         "--target-langs left out",
         runOptions({ targetLangs: ["de", "lt"] }),
         runOptions({ targetLangs: undefined }),
-        "no --include-poi, --target-langs de,lt, no --prefixed",
-        "no --include-poi, no --target-langs (all 52), no --prefixed",
-      ],
-      [
-        "--prefixed",
-        runOptions(),
-        runOptions({ prefixed: true }),
-        "no --include-poi, --target-langs de,lt,ru, no --prefixed",
-        "no --include-poi, --target-langs de,lt,ru, --prefixed",
+        "no --include-poi, --target-langs de,lt",
+        "no --include-poi, no --target-langs (all 52)",
       ],
       [
         "--include-poi",
         runOptions(),
         runOptions({ includePoi: true }),
-        "no --include-poi, --target-langs de,lt,ru, no --prefixed",
-        "--include-poi, --target-langs de,lt,ru, no --prefixed",
+        "no --include-poi, --target-langs de,lt,ru",
+        "--include-poi, --target-langs de,lt,ru",
       ],
     ])("refuses to resume when %s differs", async (_, first, second, saved, current) => {
       await seed(FIVE_VILLAGES);
@@ -298,7 +290,7 @@ describe("run", () => {
       await postgres.createCheckpointTable();
       await db.client.query(
         `INSERT INTO osm_transliterator_checkpoint (osm_type, osm_id, flags)
-         VALUES ('N', 2, '{"includePoi": false, "prefixed": false, "targetLangs": "de,lt,ru"}')`,
+         VALUES ('N', 2, '{"includePoi": false, "targetLangs": "de,lt,ru"}')`,
       );
       const nominatim = fakeNominatim(FIVE_VILLAGES);
       const error = await rejection(run(runOptions(), depsFor(postgres, nominatim)));
@@ -312,7 +304,7 @@ describe("run", () => {
       await postgres.createCheckpointTable();
       await db.client.query(
         `INSERT INTO osm_transliterator_checkpoint (osm_type, osm_id, flags, inputs, counts)
-         VALUES ('N', 3, '{"targetLangs": ["de", "lt", "ru"], "prefixed": false, "includePoi": false}', $1, $2)`,
+         VALUES ('N', 3, '{"targetLangs": ["de", "lt", "ru"], "prefixed": true, "includePoi": false}', $1, $2)`,
         [
           {
             packages: [...INSTALLED_PACKAGES].reverse(),
@@ -650,6 +642,25 @@ describe("run", () => {
       );
     });
 
+    it("refuses to resume from a row saved by an earlier run without --prefixed", async () => {
+      await seed(FIVE_VILLAGES);
+      await killAfterSecondFeature(runOptions());
+      await db.client.query(
+        `UPDATE osm_transliterator_checkpoint SET flags = flags || '{"prefixed": false}'`,
+      );
+      const error = await refusedResume(fakeNominatim(FIVE_VILLAGES));
+      expect(error.message).toContain(
+        "\n  the checkpoint was saved by an earlier osm-transliterator run without --prefixed, " +
+          "which wrote plain name:<lang> keys; this version writes only name:<lang>:x-translit\n",
+      );
+      const withOtherFlags = await rejection(
+        run({ ...runOptions(), includePoi: true }, depsFor(postgres, fakeNominatim(FIVE_VILLAGES))),
+      );
+      expect(withOtherFlags.message).toContain("without --prefixed");
+      expect(withOtherFlags.message).not.toContain("different flags");
+      expect(exitCodeFor(withOtherFlags)).toBe(1);
+    });
+
     it("stops at the next checkpoint when Nominatim's data changes during the run, and resumes once it is back", async () => {
       await seed(FIVE_VILLAGES);
       let dataDate = NOMINATIM_SETUP_DATA_DATE;
@@ -696,14 +707,33 @@ describe("run", () => {
         const nominatim = fakeNominatim(FIVE_VILLAGES);
         const error = await rejection(run(runOptions(), depsFor(postgres, nominatim)));
         expect(error.message).toBe(
-          `Another osm-transliterator run is already working on this database (PostgreSQL backend pid ${rows[0].pid}). ` +
-            "Only one run may work on a database at a time: wait for it to finish, or stop it, then rerun.",
+          `Another osm-transliterator run or export is already working on this database (PostgreSQL backend pid ${rows[0].pid}). ` +
+            "A run needs the database to itself, and an export cannot start while a run is going: " +
+            "wait for it to finish, or stop it, then rerun.",
         );
         expect(exitCodeFor(error)).toBe(1);
         expect(nominatim.calls).toEqual([]);
         expect(await checkpointTableExists(db.client)).toBe(false);
       } finally {
         await other.end();
+      }
+      const summary = await run(runOptions(), depsFor(postgres, fakeNominatim(FIVE_VILLAGES)));
+      expect(summary.resumed).toBe(false);
+    });
+
+    it("refuses to start while an export holds the lock", async () => {
+      await seed(FIVE_VILLAGES);
+      const exporting = await postgres.lockExport();
+      expect(exporting.acquired).toBe(true);
+      try {
+        const nominatim = fakeNominatim(FIVE_VILLAGES);
+        const error = await rejection(run(runOptions(), depsFor(postgres, nominatim)));
+        expect(error.message).toMatch(
+          /^Another osm-transliterator run or export is already working on this database \(PostgreSQL backend pid \d+\)\./,
+        );
+        expect(nominatim.calls).toEqual([]);
+      } finally {
+        if (exporting.acquired) await exporting.release();
       }
       const summary = await run(runOptions(), depsFor(postgres, fakeNominatim(FIVE_VILLAGES)));
       expect(summary.resumed).toBe(false);
@@ -736,7 +766,7 @@ describe("run", () => {
         },
       });
       const error = await rejection(run(runOptions(), depsFor(postgres, nominatim)));
-      expect(error.message).toMatch(/^name:[a-z]+ \(2 entries\): /);
+      expect(error.message).toMatch(/^name:[a-z]+:x-translit \(2 entries\): /);
       expect(exitCodeFor(error)).toBe(3);
       expect(await readCheckpointRows(db.client)).toMatchObject([{ position: "N2" }]);
     });
@@ -835,9 +865,8 @@ describe("run", () => {
       expect(summary.resumed).toBe(true);
       const after = await readAllTags(db.client);
       expect(after.N5["name:de"]).toBe("Fairfield-Ost");
-      expect(Object.keys(after.N3)).toEqual(
-        expect.arrayContaining(["name:de", "name:lt", "name:ru"]),
-      );
+      expect(after.N5["name:de:x-translit"]).toBeUndefined();
+      expect(Object.keys(after.N3)).toEqual(expect.arrayContaining(MARKERS));
     });
   });
 
@@ -885,12 +914,12 @@ describe("run", () => {
 
       expect(await readCheckpointRows(db.client)).toEqual([]);
       const tags = await readAllTags(db.client);
-      expect(Object.keys(tags.N2)).toEqual(expect.arrayContaining(["name:de", "name:ru"]));
-      expect(tags.N2["name:lt"]).toBeUndefined();
+      expect(Object.keys(tags.N2)).toEqual(
+        expect.arrayContaining(["name:de:x-translit", "name:ru:x-translit"]),
+      );
+      expect(tags.N2["name:lt:x-translit"]).toBeUndefined();
       for (const id of ["N1", "N3"]) {
-        expect(Object.keys(tags[id])).toEqual(
-          expect.arrayContaining(["name:de", "name:lt", "name:ru"]),
-        );
+        expect(Object.keys(tags[id])).toEqual(expect.arrayContaining(MARKERS));
       }
       expect(summary.skips.transliterationError).toBe(1);
       expect(summary.transliterationErrorsByPair).toEqual({ "en->lt": 1 });
@@ -981,8 +1010,8 @@ describe("run", () => {
       expect(written.has("N2")).toBe(false);
       expect(written.has("N4")).toBe(false);
       const tags = await readAllTags(db.client);
-      expect(tags.N3["name:ru"]).toBeUndefined();
-      expect(tags.N1["name:ru"]).toBeDefined();
+      expect(tags.N3["name:ru:x-translit"]).toBeUndefined();
+      expect(tags.N1["name:ru:x-translit"]).toBeDefined();
     });
   });
 
@@ -1060,7 +1089,7 @@ describe("run", () => {
       expect(stopped).toMatchObject({ stopped: true, resumed: false, processed: 3 });
       expect(await readCheckpointRows(db.client)).toMatchObject([{ position: "N3" }]);
       expect(Object.keys((await readAllTags(db.client)).N3)).toEqual(
-        expect.arrayContaining(["name:de", "name:lt", "name:ru"]),
+        expect.arrayContaining(MARKERS),
       );
       expect(formatSummary(stopped).split("\n")[0]).toMatch(/^Stopped before the end/);
 
@@ -1088,7 +1117,9 @@ describe("run", () => {
       expect(stopped).toMatchObject({ stopped: true, processed: 2 });
       expect(await readCheckpointRows(db.client)).toMatchObject([{ position: "N2" }]);
       const tags = await readAllTags(db.client);
-      expect(Object.keys(tags.N2)).toEqual(expect.arrayContaining(["name:de", "name:lt"]));
+      expect(Object.keys(tags.N2)).toEqual(
+        expect.arrayContaining(["name:de:x-translit", "name:lt:x-translit"]),
+      );
       expect(Object.keys(tags.N3)).toEqual(["name", "place"]);
     });
 
@@ -1303,10 +1334,11 @@ describe("run", () => {
       expect(totalOf(first)).toBeGreaterThan(0);
       expect(await readCheckpointRows(db.client)).toEqual([]);
       const afterFirst = await readAllTags(db.client);
-      expect(afterFirst.N6["name:en"]).toBe("Maplewood");
-      expect(afterFirst.N6["name:lt"]).toBeDefined();
-      expect(afterFirst.N6["name:sr"]).toBeDefined();
-      expect(afterFirst.N7["name:ru"]).toBe("София");
+      expect(afterFirst.N6["name:en:x-translit"]).toBe("Maplewood");
+      expect(afterFirst.N6["name:lt:x-translit"]).toBeDefined();
+      expect(afterFirst.N6["name:sr-Latn:x-translit"]).toBeDefined();
+      expect(afterFirst.N7["name:ru:x-translit"]).toBe("София");
+      expect(afterFirst.N4["name:sr"]).toBe("Нови Сад");
 
       const writes: WriteBatch[] = [];
       const recording: PostgresAdapter = {
@@ -1356,10 +1388,10 @@ describe("run", () => {
       for (const [, location] of planned) expect(location).toStrictEqual({ chain: [] });
 
       const tags = await readAllTags(db.client);
-      expect(tags.R5["name:lt"]).toBe("Lakevjev");
-      expect(tags.R5["name:de"]).toBe("Lakeview");
-      expect(tags.N1["name:de"]).toBe("Lakeview");
-      expect(tags.N1["name:lt"]).toBe("Leikviu");
+      expect(tags.R5["name:lt:x-translit"]).toBe("Lakevjev");
+      expect(tags.R5["name:de:x-translit"]).toBe("Lakeview");
+      expect(tags.N1["name:de:x-translit"]).toBe("Lakeview");
+      expect(tags.N1["name:lt:x-translit"]).toBe("Leikviu");
     });
   });
 
@@ -1377,7 +1409,7 @@ describe("run", () => {
       const locations: Record<string, FeatureLocation> = { N6: SERBIA_SR, N7: SERBIA_SR };
       await seed(features);
       const options = runOptions({ targetLangs: ["de", "en", "sr"], batchSize: 3 });
-      const planOptions = { prefixed: options.prefixed, targetLangs: options.targetLangs };
+      const planOptions = { targetLangs: options.targetLangs };
       const directWritesOf = (index: number) => {
         const { osmType, osmId, tags } = features[index];
         return pipeline.planFeature(
@@ -1387,10 +1419,12 @@ describe("run", () => {
         ).directWrites;
       };
       const expected = features.map((_, index) => directWritesOf(index));
-      expect(expected.map(writes => writes.length)).toEqual([0, 0, 1, 0, 0, 2, 2]);
-      expect(expected.flat().map(write => write.key)).toEqual(
-        expect.arrayContaining(["name:en", "name:sr", "name:sr-Cyrl"]),
-      );
+      expect(expected.map(writes => writes.length)).toEqual([0, 0, 1, 0, 0, 1, 1]);
+      expect(expected.flat().map(write => write.key)).toEqual([
+        "name:en:x-translit",
+        "name:sr-Latn:x-translit",
+        "name:sr-Latn:x-translit",
+      ]);
 
       const checkUpTo = async (count: number) => {
         const tags = await readAllTags(db.client);
@@ -1535,7 +1569,7 @@ describe("a restart doesn't change output", () => {
   });
 
   it("gives B the same tags with and without a restart after A's checkpoint", async () => {
-    const options = runOptions({ prefixed: true, targetLangs: undefined, batchSize: 1 });
+    const options = runOptions({ targetLangs: undefined, batchSize: 1 });
 
     const straight = await databases.create("straight");
     await insertFeatures(straight.client, FEATURES);

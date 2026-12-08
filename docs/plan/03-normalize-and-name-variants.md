@@ -39,5 +39,4 @@ Spec: [3 Algorithm](../spec/03-algorithm.md), [3.1 Language variants](../spec/03
 - [ ] The script tests (Section 3.4, "Script tests"). Unit tests:
   - `isCyrillicScript`: `Нови Сад`, `Яя` → `true`; `Бачка Топола / Topolya`, `Sofiя`, `Montréal`, `123` and a blank string → `false`.
   - `hasLatinLetter`: `Montréal`, `Novi Sad`, `Đakovo`, `ʻŌmaʻo`, `Sofiя` and `Бачка Топола / Topolya` → `true`; `Монреал`, `Яя`, `Αθήνα`, `123` and a blank string → `false`.
-  - `hasCyrillicLetter`: `Яя`, `Монреал`, `Sofiя` → `true`; `Montréal`, `Αθήνα`, `123` and a blank string → `false`.
   - None of them calls `SerbianTransliteration.isCyrillic`: `Яя` (`isCyrillic` → `false`) must give the results above.

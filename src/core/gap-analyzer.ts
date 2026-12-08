@@ -9,7 +9,6 @@ import {
 import {
   collectVariantCandidates,
   findSerbianVariant,
-  hasCyrillicLetter,
   hasLatinLetter,
   resolveLanguageVariant,
   type SerbianVariant,
@@ -20,7 +19,7 @@ export type OsmType = "N" | "W" | "R";
 
 export type Feature = { osmType: OsmType; osmId: number; tags: Record<string, string> };
 
-export type PipelineOptions = { prefixed: boolean; targetLangs?: string[] };
+export type PipelineOptions = { targetLangs?: string[] };
 
 export type Fill = {
   osmType: OsmType;
@@ -36,15 +35,12 @@ export type DirectWrite = {
   osmId: number;
   key: string;
   value: string;
-  guarded: boolean;
-  countsFor: string | null;
+  countsFor: string;
 };
 
 export type GapAnalysis = { fills: Fill[]; directWrites: DirectWrite[] };
 
-const SERBIAN_PREFIXED_KEY = "name:sr-Latn:x-translit";
-const SERBIAN_KEY = "name:sr";
-const SERBIAN_BACKUP_KEY = "name:sr-Cyrl";
+const SERBIAN_MARKER = "name:sr-Latn:x-translit";
 
 const scriptOf = (language: Language): Script => languages[language].script;
 
@@ -56,10 +52,8 @@ const hasMarker = (feature: Feature, language: Language): boolean =>
 const isPresent = (feature: Feature, language: Language): boolean =>
   resolveLanguageVariant(feature, language) !== undefined || hasMarker(feature, language);
 
-const targetKey = (language: Language, prefixed: boolean): string => {
-  if (language === "sr") return prefixed ? SERBIAN_PREFIXED_KEY : SERBIAN_KEY;
-  return prefixed ? markerKey(language) : `name:${language}`;
-};
+const targetKey = (language: Language): string =>
+  language === "sr" ? SERBIAN_MARKER : markerKey(language);
 
 class Planner {
   readonly fills: Fill[] = [];
@@ -68,7 +62,7 @@ class Planner {
 
   constructor(
     private readonly feature: Feature,
-    private readonly options: PipelineOptions,
+    options: PipelineOptions,
   ) {
     this.targets = options.targetLangs ? new Set(options.targetLangs) : undefined;
   }
@@ -85,24 +79,19 @@ class Planner {
       fromLanguage: from.language,
       toLanguage: to,
       text: from.text,
-      key: targetKey(to, this.options.prefixed),
-    });
-  }
-
-  addDirectWrite(key: string, value: string, guarded: boolean, countsFor: string | null): void {
-    const { osmType, osmId } = this.feature;
-    this.directWrites.push({
-      osmType,
-      osmId,
-      key,
-      value: normalizeText(value),
-      guarded,
-      countsFor,
+      key: targetKey(to),
     });
   }
 
   addCopyBack(language: Language, text: string): void {
-    this.addDirectWrite(targetKey(language, this.options.prefixed), text, true, language);
+    const { osmType, osmId } = this.feature;
+    this.directWrites.push({
+      osmType,
+      osmId,
+      key: targetKey(language),
+      value: normalizeText(text),
+      countsFor: language,
+    });
   }
 }
 
@@ -139,7 +128,7 @@ const planCopyBack = (planner: Planner, feature: Feature, primary: SourceLanguag
 const serbianAlreadyDone = (feature: Feature): boolean =>
   resolveLanguageVariant(feature, "sr") !== undefined ||
   collectVariantCandidates(feature, "sr").some(({ value }) => hasLatinLetter(value)) ||
-  readNameTags(feature).has(SERBIAN_PREFIXED_KEY);
+  readNameTags(feature).has(SERBIAN_MARKER);
 
 const findSerbianValue = (
   feature: Feature,
@@ -153,32 +142,6 @@ const findSerbianValue = (
     : findSerbianVariant(feature);
 };
 
-const nothingLost = (feature: Feature, variant: SerbianVariant): boolean => {
-  const current = feature.tags[SERBIAN_KEY];
-  const old = current === undefined ? undefined : normalizeText(current);
-  if (old === undefined || !hasCyrillicLetter(old)) return true;
-  const existingBackup = feature.tags[SERBIAN_BACKUP_KEY];
-  const kept = existingBackup ?? variant.cyrillic;
-  return kept !== undefined && normalizeText(kept) === old;
-};
-
-const writeSerbianValue = (
-  planner: Planner,
-  feature: Feature,
-  variant: SerbianVariant,
-  prefixed: boolean,
-): void => {
-  if (prefixed) {
-    planner.addDirectWrite(SERBIAN_PREFIXED_KEY, variant.latin, true, "sr");
-    return;
-  }
-  if (!nothingLost(feature, variant)) return;
-  if (variant.cyrillic !== undefined) {
-    planner.addDirectWrite(SERBIAN_BACKUP_KEY, variant.cyrillic, true, null);
-  }
-  planner.addDirectWrite(SERBIAN_KEY, variant.latin, false, "sr");
-};
-
 const planSerbianFallback = (planner: Planner, primary: SourceLanguage | undefined): void => {
   if (primary === undefined) return;
   if (primary.language === "sr") planner.addCopyBack("sr", primary.text);
@@ -190,11 +153,10 @@ const planSerbian = (
   feature: Feature,
   primary: SourceLanguage | undefined,
   chainDefaultLanguage: string | undefined,
-  prefixed: boolean,
 ): void => {
   if (!planner.isTarget("sr") || serbianAlreadyDone(feature)) return;
   const variant = findSerbianValue(feature, chainDefaultLanguage);
-  if (variant) writeSerbianValue(planner, feature, variant, prefixed);
+  if (variant) planner.addCopyBack("sr", variant.latin);
   else planSerbianFallback(planner, primary);
 };
 
@@ -209,6 +171,6 @@ export const analyzeGaps = (
     planCopyBack(planner, feature, primary);
     planMissingTargets(planner, feature, primary);
   }
-  planSerbian(planner, feature, primary, chainDefaultLanguage, options.prefixed);
+  planSerbian(planner, feature, primary, chainDefaultLanguage);
   return { fills: planner.fills, directWrites: planner.directWrites };
 };
