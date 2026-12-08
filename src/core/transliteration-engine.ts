@@ -173,8 +173,7 @@ class Engine implements TransliterationEngine {
   }
 
   private acceptFill(fill: Fill): void {
-    const from = fill.fromLanguage as Language;
-    const to = fill.toLanguage as Language;
+    const { fromLanguage: from, toLanguage: to } = fill;
     const text = normalizeText(fill.text);
     if (!validateLanguage(from, text)) {
       this.validationSkips++;

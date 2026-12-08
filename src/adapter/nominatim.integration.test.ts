@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { createLocator } from "../index";
 import { type CountryBoundary, createNominatimAdapter } from "./nominatim";
 
 const NOMINATIM_URL = process.env.NOMINATIM_URL;
@@ -6,6 +7,7 @@ if (!NOMINATIM_URL) throw new Error("Set NOMINATIM_URL to the Task 10 Nominatim 
 
 const MONTREAL = { lat: 45.5017, lon: -73.5673 };
 const OPEN_WATER = { lat: 30, lon: -40 };
+const SAINT_JEROME = { lat: 45.7804, lon: -74.0036 };
 const QUEBEC = "R61549";
 const CANADA = { id: "R1428125", defaultLanguage: "en" };
 
@@ -54,5 +56,17 @@ describe("adapter/nominatim against the real instance", () => {
       ignoredEntries: [],
     });
     expect(findCountryBoundary).not.toHaveBeenCalled();
+  });
+
+  it("gives library users the adapter's own location through createLocator", async () => {
+    const { adapter } = adapterWith();
+    const locate = createLocator({ nominatimUrl: NOMINATIM_URL });
+    const location = await locate(SAINT_JEROME.lat, SAINT_JEROME.lon);
+    expect(location).toStrictEqual(
+      (await adapter.locate(SAINT_JEROME.lat, SAINT_JEROME.lon)).location,
+    );
+    expect(location.chain).toContainEqual({ id: QUEBEC, defaultLanguage: "fr" });
+    expect(location.countryCode).toBe("ca");
+    expect(await locate(OPEN_WATER.lat, OPEN_WATER.lon)).toStrictEqual({ chain: [] });
   });
 });

@@ -1,4 +1,4 @@
-import { transliterate as libraryTransliterate } from "transliterate-any-to-any";
+import { type Language, transliterate as libraryTransliterate } from "transliterate-any-to-any";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Fill } from "../core/gap-analyzer";
 import {
@@ -51,7 +51,7 @@ const rejection = async (promise: Promise<unknown>): Promise<Error> => {
   throw new Error("expected the promise to reject");
 };
 
-const fill = (osmId: number, fromLanguage: string, toLanguage: string, text: string): Fill => ({
+const fill = (osmId: number, fromLanguage: Language, toLanguage: Language, text: string): Fill => ({
   osmType: "N",
   osmId,
   fromLanguage,
@@ -196,7 +196,7 @@ describe("the pool behind the engine", () => {
         warn: () => undefined,
       });
       const names = ["Lakeview", "Springfield", "Riverside", "Oakwood"];
-      const targets = ["ru", "ka", "uk", "el", "hy", "bg"];
+      const targets: Language[] = ["ru", "ka", "uk", "el", "hy", "bg"];
       const flushes: Promise<unknown>[] = [];
       for (const [index, name] of names.entries()) {
         engine.addFeature(plan(targets.map(to => fill(index + 1, "en", to, name))));

@@ -1,4 +1,4 @@
-import { languages, validateLanguage } from "transliterate-any-to-any";
+import { type Language, languages, validateLanguage } from "transliterate-any-to-any";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { type FixtureName, loadFixture } from "../../test/fixtures";
 import { findChainDefaultLanguage } from "./boundary-index";
@@ -45,7 +45,7 @@ beforeEach(() => {
 type Context = {
   region?: string;
   country?: string;
-  targetLangs?: string[];
+  targetLangs?: Language[];
 };
 
 type Planned = GapAnalysis & { source: SourceLanguage | undefined };
@@ -149,7 +149,7 @@ describe("missing targets", () => {
   });
 
   it("keeps sr out of the general loop whatever --target-langs says", () => {
-    for (const targetLangs of [undefined, ["sr"], ["sr", "fr"]]) {
+    for (const targetLangs of [undefined, ["sr"], ["sr", "fr"]] as (Language[] | undefined)[]) {
       const missing = plan(ENGLISH, { region: "en", targetLangs });
       expect(fillsTo(missing, "sr")).toEqual([
         expect.objectContaining({ fromLanguage: "en", key: SERBIAN_MARKER }),
@@ -419,7 +419,7 @@ describe("Section 3.4: the name:sr decision", () => {
 
   it("fills fr from a Cyrillic ru primary, not from sr's Latin conversion", () => {
     const tags = { "name:ru": "Москва", "name:sr": "Москва" };
-    for (const targetLangs of [undefined, ["fr"]]) {
+    for (const targetLangs of [undefined, ["fr"]] as (Language[] | undefined)[]) {
       const result = plan(tags, { region: "ru", targetLangs });
       expect(result.source).toMatchObject({ language: "ru" });
       expect(fillFor(result, "fr")).toMatchObject({ fromLanguage: "ru", text: "Москва" });
@@ -696,7 +696,7 @@ describe("country source language", () => {
     expect(result.fills.every(fill => fill.fromLanguage === "pl")).toBe(true);
   });
 
-  it.each([
+  it.each<[Record<string, string>, Context]>([
     [{}, { targetLangs: ["fr"] }],
     [{ "name:pl:x-translit": "Brzeg" }, {}],
   ])("no pl entry when gated or marked (%j %j)", (extra, ctx) => {

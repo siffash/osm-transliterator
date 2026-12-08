@@ -1,5 +1,5 @@
 import { parseArgs } from "node:util";
-import { transliterate as libraryTransliterate } from "transliterate-any-to-any";
+import { type Language, transliterate as libraryTransliterate } from "transliterate-any-to-any";
 import { createNominatimAdapter, type Located, type NominatimAdapter } from "./adapter/nominatim";
 import { readInstalledPackages } from "./adapter/installed-packages";
 import {
@@ -54,7 +54,7 @@ export type CliOptions = {
   dbUrl: string;
   nominatimUrl: string;
   includePoi: boolean;
-  targetLangs?: string[];
+  targetLangs?: Language[];
   batchSize: number;
   concurrency: number;
 };
@@ -102,7 +102,7 @@ Exit codes:
 
 const ALL_LANGUAGES_KEY = [...SUPPORTED_LANGUAGES].sort().join(",");
 
-export const normalizeTargetLangs = (value: string): string[] | undefined => {
+export const normalizeTargetLangs = (value: string): Language[] | undefined => {
   const items = value.split(",").map(item => item.trim());
   if (items.every(item => item === "")) {
     throw new Error("--target-langs is empty: give at least one language code, e.g. fr,de");
@@ -120,7 +120,9 @@ export const normalizeTargetLangs = (value: string): string[] | undefined => {
         `Supported codes: ${ALL_LANGUAGES_KEY}`,
     );
   }
-  const normalized = [...new Set(items.map(item => item.toLowerCase()))].sort();
+  const normalized = [...new Set(items.map(item => item.toLowerCase()))]
+    .filter(isSupportedLanguage)
+    .sort();
   return normalized.join(",") === ALL_LANGUAGES_KEY ? undefined : normalized;
 };
 

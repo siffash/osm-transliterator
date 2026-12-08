@@ -408,48 +408,134 @@ Transliteration is done by [`transliterate-any-to-any`](https://github.com/siffa
 
 ## Library API
 
-The package exports one pure function, `planFeature`, which runs the per-feature algorithm with no database, network or threads. You supply the feature's boundary chain yourself, and do the transliteration and the writes yourself, with [`transliterate-any-to-any`](https://github.com/siffash/transliterate-any-to-any). Install both in your project:
+The package also works as a library, with no database and no worker threads. It does for your features what a run does:
+
+- `createLocator({ nominatimUrl })` finds where a feature is: its boundary chain and country code, read from Nominatim as a run reads them.
+- `transliterateFeatures(list, options?)` works out which names are missing, transliterates them, and gives back each feature's tags with the new names added. `transliterateFeature(feature, location, options?)` does the same for one feature.
+- `planFeature(feature, location, options?)` only works out which names are missing, with no network and no transliteration, for code that transliterates or writes the names itself.
 
 ```sh
-npm install osm-transliterator transliterate-any-to-any
+npm install osm-transliterator
+```
+
+The examples are ES modules with top-level `await` (for example `.mts` files).
+
+```ts
+import { createLocator, transliterateFeature } from "osm-transliterator";
+
+const locate = createLocator({ nominatimUrl: "http://localhost:8080" });
+const feature = { osmType: "N" as const, osmId: 1, tags: { place: "town", name: "Saint-Jérôme" } };
+const location = await locate(45.7804, -74.0036);
+const { tags, added, noPrimarySource } = await transliterateFeature(feature, location);
+```
+
+With the Quebec Nominatim of Setup, `location` is `{ chain: [{ id: "R7698652" }, { id: "R7698648" }, { id: "R8098885" }, { id: "R61549", defaultLanguage: "fr" }], countryCode: "ca" }`: Quebec's `default_language=fr` makes `name` French. Then `noPrimarySource === false`, `added` holds 52 `:x-translit` keys, among them `"name:fr:x-translit": "Saint-Jérôme"`, `"name:ru:x-translit": "Сен-Жером"` and `"name:sr-Latn:x-translit": "Sen Žerom"`, and `tags` is the feature's own tags plus `added`.
+
+To fill many features, locate them, then pass them to `transliterateFeatures` a few hundred at a time (`myFeatures` stands for your own list of features with their coordinates):
+
+```ts
+const located = [];
+for (const { feature, lat, lon } of myFeatures) {
+  located.push({ feature, location: await locate(lat, lon) });
+}
+const { features, skipped, warnings } = await transliterateFeatures(located);
+```
+
+`features[i]` belongs to `located[i]`. One call asks for each language pair once, for every feature in the list, so a list of 500 is about 7 times as fast as 500 calls of `transliterateFeature` (about 380 against 55 features a second on a laptop, one thread). A feature without coordinates gets `{ chain: [] }` as its location.
+
+`planFeature`, `transliterateFeature` and `transliterateFeatures` do **not** check scope (see What it writes): they handle any feature they are given. Pass only the features you want filled.
+
+### `createLocator(options)`
+
+It returns `locate(lat, lon, signal?)`, which resolves to the feature's location, `{ chain, countryCode? }` (below).
+
+- `nominatimUrl` (required): the base URL of your Nominatim, imported with the `extratags` style (Setup, step 3); with another style no boundary has a `default_language`. Use your own Nominatim, as for a run: each feature costs a `/reverse` request, and the public `nominatim.openstreetmap.org` allows at most one request per second.
+- `findCountryBoundary` (optional): `async (countryCode) => ({ id, defaultLanguage? })`, or `undefined` when there is none. Nominatim gives the country without its OSM ID, so a run finds the country's boundary relation in the database. Without this option the chain has no country item, and only the country code is used. The result then differs from a run's only for a feature that no nearer boundary gives a `default_language`, in a country whose relation has one. With the database of Setup:
+
+  ```ts
+  import pg from "pg";
+
+  const pool = new pg.Pool({ connectionString: "postgresql://localhost/osm" });
+  const findCountryBoundary = async (countryCode: string) => {
+    const { rows } = await pool.query(
+      `SELECT osm_id, tags->>'default_language' AS default_language FROM features
+       WHERE osm_type = 'R' AND tags->>'boundary' = 'administrative' AND btrim(tags->>'admin_level') = '2'
+         AND (upper(btrim(tags->>'ISO3166-1:alpha2')) = $1 OR upper(btrim(tags->>'ISO3166-1')) = $1)
+       ORDER BY osm_id LIMIT 1`,
+      [countryCode.toUpperCase()],
+    );
+    if (rows.length === 0) return undefined;
+    const id = `R${rows[0].osm_id}`;
+    return rows[0].default_language === null
+      ? { id }
+      : { id, defaultLanguage: rows[0].default_language };
+  };
+  ```
+
+- `warn` (optional): `(line) => void`, called with a line for each retry (below), and with one when a retried request is answered. Left out, retries are silent.
+- `retryDelaysMs` (optional): the waits before each retry, in milliseconds (below). `[]` means no retry: fail at once.
+- `fetch` (optional): a `fetch` to use instead of Node's own.
+
+Make one locator and reuse it: it remembers boundary details, `default_language` values and country boundaries, so only `/reverse` is asked for every feature.
+
+Nominatim hiccups are retried as in a run (see Stopping, resuming, restarting): a request that can't connect, times out or gets HTTP 429 or 5xx is tried again, by default 10 times over about 5 minutes (`retryDelaysMs` changes that). After that `locate` rejects with a `NominatimUnavailableError` (exported), which means "try again later". Any other failure rejects with a plain `Error`. When `signal` is aborted, `locate` stops at once and rejects with the signal's reason. A point where Nominatim has no data gives `{ chain: [] }`.
+
+### `transliterateFeatures(list, options?)` and `transliterateFeature(feature, location, options?)`
+
+`transliterateFeatures` takes a list of `{ feature, location }` and resolves to `{ features, skipped, warnings }`:
+
+- `features`: one item per list item, in the same order, each with:
+  - `tags`: the feature's tags with the new ones added. It never replaces a tag the feature has, and it never changes `feature`.
+  - `added`: only the new tags. Every key is a `:x-translit` key (see What it writes).
+  - `noPrimarySource`: `true` when the feature has no usable source name. Nothing is added then.
+- `skipped`: `{ validation, emptyResult, transliterationError }`, the names left out over the whole list, counted as a run's summary counts them (see Output and exit codes).
+- `warnings`: the lines a run would print on stderr for a failed transliteration.
+
+`transliterateFeature` resolves to one feature's `{ tags, added, noPrimarySource, skipped, warnings }`.
+
+A name whose transliteration fails is skipped and counted, never a rejection; the other names are still added. A list with the same feature twice (same type and ID) rejects with a `RangeError` before anything is transliterated. Both transliterate with the copy of `transliterate-any-to-any` that `osm-transliterator` installs, as a run does.
+
+### `options`
+
+`planFeature`, `transliterateFeature` and `transliterateFeatures` take the same `options`, `{ targetLangs?: readonly Language[] }`, which does what `--target-langs` does:
+
+- Left out: all 52 languages.
+- Given: only these languages are planned and written, the copy-back of the feature's source language included (see What it writes). `sr` means `name:sr-Latn:x-translit`. Order and repeats don't matter. `[]` plans nothing.
+- The codes are the lower-case ones under Supported languages, also exported as `SUPPORTED_LANGUAGES`. TypeScript rejects other codes through the `Language` type; at run time, any other code, upper case included, throws a `RangeError` that names it, and a `targetLangs` that is not an array (such as `"fr,de"`) throws a `TypeError`.
+
+### The location
+
+`{ chain, countryCode? }`, which `locate` builds. To build one yourself:
+
+- `chain`: the administrative boundaries containing the feature, **nearest first**, the country last. `id` is the OSM type letter and ID, like `R61549`; `defaultLanguage` is the boundary's raw `default_language` tag, when it has one.
+- `countryCode`: the lower-case ISO 3166-1 alpha-2 code, used when no boundary has a `default_language`.
+- `{ chain: [] }` means "location unknown": the feature's own tags decide alone.
+
+### `planFeature(feature, location, options?)`
+
+It returns `{ fills, directWrites, noPrimarySource }` at once. `transliterateFeatures` is `planFeature` for each feature followed by these steps; code that does them itself needs all of them:
+
+- `directWrites`: values to write as they are (copy-backs, Serbian values). `countsFor` is the language the write counts towards.
+- `fills`: values to produce with `transliterate(fill.text, { from: fill.fromLanguage, to: fill.toLanguage, spelling: "established" })` from `transliterate-any-to-any`, under `fill.key`. They are **not yet** script-checked: first drop any where `validateLanguage(fill.fromLanguage, fill.text)` is false, and drop empty results after.
+- Write each key only where the feature does not have it, not even with a blank value: `planFeature` plans a name for a blank `:x-translit` value, as a run does, and the run's write then leaves the blank value in place.
+- `noPrimarySource: true` means there is nothing to write.
+
+`fill.fromLanguage`, `fill.toLanguage` and `countsFor` are typed `Language`, the language codes `transliterate-any-to-any` takes. To call that library yourself, install the same version `osm-transliterator` uses, or another version can give other results:
+
+```sh
+npm install transliterate-any-to-any
 npm ls transliterate-any-to-any
 ```
 
-`npm ls` must show a single version, with the copy under `osm-transliterator` marked `deduped`. If it lists two versions, install the one listed under `osm-transliterator` (`npm install transliterate-any-to-any@<that version>`): another version can give other results.
+`npm ls` must show a single version, with the copy under `osm-transliterator` marked `deduped`. If it lists two versions, install the one listed under `osm-transliterator` (`npm install transliterate-any-to-any@<that version>`).
 
-The example is an ES module with top-level `await` (for example a `.mts` file):
+### Exports
 
-```ts
-import { planFeature } from "osm-transliterator";
-import { type Language, transliterate, validateLanguage } from "transliterate-any-to-any";
+- Functions: `createLocator`, `transliterateFeatures`, `transliterateFeature`, `planFeature`.
+- Values: `SUPPORTED_LANGUAGES` (the 52 codes, in the order of Supported languages) and the `NominatimUnavailableError` class.
+- Types: `Feature`, `OsmType`, `FeatureLocation`, `BoundaryChainItem`, `PipelineOptions`, `Language`, `LocatedFeature`, `FeaturesTransliteration`, `FeatureNames`, `FeatureTransliteration`, `SkippedNames`, `PipelineResult`, `Fill`, `DirectWrite`, `LocatorOptions`, `Locate`, `FindCountryBoundary`, `CountryBoundary`, `Fetch`.
 
-const feature = { osmType: "N" as const, osmId: 1, tags: { place: "town", name: "Saint-Jérôme" } };
-const location = { chain: [{ id: "R61549", defaultLanguage: "fr" }], countryCode: "ca" };
-const { fills, directWrites, noPrimarySource } = planFeature(feature, location, {});
-
-const tags: Record<string, string> = { ...feature.tags };
-for (const write of directWrites) {
-  if (!(write.key in tags)) tags[write.key] = write.value;
-}
-for (const fill of fills) {
-  const from = fill.fromLanguage as Language;
-  const to = fill.toLanguage as Language;
-  if (fill.key in tags || !validateLanguage(from, fill.text)) continue;
-  tags[fill.key] = await transliterate(fill.text, { from, to, spelling: "established" });
-}
-```
-
-This gives `noPrimarySource === false`, `tags["name:fr:x-translit"] === "Saint-Jérôme"`, `tags["name:ru:x-translit"] === "Сен-Жером"`, `tags["name:sr-Latn:x-translit"] === "Sen Žerom"`, and 52 `:x-translit` keys in all.
-
-- `planFeature` does **not** check scope (What it writes): it plans names for any feature it is given. Pass only the features you want filled.
-- `location.chain`: the administrative boundaries containing the feature, **nearest first**, the country last. `id` is the OSM type letter and ID, like `R61549`; `defaultLanguage` is the boundary's raw `default_language` tag, when it has one. `countryCode` is the lower-case ISO 3166-1 alpha-2 code, used when no boundary has a `default_language`. `{ chain: [] }` means "location unknown".
-- `fills`: values to produce with `transliterate()`. They are **not yet** script-checked: drop any where `validateLanguage(fill.fromLanguage, fill.text)` is false, as above.
-- `directWrites`: values to write as they are (copy-backs, Serbian values), each only if its key is missing. `countsFor` is the language the write counts towards.
-- `options`: `{ targetLangs?: string[] }`, the normalized `--target-langs` list (lower-case, sorted, no repeats), or nothing for all 52. Every key planned is a `:x-translit` key.
-- `noPrimarySource: true` means the feature gets no writes.
-- Types exported: `Feature`, `FeatureLocation`, `BoundaryChainItem`, `PipelineOptions`, `PipelineResult`, `Fill`, `DirectWrite`. `Fill.fromLanguage` and `Fill.toLanguage` are typed `string`; cast them to the library's `Language`, as above.
-
-The database, Nominatim and worker-pool code is internal; the CLI is its only consumer.
+The database, export and worker-pool code is internal; the CLI is its only consumer.
 
 ## Notes for AI agents
 

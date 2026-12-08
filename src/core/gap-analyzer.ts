@@ -19,13 +19,13 @@ export type OsmType = "N" | "W" | "R";
 
 export type Feature = { osmType: OsmType; osmId: number; tags: Record<string, string> };
 
-export type PipelineOptions = { targetLangs?: string[] };
+export type PipelineOptions = { targetLangs?: readonly Language[] };
 
 export type Fill = {
   osmType: OsmType;
   osmId: number;
-  fromLanguage: string;
-  toLanguage: string;
+  fromLanguage: Language;
+  toLanguage: Language;
   text: string;
   key: string;
 };
@@ -35,7 +35,7 @@ export type DirectWrite = {
   osmId: number;
   key: string;
   value: string;
-  countsFor: string;
+  countsFor: Language;
 };
 
 export type GapAnalysis = { fills: Fill[]; directWrites: DirectWrite[] };

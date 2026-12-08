@@ -94,9 +94,9 @@ const planFixture = (name: FixtureName, options: PipelineOptions = DEFAULT): Pip
   return planFeature(fx.feature, fx.location, options);
 };
 
-const targetsOf = (fills: Fill[]): string[] => fills.map(fill => fill.toLanguage);
+const targetsOf = (fills: Fill[]): Language[] => fills.map(fill => fill.toLanguage);
 
-const fromLanguagesOf = (fills: Fill[]): Set<string> =>
+const fromLanguagesOf = (fills: Fill[]): Set<Language> =>
   new Set(fills.map(fill => fill.fromLanguage));
 
 const keysOf = (writes: DirectWrite[]): string[] => writes.map(write => write.key);
@@ -287,9 +287,7 @@ describe("russian-town end to end", () => {
     const result = planFixture("russian-town");
     expect(result.noPrimarySource).toBe(false);
     expect(fromLanguagesOf(result.fills)).toEqual(new Set(["ru"]));
-    const latinFills = result.fills.filter(
-      fill => languages[fill.toLanguage as Language].script === "Latn",
-    );
+    const latinFills = result.fills.filter(fill => languages[fill.toLanguage].script === "Latn");
     expect(targetsOf(latinFills)).toEqual(expect.arrayContaining(["fr", "pl", "lt", "cs"]));
     for (const fill of latinFills) expect(fill.fromLanguage).toBe("ru");
     expect(targetsOf(result.fills)).not.toContain("en");
@@ -340,9 +338,7 @@ describe("copies end to end", () => {
   it("writes the Latin-script targets outside the five unchanged", async () => {
     const result = planFixture("copies");
     const run = await runEngine([result], libraryTransliterate);
-    const latinTargets = targetsOf(result.fills).filter(code =>
-      LATIN_OUTSIDE_FIVE.includes(code as Language),
-    );
+    const latinTargets = targetsOf(result.fills).filter(code => LATIN_OUTSIDE_FIVE.includes(code));
     expect(latinTargets).toEqual(expect.arrayContaining(["fr", "de", "it"]));
     for (const to of latinTargets) expect(valueWritten(run, marker(to), "N", -6)).toBe("Brzeg");
   });

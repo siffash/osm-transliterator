@@ -1,4 +1,8 @@
-import { transliterate as libraryTransliterate, validateLanguage } from "transliterate-any-to-any";
+import {
+  type Language,
+  transliterate as libraryTransliterate,
+  validateLanguage,
+} from "transliterate-any-to-any";
 import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import { FIXTURE_NAMES, loadFixture } from "../../test/fixtures";
 import { findChainDefaultLanguage } from "./boundary-index";
@@ -43,8 +47,8 @@ type Call = { texts: string[]; options: TransliterateOptions };
 
 const fill = (
   osmId: number,
-  fromLanguage: string,
-  toLanguage: string,
+  fromLanguage: Language,
+  toLanguage: Language,
   text: string,
   key = toLanguage === "sr" ? "name:sr-Latn:x-translit" : `name:${toLanguage}:x-translit`,
   osmType: OsmType = "N",
@@ -54,7 +58,7 @@ const direct = (
   osmId: number,
   key: string,
   value: string,
-  countsFor: string,
+  countsFor: Language,
   osmType: OsmType = "N",
 ): DirectWrite => ({ osmType, osmId, key, value, countsFor });
 
