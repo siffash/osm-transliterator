@@ -2,15 +2,15 @@
 
 One command, run with the flags below, and one subcommand, `export`, given as the first argument, with flags of its own (Section 8):
 
-| Flag                                    | Purpose                                                                                                                                                        | Default                     |
-| --------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------- |
-| `--db-url <connection-string>`          | PostgreSQL connection string                                                                                                                                   | required                    |
-| `--nominatim-url <url>`                 | Base URL of the self-hosted Nominatim instance                                                                                                                 | required                    |
-| `--include-poi`                         | Also process POI classes (Section 4)                                                                                                                           | off                         |
-| `--target-langs <comma-separated list>` | Restrict output to a subset of the 52                                                                                                                          | all 52                      |
-| `--batch-size <n>`                      | Features per batch: a batch's names are transliterated and written together, in one statement, and the position is saved after each batch (Sections 3 and 3.3) | 500                         |
-| `--concurrency <n>`                     | Worker threads for transliteration only; database writes are always one at a time (Section 3.3). `1` = no worker threads                                       | `os.availableParallelism()` |
-| `--help`                                | Print a short usage of these flags, and a line for `export`, and exit immediately, before any flag validation                                                  | —                           |
+| Flag                                    | Purpose                                                                                                                                                        | Default  |
+| --------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- |
+| `--db-url <connection-string>`          | PostgreSQL connection string                                                                                                                                   | required |
+| `--nominatim-url <url>`                 | Base URL of the self-hosted Nominatim instance                                                                                                                 | required |
+| `--include-poi`                         | Also process POI classes (Section 4)                                                                                                                           | off      |
+| `--target-langs <comma-separated list>` | Restrict output to a subset of the 52                                                                                                                          | all 52   |
+| `--batch-size <n>`                      | Features per batch: a batch's names are transliterated and written together, in one statement, and the position is saved after each batch (Sections 3 and 3.3) | 500      |
+| `--concurrency <n>`                     | Worker threads for transliteration only; database writes are always one at a time (Section 3.3). `1` = no worker threads                                       | 2        |
+| `--help`                                | Print a short usage of these flags, and a line for `export`, and exit immediately, before any flag validation                                                  | —        |
 
 **`--target-langs`**: base codes separated by commas, e.g. `fr,de,sr`.
 
@@ -18,6 +18,13 @@ One command, run with the flags below, and one subcommand, `export`, given as th
 - An empty list, an empty item (`fr,,de`, or a comma at either end), or any item that isn't one of the 52 (including a code with a suffix, such as `sr-Cyrl`), is a startup error that names the offending item(s); for an empty item it quotes the whole list. The tool stops before touching the database.
 - Only the normalized list is used afterwards, and it is what the checkpoint stores and compares.
 - A list that names all 52 counts as not giving the flag at all (both mean "all 52").
+
+**`--concurrency`**: the default is a fixed 2, not the number of cores.
+
+- Each worker thread loads its own copy of the transliteration dictionaries, so every worker adds memory, even one that adds no speed.
+- Above 2 or 3 workers, Nominatim limits the speed, not transliteration. Measured on Quebec on an 8-core machine that also ran Nominatim and PostgreSQL (the first 3 minutes of a run, in features/second and peak memory): `1`: 136, 0.5 GB; `2`: 363 and 382, 1.0 GB; `3`: 406 and 403, 1.3 GB; `4`: 411, 1.4 GB; `8`: 376, 2.0 GB.
+- `1` is much slower: transliteration then runs on the main thread, and holds up the Nominatim lookups while it runs.
+- The best value depends on how fast Nominatim answers, so it differs between setups: the progress lines say when transliteration holds the run up, and suggest one more worker ("Progress" below).
 
 **Other validation, errors and exit codes.**
 
@@ -54,3 +61,8 @@ Progress: 1,500,000 of 12,000,000 features (12.5%), 250 features/second, about 1
 - The number in scope comes from one `count(*)` with the read query's conditions (Section 7, `adapter/postgres`, `countFeatures`), started right after the checkpoint check and run in the background, so that the first feature doesn't wait for it (about 12 seconds on Quebec). The run cancels it when it ends first. Until it is done, the line reads `Progress: 600 features done (still counting the features in scope), 20 features/second`. If it fails, one line says so, `Progress: could not count the features in scope, so the progress lines give no total: <error>`, and the next lines leave out the total, the share and the time left.
 - The rate counts only this run's features over the time since its feature loop started; the time left divides the features not yet done by it (`less than a minute left`, `about 40 min left`, `about 2 h 5 min left`). Below 10 features per second the rate has one decimal; below 0.1, it reads `under 0.1 features/second`. Before this run's first feature, there is no rate and no time left.
 - No line comes while a single feature takes longer (Nominatim retries print lines of their own) or while a flush waits.
+- **Held up by transliteration.** When transliteration held the run up for at least 10% of the time since the previous line (or since the start of the feature loop, for the first line), the line ends with how much, rounded to a whole percent, and one more worker to try: `Progress: 37,525 of 680,891 features (5.5%), 313 features/second, about 34 min left (transliteration held it up 39% of the time: try --concurrency 3)`. Below 10%, the line has no hint: Nominatim or the database sets the pace.
+  - At `--concurrency` 1, the time counted is every moment a `transliterate()` call is running, overlapping calls once: it runs on the main thread, so nothing else moves meanwhile.
+  - Above 1, it is the time the loop waits for the batch before to finish (Section 3, "Checkpointing") while that batch is still being transliterated. The wait for its write and save is not counted.
+  - The hint does not check the number of cores: another worker helps only if a core is free for it.
+  - In the setup measured under `--concurrency` above, over the first 2 minutes of a run, the lines said 26–55% at `1`, 17–39% at `2`, 11–16% at `3`, and gave no hint at `8`.

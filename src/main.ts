@@ -1,4 +1,3 @@
-import os from "node:os";
 import { parseArgs } from "node:util";
 import { transliterate as libraryTransliterate } from "transliterate-any-to-any";
 import { createNominatimAdapter, type Located, type NominatimAdapter } from "./adapter/nominatim";
@@ -63,6 +62,7 @@ export type CliOptions = {
 export type ParsedArgs = { help: true } | { help: false; options: CliOptions };
 
 export const DEFAULT_BATCH_SIZE = 500;
+export const DEFAULT_CONCURRENCY = 2;
 
 export const USAGE = `Usage: osm-transliterator --db-url <connection-string> --nominatim-url <url> [options]
        ${EXPORT_USAGE_LINE}
@@ -82,7 +82,7 @@ Flags:
                                  written together, in one statement, and the position is
                                  saved after each batch (default: ${DEFAULT_BATCH_SIZE})
   --concurrency <n>              Worker threads for transliteration only; 1 = no worker
-                                 threads (default: os.availableParallelism())
+                                 threads (default: ${DEFAULT_CONCURRENCY})
   --help                         Print this usage and exit
 
 A progress line goes to stderr every 30 seconds. Ctrl+C (or SIGTERM) stops after the
@@ -172,7 +172,7 @@ export const parseFlags = (args: readonly string[]): ParsedArgs => {
     nominatimUrl: requireValue("nominatim-url", values["nominatim-url"]),
     includePoi: values["include-poi"],
     batchSize: parsePositiveInteger("batch-size", values["batch-size"], DEFAULT_BATCH_SIZE),
-    concurrency: parsePositiveInteger("concurrency", values.concurrency, os.availableParallelism()),
+    concurrency: parsePositiveInteger("concurrency", values.concurrency, DEFAULT_CONCURRENCY),
   };
   if (targetLangsFlag !== undefined) {
     const targetLangs = normalizeTargetLangs(targetLangsFlag);
@@ -235,11 +235,15 @@ export type ProgressState = {
   counting: boolean;
   processedThisRun: number;
   elapsedMs: number;
+  heldUpShare?: number;
+  concurrency?: number;
 };
 
 export const PROGRESS_INTERVAL_MS = 30_000;
 
 export const NOMINATIM_LOOKUPS_IN_FLIGHT = 8;
+
+export const HELD_UP_HINT_PERCENT = 10;
 
 const CHECKPOINT_TABLE = "osm_transliterator_checkpoint";
 
@@ -507,6 +511,41 @@ type BatchCounts = { processed: number; wholeFeature: number; ignored: Map<strin
 
 const newBatch = (): BatchCounts => ({ processed: 0, wholeFeature: 0, ignored: new Map() });
 
+export const trackHeldUp = (now: () => number, concurrency: number) => {
+  let inFlight = 0;
+  let waiting = false;
+  let heldMs = 0;
+  let since = 0;
+  const held = () => inFlight > 0 && (concurrency === 1 || waiting);
+  const change = (update: () => void) => {
+    const time = now();
+    if (held()) heldMs += time - since;
+    update();
+    since = time;
+  };
+  return {
+    transliterate:
+      (transliterate: Transliterate): Transliterate =>
+      async (texts, options) => {
+        change(() => inFlight++);
+        try {
+          return await transliterate(texts, options);
+        } finally {
+          change(() => inFlight--);
+        }
+      },
+    waitFor: async (work: Promise<void>): Promise<void> => {
+      change(() => (waiting = true));
+      try {
+        await work;
+      } finally {
+        change(() => (waiting = false));
+      }
+    },
+    heldMs: (time: number): number => heldMs + (held() ? time - since : 0),
+  };
+};
+
 const formatCount = (count: number): string => count.toLocaleString("en-US");
 
 const describeRate = (perSecond: number): string => {
@@ -530,6 +569,8 @@ export const formatProgress = ({
   counting,
   processedThisRun,
   elapsedMs,
+  heldUpShare,
+  concurrency,
 }: ProgressState): string => {
   const parts: string[] = [];
   if (total === undefined) {
@@ -548,7 +589,10 @@ export const formatProgress = ({
       parts.push(describeTimeLeft((Math.max(total - done, 0) / perSecond) * 1000));
     }
   }
-  return `Progress: ${parts.join(", ")}`;
+  const line = `Progress: ${parts.join(", ")}`;
+  const percent = Math.round((heldUpShare ?? 0) * 100);
+  if (percent < HELD_UP_HINT_PERCENT || concurrency === undefined) return line;
+  return `${line} (transliteration held it up ${percent}% of the time: try --concurrency ${concurrency + 1})`;
 };
 
 export const run = async (options: RunOptions, deps: RunDeps): Promise<RunSummary> => {
@@ -599,8 +643,9 @@ const runLocked = async (
     }
     saved = savedCounts;
   }
+  const heldUp = trackHeldUp(now, options.concurrency);
   const engine = createTransliterationEngine({
-    transliterate: deps.getTransliterate(options.concurrency),
+    transliterate: heldUp.transliterate(deps.getTransliterate(options.concurrency)),
     write: postgres.write,
     warn: deps.warn,
   });
@@ -642,7 +687,7 @@ const runLocked = async (
     await current;
   };
   const startCommit = async (position: FeaturePosition): Promise<void> => {
-    await finishCommit();
+    await heldUp.waitFor(finishCommit());
     const started = commit(position, takeBatch());
     committing = started;
     started.catch((error: unknown) => {
@@ -668,6 +713,7 @@ const runLocked = async (
     );
   const pipelineOptions = { targetLangs: options.targetLangs };
   const startedAt = now();
+  let lastReport = { at: startedAt, heldMs: 0 };
   let nextReportAt = startedAt + PROGRESS_INTERVAL_MS;
   let processed = 0;
   let unsaved: FeaturePosition | undefined;
@@ -714,6 +760,8 @@ const runLocked = async (
       }
       const time = now();
       if (time >= nextReportAt) {
+        const heldMs = heldUp.heldMs(time);
+        const sinceLastReport = time - lastReport.at;
         progress(
           formatProgress({
             done: saved.processed + processed,
@@ -721,8 +769,11 @@ const runLocked = async (
             counting: inScope === undefined && !countFailed,
             processedThisRun: processed,
             elapsedMs: time - startedAt,
+            heldUpShare: sinceLastReport > 0 ? (heldMs - lastReport.heldMs) / sinceLastReport : 0,
+            concurrency: options.concurrency,
           }),
         );
+        lastReport = { at: time, heldMs };
         nextReportAt = time + PROGRESS_INTERVAL_MS;
       }
     }

@@ -6,11 +6,13 @@ import { SUPPORTED_LANGUAGES } from "./core/language-resolver";
 import {
   type CliOptions,
   DEFAULT_BATCH_SIZE,
+  DEFAULT_CONCURRENCY,
   EXIT_CODES,
   exitCodeFor,
   exitCodeForSignal,
   formatProgress,
   formatSummary,
+  HELD_UP_HINT_PERCENT,
   main,
   type MainIo,
   normalizeTargetLangs,
@@ -18,6 +20,7 @@ import {
   RESUMED_NOTE,
   type RunSummary,
   STOPPED_NOTE,
+  trackHeldUp,
   UNAVAILABLE_NOTE,
   USAGE,
   UsageError,
@@ -148,17 +151,14 @@ describe("--target-langs", () => {
 });
 
 describe("--batch-size and --concurrency", () => {
-  it("default to 500 and os.availableParallelism()", () => {
+  it("default to 500 and 2, whatever the number of cores", () => {
+    vi.spyOn(os, "availableParallelism").mockReturnValue(64);
     const options = optionsOf();
     expect(DEFAULT_BATCH_SIZE).toBe(500);
+    expect(DEFAULT_CONCURRENCY).toBe(2);
     expect(options.batchSize).toBe(500);
-    expect(options.concurrency).toBe(os.availableParallelism());
-  });
-
-  it("takes the --concurrency default from os.availableParallelism()", () => {
-    vi.spyOn(os, "availableParallelism").mockReturnValue(37);
-    expect(optionsOf().concurrency).toBe(37);
-    expect(optionsOf("--concurrency", "2").concurrency).toBe(2);
+    expect(options.concurrency).toBe(2);
+    expect(optionsOf("--concurrency", "8").concurrency).toBe(8);
   });
 
   it("take whole numbers of at least 1", () => {
@@ -594,6 +594,123 @@ describe("formatProgress", () => {
     expect(
       formatProgress({ ...state, total: seconds, processedThisRun: 30, elapsedMs: 30_000 }),
     ).toMatch(new RegExp(`, ${left}$`));
+  });
+});
+
+describe("formatProgress's hint", () => {
+  const line = "Progress: 300 of 1,000 features (30.0%), 10 features/second, about 1 min left";
+  const state = {
+    done: 300,
+    total: 1_000,
+    counting: false,
+    processedThisRun: 300,
+    elapsedMs: 30_000,
+  };
+
+  it("says how much of the time transliteration held the run up, and suggests one more worker", () => {
+    expect(formatProgress({ ...state, heldUpShare: 0.354, concurrency: 1 })).toBe(
+      `${line} (transliteration held it up 35% of the time: try --concurrency 2)`,
+    );
+    expect(formatProgress({ ...state, heldUpShare: 1, concurrency: 4 })).toBe(
+      `${line} (transliteration held it up 100% of the time: try --concurrency 5)`,
+    );
+  });
+
+  it(`starts at ${HELD_UP_HINT_PERCENT}%, after rounding`, () => {
+    expect(HELD_UP_HINT_PERCENT).toBe(10);
+    expect(formatProgress({ ...state, heldUpShare: 0.095, concurrency: 2 })).toBe(
+      `${line} (transliteration held it up 10% of the time: try --concurrency 3)`,
+    );
+    expect(formatProgress({ ...state, heldUpShare: 0.094, concurrency: 2 })).toBe(line);
+    expect(formatProgress({ ...state, heldUpShare: 0, concurrency: 2 })).toBe(line);
+  });
+
+  it("gives no hint without a concurrency", () => {
+    expect(formatProgress({ ...state, heldUpShare: 0.5 })).toBe(line);
+  });
+});
+
+describe("trackHeldUp", () => {
+  const deferred = () => {
+    let resolve!: (value: string[]) => void;
+    let reject!: (error: Error) => void;
+    const promise = new Promise<string[]>((onResolve, onReject) => {
+      resolve = onResolve;
+      reject = onReject;
+    });
+    return { promise, resolve, reject };
+  };
+
+  const setUp = (concurrency: number) => {
+    let time = 0;
+    const tracker = trackHeldUp(() => time, concurrency);
+    const calls: ReturnType<typeof deferred>[] = [];
+    const transliterate = tracker.transliterate(() => {
+      const call = deferred();
+      calls.push(call);
+      return call.promise;
+    });
+    const options = { from: "fr", to: "de", spelling: "established" } as const;
+    return {
+      tracker,
+      calls,
+      start: () => transliterate(["Montréal"], options),
+      advance: (ms: number) => {
+        time += ms;
+      },
+      at: () => tracker.heldMs(time),
+    };
+  };
+
+  it("at --concurrency 1 counts the time a transliterate call is running, overlapping calls once", async () => {
+    const { calls, start, advance, at } = setUp(1);
+    advance(1_000);
+    expect(at()).toBe(0);
+    const first = start();
+    advance(2_000);
+    const second = start();
+    advance(3_000);
+    calls[0]?.resolve(["Montreal"]);
+    await first;
+    advance(4_000);
+    expect(at()).toBe(9_000);
+    calls[1]?.reject(new Error("failed"));
+    await expect(second).rejects.toThrow("failed");
+    advance(5_000);
+    expect(at()).toBe(9_000);
+  });
+
+  it("above --concurrency 1 counts only the time the run waits for a batch while it is transliterated", async () => {
+    const { tracker, calls, start, advance, at } = setUp(2);
+    const running = start();
+    advance(2_000);
+    expect(at()).toBe(0);
+    let finish!: () => void;
+    const waiting = tracker.waitFor(
+      new Promise<void>(resolve => {
+        finish = resolve;
+      }),
+    );
+    advance(3_000);
+    expect(at()).toBe(3_000);
+    calls[0]?.resolve(["Montreal"]);
+    await running;
+    advance(4_000);
+    expect(at()).toBe(3_000);
+    finish();
+    await waiting;
+    advance(5_000);
+    expect(at()).toBe(3_000);
+  });
+
+  it("stops counting when the batch waited for fails", async () => {
+    const { tracker, start, advance, at } = setUp(2);
+    void start();
+    const waiting = tracker.waitFor(Promise.reject(new Error("write failed")));
+    advance(1_000);
+    await expect(waiting).rejects.toThrow("write failed");
+    advance(2_000);
+    expect(at()).toBe(1_000);
   });
 });
 

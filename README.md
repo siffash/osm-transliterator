@@ -165,20 +165,21 @@ The database user in `--db-url` must be able to read and update `features`, and 
 
 ### Flags
 
-| Flag                    | Meaning                                                                                      | Default                     |
-| ----------------------- | -------------------------------------------------------------------------------------------- | --------------------------- |
-| `--db-url <connection>` | PostgreSQL connection string                                                                 | required                    |
-| `--nominatim-url <url>` | Base URL of your Nominatim                                                                   | required                    |
-| `--include-poi`         | Also process `amenity`, `shop`, `tourism`, `office`, `craft`, `healthcare` features          | off                         |
-| `--target-langs <list>` | Only fill these languages, comma-separated base codes, e.g. `fr,de,sr`                       | all 52                      |
-| `--batch-size <n>`      | Features per batch: written together in one statement, position saved after each batch       | 500                         |
-| `--concurrency <n>`     | Worker threads for transliteration; `1` means none. Database writes are always one at a time | `os.availableParallelism()` |
-| `--help`                | Print usage and exit 0                                                                       |                             |
+| Flag                    | Meaning                                                                                      | Default  |
+| ----------------------- | -------------------------------------------------------------------------------------------- | -------- |
+| `--db-url <connection>` | PostgreSQL connection string                                                                 | required |
+| `--nominatim-url <url>` | Base URL of your Nominatim                                                                   | required |
+| `--include-poi`         | Also process `amenity`, `shop`, `tourism`, `office`, `craft`, `healthcare` features          | off      |
+| `--target-langs <list>` | Only fill these languages, comma-separated base codes, e.g. `fr,de,sr`                       | all 52   |
+| `--batch-size <n>`      | Features per batch: written together in one statement, position saved after each batch       | 500      |
+| `--concurrency <n>`     | Worker threads for transliteration; `1` means none. Database writes are always one at a time | 2        |
+| `--help`                | Print usage and exit 0                                                                       |          |
 
 Rules:
 
 - `--target-langs` is trimmed, lower-cased, de-duplicated and sorted (`" FR,de ,fr"` is accepted as `de,fr`). An empty list, an empty item (`fr,,de`), an unknown code, or a code with a suffix (`sr-Cyrl`) is an error.
 - `--batch-size` and `--concurrency` must be whole numbers of at least 1.
+- `--concurrency` defaults to 2, not to the number of cores. Each worker holds its own copy of the transliteration dictionaries: a run on Quebec used about 1 GB of memory at 2 and 2 GB at 8. Above 2 or 3 workers, Nominatim limits the speed, so more workers only cost memory; the progress lines say when more workers would help (see Progress). `1` is much slower (about a third of the speed on Quebec), because transliteration then holds up the Nominatim lookups.
 - `--nominatim-url` must start with `http://` or `https://`.
 - Unknown flags and positional arguments are errors.
 - All flag errors happen before the database is touched.
@@ -254,6 +255,7 @@ Progress: 1,500,000 of 12,000,000 features (12.5%), 250 features/second, about 1
 - The first number counts the features done, those before a resume included; the second, the features in scope. The rate is this run's average, and the time left is worked out from it.
 - The features in scope are counted in the background when the run starts (about 12 seconds on Quebec). Until then the line reads `Progress: 600 features done (still counting the features in scope), 20 features/second`. If the count fails, a line says so, and the next lines give no total and no time left.
 - No line comes while one feature takes longer, such as while Nominatim is retried (each retry has a line of its own).
+- When transliteration held the run up for at least 10% of the time since the line before, the line ends with a hint: `(transliteration held it up 39% of the time: try --concurrency 3)`. Another worker helps only if a core is free for it; check the features/second after the change. No hint means Nominatim or the database sets the pace, and more workers would only cost memory.
 
 The tool also saves its position after each batch of `--batch-size` features in a one-row table:
 

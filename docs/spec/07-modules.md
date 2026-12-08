@@ -86,7 +86,7 @@ What each module owns. The algorithms are in Section 3; the shapes passed betwee
     - takes the run lock first and releases it when it ends, whether it finished or failed, makes the other setup checks, and holds `features` right after setup check 2 (Section 3, "Setup checks");
     - makes sure the checkpoint table exists before reading it, compares this run's flags and inputs with a saved checkpoint's, and starts its counts from the checkpoint's (Section 3), without implementing the table's SQL itself;
     - starts `countFeatures` in the background once the checkpoint passed, prints a progress line every 30 seconds (Section 5, "Progress"), and cancels the count when it ends first;
-    - creates the engine with the real `write`, the right `transliterate` (the library's own at `--concurrency` 1, a pool-backed one above 1) and `warn`;
+    - creates the engine with the real `write`, the right `transliterate` (the library's own at `--concurrency` 1, a pool-backed one above 1), timed for the progress lines' hint (Section 5, "Progress"), and `warn`;
     - locates the features through `lookAhead`, 8 ahead (Section 3, "Locating ahead"), skipping the Nominatim call when a feature has no coordinates (using `{ chain: [] }`);
     - for each feature, in order: calls `planFeature`, counts whole-feature skips and the feature's ignored boundary entries, and hands the result to the engine;
     - puts the feature's type letter and ID in front of the message of any error that the Nominatim call or `planFeature` throws for it. Errors that come out of the engine (a failed database write, a failed worker pool) are left as they are: they already say what failed, and they can concern many features;

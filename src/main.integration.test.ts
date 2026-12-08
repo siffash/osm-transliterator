@@ -1253,11 +1253,32 @@ describe("run", () => {
       return { deps, lines };
     };
 
+    const oneBatch = () => runOptions({ batchSize: 500 });
+
+    const slowlyTransliterated = (
+      features: SeedFeature[],
+      takes: () => Promise<void>,
+    ): { deps: RunDeps; lines: string[] } => {
+      let time = 1_000_000;
+      const lines: string[] = [];
+      const deps = depsFor(postgres, fakeNominatim(features), {
+        now: () => time,
+        progress: line => lines.push(line),
+        getTransliterate: () => async (texts, options) => {
+          await takes();
+          time += 20_000;
+          return libraryTransliterateFunction(texts, options);
+        },
+      });
+      return { deps, lines };
+    };
+
+    const SEVEN_VILLAGES = [...FIVE_VILLAGES, village(6, "Westwood"), village(7, "Eastgate")];
+
     it("go out every 30 seconds with the total, the rate and the time left", async () => {
-      const features = [...FIVE_VILLAGES, village(6, "Westwood"), village(7, "Eastgate")];
-      await seed(features);
-      const { deps, lines } = clockedDeps(fakeNominatim(features), async () => 7);
-      await run(runOptions(), deps);
+      await seed(SEVEN_VILLAGES);
+      const { deps, lines } = clockedDeps(fakeNominatim(SEVEN_VILLAGES), async () => 7);
+      await run(oneBatch(), deps);
       expect(lines).toEqual([
         "Progress: 3 of 7 features (42.8%), 0.1 features/second, about 1 min left",
         "Progress: 6 of 7 features (85.7%), 0.1 features/second, less than a minute left",
@@ -1269,7 +1290,7 @@ describe("run", () => {
       await seed(FIVE_VILLAGES);
       await killAfterSecondFeature(runOptions());
       const { deps, lines } = clockedDeps(fakeNominatim(FIVE_VILLAGES));
-      await run(runOptions(), deps);
+      await run(oneBatch(), deps);
       expect(lines).toEqual([
         "Progress: 5 of 5 features (100.0%), 0.1 features/second, less than a minute left",
       ]);
@@ -1280,7 +1301,7 @@ describe("run", () => {
       const { deps, lines } = clockedDeps(fakeNominatim(FIVE_VILLAGES), async () => {
         throw new Error("canceling statement due to lock timeout");
       });
-      await run(runOptions(), deps);
+      await run(oneBatch(), deps);
       expect(lines).toEqual([
         "Progress: could not count the features in scope, so the progress lines give no total: canceling statement due to lock timeout",
         "Progress: 3 features done, 0.1 features/second",
@@ -1298,12 +1319,39 @@ describe("run", () => {
             signal?.addEventListener("abort", () => reject(signal.reason));
           }),
       );
-      const summary = await run(runOptions(), deps);
+      const summary = await run(oneBatch(), deps);
       expect(summary.processed).toBe(5);
       expect(lines).toEqual([
         "Progress: 3 features done (still counting the features in scope), 0.1 features/second",
       ]);
       expect(signals.map(signal => signal.aborted)).toEqual([true]);
+    });
+
+    it("say when transliteration held the run up at --concurrency 1, and suggest 2", async () => {
+      await seed(SEVEN_VILLAGES);
+      const { deps, lines } = slowlyTransliterated(SEVEN_VILLAGES, async () => undefined);
+      await run(runOptions({ concurrency: 1 }), deps);
+      expect(lines.length).toBeGreaterThan(0);
+      for (const line of lines) {
+        expect(line).toMatch(
+          /\d features\/second.* \(transliteration held it up 100% of the time: try --concurrency 2\)$/,
+        );
+      }
+    });
+
+    it("above --concurrency 1, say when the run waited for a batch being transliterated, and suggest one more worker", async () => {
+      await seed(SEVEN_VILLAGES);
+      const { deps, lines } = slowlyTransliterated(
+        SEVEN_VILLAGES,
+        () => new Promise(resolve => setTimeout(resolve, 200)),
+      );
+      await run(runOptions({ concurrency: 2 }), deps);
+      expect(lines.length).toBeGreaterThan(0);
+      for (const line of lines) {
+        expect(line).toMatch(
+          /\d features\/second.* \(transliteration held it up 100% of the time: try --concurrency 3\)$/,
+        );
+      }
     });
 
     it("count the features in scope with the run's --include-poi", async () => {
