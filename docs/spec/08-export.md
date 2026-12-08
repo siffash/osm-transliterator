@@ -4,12 +4,12 @@ The names a run writes stay in `features`, a table no other tool knows. `osm-tra
 
 **Command** (Section 5 introduces it):
 
-| Flag                           | Purpose                                                                     | Default  |
-| ------------------------------ | --------------------------------------------------------------------------- | -------- |
-| `--db-url <connection-string>` | PostgreSQL connection string                                                | required |
-| `--input <file>`               | The file `osm2pgsql` imported into `features`, in any format `osmium` reads | required |
-| `--output <file>`              | The file to write, always PBF; the name must end in `.pbf` (any case)       | required |
-| `--help`                       | Print the export's usage and exit immediately, before any flag validation   | —        |
+| Flag                           | Purpose                                                                         | Default  |
+| ------------------------------ | ------------------------------------------------------------------------------- | -------- |
+| `--db-url <connection-string>` | PostgreSQL connection string, best without the password (Section 5, `--db-url`) | required |
+| `--input <file>`               | The file `osm2pgsql` imported into `features`, in any format `osmium` reads     | required |
+| `--output <file>`              | The file to write, always PBF; the name must end in `.pbf` (any case)           | required |
+| `--help`                       | Print the export's usage and exit immediately, before any flag validation       | —        |
 
 - `export` is recognized only as the first argument. Everything after it is parsed with the rules of Section 5 (`util.parseArgs`, strict, no positionals, no repeated flag, `--help` found anywhere before `--`), against these flags only.
 - Flag errors, a missing `--input` file (or one that is not a file), an existing `--output` (anything at that path, a link included), a missing folder for it, and an existing `<output>.tmp` are usage errors (exit code 2), found before the database is touched.

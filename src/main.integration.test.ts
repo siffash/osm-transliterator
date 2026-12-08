@@ -940,9 +940,9 @@ describe("run", () => {
       expect(summary.transliterationErrorsByPair).toEqual({ "en->lt": 1 });
       expect(summary.totals).toEqual({ de: 3, lt: 2, ru: 3 });
       expect(formatSummary(summary)).toContain(
-        "Transliteration errors per language pair:\n  en->lt: 1\n",
+        "Failed transliterations per language pair:\n  en->lt: 1\n",
       );
-      expect(formatSummary(summary)).toContain("  transliteration error: 1\n");
+      expect(formatSummary(summary)).toContain("  names whose transliteration failed: 1\n");
       expect(
         deps.warnings.some(
           line => line.includes("en->lt") && line.includes("N2") && line.includes("Oakridge"),
@@ -1020,8 +1020,10 @@ describe("run", () => {
         emptyResult: 1,
         transliterationError: 0,
       });
-      expect(formatSummary(summary)).toContain("  no usable source (whole feature): 2\n");
-      expect(formatSummary(summary)).toContain("  empty transliteration result: 1\n");
+      expect(formatSummary(summary)).toContain("  features with no usable source name: 2\n");
+      expect(formatSummary(summary)).toContain(
+        "  names whose transliteration came back empty: 1\n",
+      );
       const written = new Set(
         writes.flatMap(batch => batch.entries.map(e => `${e.osmType}${e.osmId}`)),
       );
@@ -1378,7 +1380,7 @@ describe("run", () => {
       );
       expect(summary.totals).toEqual({ de: 0, lt: 0, ru: 0 });
       expect(formatSummary(summary)).toContain(
-        "Names filled per language:\n  de: 0\n  lt: 0\n  ru: 0\nSkips:",
+        "Names filled per language:\n  de: 0\n  lt: 0\n  ru: 0\nSkipped:",
       );
 
       await resetDatabase(db.client);
@@ -1647,7 +1649,7 @@ describe("run", () => {
   });
 
   describe("ignored boundary entries", () => {
-    it("adds up each feature's ignored entries in the summary and prints them on one line", async () => {
+    it("adds up each feature's ignored entries in the summary and prints them", async () => {
       await seed(FIVE_VILLAGES);
       const nominatim = fakeNominatim(FIVE_VILLAGES, {
         ignored: { N1: ["country", "6"], N2: ["6", "country"], N4: ["country"] },
@@ -1655,13 +1657,11 @@ describe("run", () => {
       const summary = await run(runOptions(), depsFor(postgres, nominatim));
       expect(summary.ignoredEntries).toEqual({ "6": 2, country: 3 });
       const lines = formatSummary(summary).split("\n");
-      const line = lines.find(text => text.includes("admin_level"));
-      expect(line).toBeDefined();
-      expect(line).toContain("6: 2");
-      expect(line).toContain("country: 3");
+      expect(lines.find(text => text.includes("admin_level"))).toMatch(/per admin_level: 6: 2$/);
+      expect(lines).toContain("Features without a country boundary: 3");
     });
 
-    it("prints no such line when there are none", async () => {
+    it("prints no such lines when there are none", async () => {
       await seed(FIVE_VILLAGES);
       const summary = await run(runOptions(), depsFor(postgres, fakeNominatim(FIVE_VILLAGES)));
       expect(summary.ignoredEntries).toEqual({});

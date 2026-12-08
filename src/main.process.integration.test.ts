@@ -510,8 +510,8 @@ describe("the built CLI as a child process", () => {
       expect(result.stdout).not.toContain("injected failure");
       expect(result.stdout).toContain("  de: 1\n");
       expect(result.stdout).toContain("  ru: 0\n");
-      expect(result.stdout).toContain("  transliteration error: 1\n");
-      expect(result.stdout).toContain("Transliteration errors per language pair:\n  en->ru: 1\n");
+      expect(result.stdout).toContain("  names whose transliteration failed: 1\n");
+      expect(result.stdout).toContain("Failed transliterations per language pair:\n  en->ru: 1\n");
       const tags = (await readAllTags(db.client)).N1;
       expect(tags["name:de:x-translit"]).toBe("Lakeview");
       expect(tags["name:ru:x-translit"]).toBeUndefined();

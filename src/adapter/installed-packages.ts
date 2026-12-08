@@ -2,7 +2,7 @@ import { readFileSync, realpathSync } from "node:fs";
 import { findPackageJSON } from "node:module";
 import { pathToFileURL } from "node:url";
 
-const NAME_NEUTRAL_PACKAGES = new Set(["pg"]);
+const NAME_NEUTRAL_PACKAGES = new Set(["pg", "pg-connection-string", "pgpass"]);
 
 const DEPENDENCY_FIELDS = ["dependencies", "optionalDependencies", "peerDependencies"];
 

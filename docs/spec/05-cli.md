@@ -4,13 +4,19 @@ One command, run with the flags below, and one subcommand, `export`, given as th
 
 | Flag                                    | Purpose                                                                                                                                                        | Default  |
 | --------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- |
-| `--db-url <connection-string>`          | PostgreSQL connection string                                                                                                                                   | required |
+| `--db-url <connection-string>`          | PostgreSQL connection string, best without the password (below)                                                                                                | required |
 | `--nominatim-url <url>`                 | Base URL of the self-hosted Nominatim instance                                                                                                                 | required |
 | `--include-poi`                         | Also process POI classes (Section 4)                                                                                                                           | off      |
 | `--target-langs <comma-separated list>` | Restrict output to a subset of the 52                                                                                                                          | all 52   |
 | `--batch-size <n>`                      | Features per batch: a batch's names are transliterated and written together, in one statement, and the position is saved after each batch (Sections 3 and 3.3) | 500      |
 | `--concurrency <n>`                     | Worker threads for transliteration only; database writes are always one at a time (Section 3.3). `1` = no worker threads                                       | 2        |
 | `--help`                                | Print a short usage of these flags, and a line for `export`, and exit immediately, before any flag validation                                                  | —        |
+
+**`--db-url`**: a PostgreSQL connection string, read by `pg-connection-string` as `pg` reads it, for both the run and `export`.
+
+- Its password, when it has one, is used first; otherwise `PGPASSWORD`, which `pg` reads itself; otherwise, only when the server asks for one, the password file (`~/.pgpass`, or `PGPASSFILE`), read with `pgpass`. Unlike libpq, `pgpass` skips the file while `PGPASSWORD` is set, even to an empty string, and for a Unix socket it matches the host field against the socket directory only, where libpq also takes `localhost` for its default socket directory. The adapter reads the file itself, through `pg`'s `password` function, because `pg`'s own reading of it prints a deprecation warning on stderr.
+- When the server asks for a password and none of them has one, the error says to set `PGPASSWORD` or add a line to `~/.pgpass` (exit 1), instead of `pg`'s `client password must be a string`.
+- `--help` and the README say to leave the password out of `--db-url`: a password there shows in the process list for every user of the machine.
 
 **`--target-langs`**: base codes separated by commas, e.g. `fr,de,sr`.
 
@@ -46,7 +52,8 @@ One command, run with the flags below, and one subcommand, `export`, given as th
   - This includes `sr` (from `name:sr-Latn:x-translit`) and copy-backs, each under its own language and added to that language's fills.
   - Each key belongs to one language (a bucket's `toLanguage`, a direct write's `countsFor`), so each key's count goes to one language.
 - **Skips per reason**: failed validation; no usable source (whole-feature skip: such a feature gets no write at all, Section 3.3); empty transliteration result (the call worked but gave nothing to write, Section 3.3); transliteration error (the text's own `transliterate()` call failed, Section 3.3). Transliteration errors are also listed per language pair, only if there are any.
-- **Only if there are any**: the administrative entries ignored for lacking an OSM ID or a usable `admin_level`, per `admin_level` (Section 7.1 step 3); and, under the name "country", the features for which no country boundary could be read (Section 7.1 step 5).
+- **Only if there are any**: the administrative entries ignored for lacking an OSM ID or a usable `admin_level`, per `admin_level` (Section 7.1 step 3); and, on a line of its own, the features for which no country boundary could be read (counted under `country`, Section 7.1 step 5).
+- The summary is for the operator, so its labels are plain words, not the spec's terms: `Skipped:` lists `names whose source text failed the check for its language`, `features with no usable source name`, `names whose transliteration came back empty` and `names whose transliteration failed`, then `Failed transliterations per language pair:`; the boundary lines read `Boundaries left out of the default_language lookup, as Nominatim gave them no OSM ID or no numeric admin_level, per admin_level: …` and `Features without a country boundary: …`.
 - Skips are not logged one by one during the run, except transliteration errors: each is reported on stderr as it happens (Section 3.3, at most 10 lines per language pair). Otherwise only these counts are reported.
 - The counters are saved with each checkpoint and a resume starts from them (Section 3, "Checkpointing"), so the summary of a resumed run covers the whole run. A resumed run says so in a first line: `Resumed run: the counts below include the work saved before the resume.`
 - A run stopped by a signal prints the summary too, with this line above everything else: `Stopped before the end: the counts below cover the work up to the saved position. Rerun the same command to resume.`

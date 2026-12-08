@@ -32,7 +32,7 @@ const writePackage = (
 };
 
 describe("readInstalledPackages", () => {
-  it("lists this package and the libraries it transliterates with, but not pg", () => {
+  it("lists this package and the libraries it transliterates with, but not pg or what reads the connection settings", () => {
     const packages = readInstalledPackages();
     const ownVersion = versionOf(new URL("../../package.json", import.meta.url));
     const libraryVersion = versionOf(
@@ -42,7 +42,7 @@ describe("readInstalledPackages", () => {
     expect(packages).toContain(`transliterate-any-to-any@${libraryVersion}`);
     expect(packages.some(item => item.startsWith("aromanize@"))).toBe(true);
     expect(packages.some(item => item.startsWith("@baxvis/serbian-transliteration@"))).toBe(true);
-    expect(packages.filter(item => /^pg(-|@)/.test(item))).toEqual([]);
+    expect(packages.filter(item => /^(pg|pgpass|split2)(-|@)/.test(item))).toEqual([]);
     expect(packages).toEqual([...new Set(packages)].sort());
   });
 

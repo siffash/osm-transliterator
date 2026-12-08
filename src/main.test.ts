@@ -471,11 +471,11 @@ describe("formatSummary", () => {
         "  de: 3",
         "  fr: 12",
         "  sr: 0",
-        "Skips:",
-        "  failed validation: 1",
-        "  no usable source (whole feature): 4",
-        "  empty transliteration result: 2",
-        "  transliteration error: 0",
+        "Skipped:",
+        "  names whose source text failed the check for its language: 1",
+        "  features with no usable source name: 4",
+        "  names whose transliteration came back empty: 2",
+        "  names whose transliteration failed: 0",
         "",
       ].join("\n"),
     );
@@ -483,7 +483,7 @@ describe("formatSummary", () => {
 
   it("says so when nothing was filled", () => {
     expect(formatSummary(summaryOf({ totals: {} }))).toContain(
-      "Names filled per language:\n  (none)\nSkips:",
+      "Names filled per language:\n  (none)\nSkipped:",
     );
   });
 
@@ -495,19 +495,31 @@ describe("formatSummary", () => {
       }),
     );
     expect(text).toContain(
-      "  transliteration error: 3\nTransliteration errors per language pair:\n  en->fr: 2\n  ru->lt: 1\n",
+      "  names whose transliteration failed: 3\nFailed transliterations per language pair:\n  en->fr: 2\n  ru->lt: 1\n",
     );
     expect(formatSummary(summaryOf())).not.toContain("per language pair");
   });
 
-  it("prints one line of ignored boundary entries, levels in order, then unknown and country", () => {
+  it("prints the left-out boundaries, levels in order then unknown, and then the features without a country boundary", () => {
     const text = formatSummary(
       summaryOf({ ignoredEntries: { country: 3, unknown: 1, "10": 4, "6": 2 } }),
     );
-    const lines = text.split("\n").filter(line => line.includes("admin_level"));
-    expect(lines).toHaveLength(1);
-    expect(lines[0]).toMatch(/: 6: 2, 10: 4, unknown: 1, country: 3$/);
-    expect(formatSummary(summaryOf())).not.toContain("admin_level");
+    expect(text.split("\n").slice(-3)).toEqual([
+      "Boundaries left out of the default_language lookup, as Nominatim gave them no OSM ID " +
+        "or no numeric admin_level, per admin_level: 6: 2, 10: 4, unknown: 1",
+      "Features without a country boundary: 3",
+      "",
+    ]);
+  });
+
+  it("prints each of those two lines only when it has something to count", () => {
+    const levelsOnly = formatSummary(summaryOf({ ignoredEntries: { "6": 2 } }));
+    expect(levelsOnly).toContain("per admin_level: 6: 2\n");
+    expect(levelsOnly).not.toContain("country boundary");
+    const countryOnly = formatSummary(summaryOf({ ignoredEntries: { country: 2 } }));
+    expect(countryOnly).toMatch(/\nFeatures without a country boundary: 2\n$/);
+    expect(countryOnly).not.toContain("admin_level");
+    expect(formatSummary(summaryOf())).not.toMatch(/admin_level|country boundary/);
   });
 
   it("puts the resume note at the top of a resumed run only", () => {

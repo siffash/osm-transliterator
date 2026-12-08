@@ -73,7 +73,8 @@ human ones. The export command writes them into a copy of the .osm.pbf file; see
 osm-transliterator export --help.
 
 Flags:
-  --db-url <connection-string>   PostgreSQL connection string (required)
+  --db-url <connection-string>   PostgreSQL connection string (required); leave the
+                                 password out and give it in ~/.pgpass or PGPASSWORD
   --nominatim-url <url>          Base URL of the self-hosted Nominatim instance (required)
   --include-poi                  Also process POI classes (default: off)
   --target-langs <list>          Comma-separated subset of the 52 languages, e.g. fr,de,sr
@@ -798,16 +799,14 @@ const runLocked = async (
   };
 };
 
-const ignoredKeyRank = (key: string): [number, number] => {
-  if (key === "country") return [2, 0];
-  if (key === "unknown") return [1, 0];
+const levelRank = (key: string): [number, number] => {
   const level = Number(key);
   return Number.isFinite(level) ? [0, level] : [1, 0];
 };
 
-const compareIgnoredKeys = (a: string, b: string): number => {
-  const [groupA, levelA] = ignoredKeyRank(a);
-  const [groupB, levelB] = ignoredKeyRank(b);
+const compareLevels = (a: string, b: string): number => {
+  const [groupA, levelA] = levelRank(a);
+  const [groupB, levelB] = levelRank(b);
   return groupA - groupB || levelA - levelB || a.localeCompare(b);
 };
 
@@ -827,24 +826,26 @@ export const formatSummary = (summary: RunSummary): string => {
   if (languages.length === 0) lines.push("  (none)");
   for (const language of languages) lines.push(`  ${language}: ${summary.totals[language]}`);
   lines.push(
-    "Skips:",
-    `  failed validation: ${summary.skips.validation}`,
-    `  no usable source (whole feature): ${summary.skips.wholeFeature}`,
-    `  empty transliteration result: ${summary.skips.emptyResult}`,
-    `  transliteration error: ${summary.skips.transliterationError}`,
+    "Skipped:",
+    `  names whose source text failed the check for its language: ${summary.skips.validation}`,
+    `  features with no usable source name: ${summary.skips.wholeFeature}`,
+    `  names whose transliteration came back empty: ${summary.skips.emptyResult}`,
+    `  names whose transliteration failed: ${summary.skips.transliterationError}`,
   );
   const pairs = Object.keys(summary.transliterationErrorsByPair).sort();
   if (pairs.length > 0) {
-    lines.push("Transliteration errors per language pair:");
+    lines.push("Failed transliterations per language pair:");
     for (const pair of pairs) lines.push(`  ${pair}: ${summary.transliterationErrorsByPair[pair]}`);
   }
-  const ignored = Object.keys(summary.ignoredEntries).sort(compareIgnoredKeys);
-  if (ignored.length > 0) {
+  const { country, ...levels } = summary.ignoredEntries;
+  const levelKeys = Object.keys(levels).sort(compareLevels);
+  if (levelKeys.length > 0) {
     lines.push(
-      "Ignored boundary entries per admin_level, and features without a country boundary " +
-        `(under country): ${ignored.map(key => `${key}: ${summary.ignoredEntries[key]}`).join(", ")}`,
+      "Boundaries left out of the default_language lookup, as Nominatim gave them no OSM ID " +
+        `or no numeric admin_level, per admin_level: ${levelKeys.map(key => `${key}: ${levels[key]}`).join(", ")}`,
     );
   }
+  if (country !== undefined) lines.push(`Features without a country boundary: ${country}`);
   return `${lines.join("\n")}\n`;
 };
 

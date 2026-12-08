@@ -1,4 +1,6 @@
 import pg from "pg";
+import { parseIntoClientConfig } from "pg-connection-string";
+import pgpass from "pgpass";
 import type { Feature, OsmType } from "../core/gap-analyzer";
 import type { Write, WriteBatch } from "../core/transliteration-engine";
 import type { CountryBoundary } from "./nominatim";
@@ -441,12 +443,33 @@ const toFeatureRow = (row: PageRow): FeatureRow => ({
   lon: row.lon,
 });
 
+export const NO_PASSWORD_MESSAGE =
+  "The database asks for a password, and none was given: set PGPASSWORD, or add a line " +
+  'for this connection to ~/.pgpass (README, "Database password").';
+
+type PasswordLookup = { host?: string; port?: number; database?: string; user?: string };
+
+const passwordFromFile = async (lookup?: PasswordLookup): Promise<string> => {
+  const password = await new Promise<string | undefined>(resolve => pgpass(lookup ?? {}, resolve));
+  if (password === undefined) throw new Error(NO_PASSWORD_MESSAGE);
+  return password;
+};
+
+export const connectionConfig = (
+  dbUrl: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): pg.ClientConfig => {
+  const config = parseIntoClientConfig(dbUrl);
+  return config.password || env.PGPASSWORD ? config : { ...config, password: passwordFromFile };
+};
+
 export const createPostgresAdapter = ({
   dbUrl,
   featuresLockTimeoutMs = FEATURES_LOCK_TIMEOUT_MS,
 }: PostgresAdapterOptions): PostgresAdapter => {
+  const connection = connectionConfig(dbUrl);
   const pool = new pg.Pool({
-    connectionString: dbUrl,
+    ...connection,
     onConnect: async client => {
       await client.query(`SET lock_timeout = ${featuresLockTimeoutMs}`);
     },
@@ -485,7 +508,7 @@ export const createPostgresAdapter = ({
   };
 
   const newClient = (applicationName = LOCK_APPLICATION): pg.Client => {
-    const client = new pg.Client({ connectionString: dbUrl, application_name: applicationName });
+    const client = new pg.Client({ application_name: applicationName, ...connection });
     client.on("error", () => undefined);
     lockClients.add(client);
     return client;

@@ -163,11 +163,21 @@ After a folder install, use `npx osm-transliterator` from that folder in place o
 
 The database user in `--db-url` must be able to read and update `features`, and to create a table in the database (the checkpoint table, created on the first run).
 
+### Database password
+
+A password in `--db-url` (`postgresql://mapper:secret@db.example.org/osm`) shows in the process list (`ps`) for every user of the machine while the run goes, and it stays in your shell history. Leave it out of the URL, and give it the way `psql` takes it:
+
+- **`~/.pgpass`** (best): add a line per connection with an editor, `host:port:database:user:password`, where `*` matches anything (for a Unix socket, the host is the socket directory). The file must be readable only by you (`chmod 600 ~/.pgpass`); otherwise it is ignored, with a warning. `PGPASSFILE` names another file; on Windows it is `%APPDATA%\postgresql\pgpass.conf`. With the line `db.example.org:5432:osm:mapper:secret`, run with `--db-url postgresql://mapper@db.example.org/osm`.
+
+- **`PGPASSWORD`**: other users can't see it in `ps`, but PostgreSQL advises against it, since some systems show a process's environment to other users. Set it without a trace in your history, for example with `read -rs PGPASSWORD && export PGPASSWORD` in bash or zsh.
+
+A password in `--db-url` still works, and comes first, then `PGPASSWORD`, then the file. While `PGPASSWORD` is set, even to nothing, the file is not read. When the database asks for a password and none of them has one, the run stops with exit 1: `The database asks for a password, and none was given: …`. The same holds for `export`.
+
 ### Flags
 
 | Flag                    | Meaning                                                                                      | Default  |
 | ----------------------- | -------------------------------------------------------------------------------------------- | -------- |
-| `--db-url <connection>` | PostgreSQL connection string                                                                 | required |
+| `--db-url <connection>` | PostgreSQL connection string, best without the password (see Database password)              | required |
 | `--nominatim-url <url>` | Base URL of your Nominatim                                                                   | required |
 | `--include-poi`         | Also process `amenity`, `shop`, `tourism`, `office`, `craft`, `healthcare` features          | off      |
 | `--target-langs <list>` | Only fill these languages, comma-separated base codes, e.g. `fr,de,sr`                       | all 52   |
@@ -229,17 +239,19 @@ Names filled per language:
   ka: 2
   ru: 2
   sr: 2
-Skips:
-  failed validation: 0
-  no usable source (whole feature): 0
-  empty transliteration result: 0
-  transliteration error: 0
-Ignored boundary entries per admin_level, and features without a country boundary (under country): country: 2
+Skipped:
+  names whose source text failed the check for its language: 0
+  features with no usable source name: 0
+  names whose transliteration came back empty: 0
+  names whose transliteration failed: 0
+Features without a country boundary: 2
 ```
 
 - Each total counts rows actually changed, not values attempted.
-- `Transliteration errors per language pair:` follows `Skips:` only when there are any.
-- The `Ignored boundary entries …` line appears only when it has something to count. The numbered keys are Nominatim boundary entries ignored for lacking an OSM ID or a numeric `admin_level`. `country` counts features that got no country boundary: Nominatim gave no country code, or `features` holds no country relation for it. It is large on a database without the country relation, which is normal for a hand-made test database.
+- A name is skipped when its source text doesn't pass the library's check for its own language (`validateLanguage`), when the transliteration gives back nothing, or when it fails. A feature with no usable source name gets no names at all. A later run fills in what was skipped once the cause is gone.
+- `Failed transliterations per language pair:` follows the skips only when there are any.
+- `Boundaries left out of the default_language lookup …` appears only when it has something to count: the administrative boundaries that Nominatim gave without an OSM ID or a numeric `admin_level`, so their `default_language` could not be read, counted per `admin_level` (`unknown` when there is none).
+- `Features without a country boundary` appears only when it has something to count: Nominatim gave no country code, or `features` holds no country relation for it. It is large on a database without the country relation, which is normal for a hand-made test database.
 - `Features processed` counts the in-scope features done.
 - The counts are saved with the position, so after a resume they cover the whole run, and the first line is `Resumed run: the counts below include the work saved before the resume.` One exception: names written after the last saved position by a run that stopped without saving it (a crash, a kill, a failure, a second Ctrl+C) are usually left out.
 - After a stop by Ctrl+C or SIGTERM, the first line is `Stopped before the end: the counts below cover the work up to the saved position. Rerun the same command to resume.`
@@ -292,7 +304,7 @@ Names already written are never replaced, so a run made with the wrong inputs co
 - **Same extract.** At the start, `osm2pgsql_properties.current_timestamp` in the database must equal `data_updated` from Nominatim's `/status`. Nominatim takes that date from its own osm2pgsql import, so the two match only when both were imported from the same file and Nominatim has not been updated since. A database without `osm2pgsql_properties` (osm2pgsql older than 1.9, or a table made by hand) is refused.
 - **Nominatim's import style.** At the start, the tool takes the administrative boundary relation with the lowest ID that has a name, a geometry and a `default_language` in `features`, and asks Nominatim's `/lookup` for it. If Nominatim gives no `default_language` for it, Nominatim was not imported with the `extratags` style, and the run stops. If Nominatim does not know that relation at all, the tool only prints a warning on stderr and goes on. If no boundary in `features` has a `default_language`, there is nothing to check.
 - **Nothing changes during the run.** The data date is checked again before every checkpoint is saved, and before the checkpoint is deleted at the end, together with the identity of the `features` table, which a re-import or a restore changes. When either changed, the run stops and the checkpoint stays at its last position.
-- **Nothing changes between resumes.** The checkpoint row also stores, in its `inputs` column, the data date, the identity of the `features` table, and the name and version of every installed package that can change the names written (this package and its transliteration libraries, recursively; not `pg`). A resume is refused when any of them differs, with a message naming each change. A row saved by an earlier version of the tool, which stored no inputs and no counts, is refused too, and so is one saved by an earlier version's run without `--prefixed`, which wrote plain `name:<lang>` keys (that flag is gone: every name now goes under its marker key).
+- **Nothing changes between resumes.** The checkpoint row also stores, in its `inputs` column, the data date, the identity of the `features` table, and the name and version of every installed package that can change the names written (this package and its transliteration libraries, recursively; not `pg`, `pg-connection-string` or `pgpass`, which only connect to the database). A resume is refused when any of them differs, with a message naming each change. A row saved by an earlier version of the tool, which stored no inputs and no counts, is refused too, and so is one saved by an earlier version's run without `--prefixed`, which wrote plain `name:<lang>` keys (that flag is gone: every name now goes under its `:x-translit` key).
 
 Either put back what changed and rerun the same command to resume, or start over: delete the checkpoint row (`DELETE FROM osm_transliterator_checkpoint;`) and run again on a fresh import of `features`.
 
@@ -310,7 +322,7 @@ What is still up to you:
 ## What it writes
 
 - **Scope.** Features with a `name` or any `name:*` key, and at least one of: `place`, `boundary=administrative`, `natural`, `highway`, `waterway` (or a `type=waterway` relation), `historic`, `leisure`, `man_made`, `aeroway`, `railway`. With `--include-poi`, also `amenity`, `shop`, `tourism`, `office`, `craft`, `healthcare`. No other feature is changed.
-- **Source language.** Taken, in order, from: the nearest boundary's `default_language` (or the country's single official language when no boundary has one); a single `name:<lang>` tag equal to `name`; the letters of `name`; a fixed order of the feature's own language tags (the list under Supported languages); and last, a guess from the letters of a tag whose script does not fit its language. A feature where none of these finds anything gets no write at all (`no usable source`).
+- **Source language.** Taken, in order, from: the nearest boundary's `default_language` (or the country's single official language when no boundary has one); a single `name:<lang>` tag equal to `name`; the letters of `name`; a fixed order of the feature's own language tags (the list under Supported languages); and last, a guess from the letters of a tag whose script does not fit its language. A feature where none of these finds anything gets no write at all (`features with no usable source name` in the summary).
 - **Keys.** Every name is written as `name:<lang>:x-translit` (Serbian: `name:sr-Latn:x-translit`), only where that key is missing. A language counts as present, and gets nothing, when it has a valid `name:<lang>` tag (or a variant such as `name:de-AT`) or its `:x-translit` key. A value that fails its language's script check, such as a pinyin `name:zh`, makes the language missing: the generated name then goes next to it, and the mapper's value stays.
 - **Copy-back.** The source language itself gets the source text as `name:<source>:x-translit`, when it has no valid name of its own (for example when the source was the bare `name`). Not for `sr`, which has its own rule.
 - **Other languages.** A missing language with a non-Latin script is transliterated from an existing tag in the same script when the feature has one (e.g. `name:uk` from `name:ru`), otherwise from the source. Latin-script languages always come from the source: most keep a Latin name unchanged, while `az`, `lt`, `lv`, `sq` and `sr` re-spell it by its pronunciation in the source language.
@@ -333,21 +345,21 @@ The export needs `osmium` on `PATH` (Homebrew: `brew install osmium-tool`; Debia
 
 **Never upload the output to openstreetmap.org.** Its names are generated, which OpenStreetMap's rules on imports and automated edits do not allow.
 
-| Flag                    | Meaning                                         | Default  |
-| ----------------------- | ----------------------------------------------- | -------- |
-| `--db-url <connection>` | PostgreSQL connection string                    | required |
-| `--input <file>`        | The file osm2pgsql imported into `features`     | required |
-| `--output <file>`       | The `.pbf` file to write; it must not exist yet | required |
-| `--help`                | Print usage and exit 0                          |          |
+| Flag                    | Meaning                                                                         | Default  |
+| ----------------------- | ------------------------------------------------------------------------------- | -------- |
+| `--db-url <connection>` | PostgreSQL connection string, best without the password (see Database password) | required |
+| `--input <file>`        | The file osm2pgsql imported into `features`                                     | required |
+| `--output <file>`       | The `.pbf` file to write; it must not exist yet                                 | required |
+| `--help`                | Print usage and exit 0                                                          |          |
 
 What the output holds:
 
 - Every object of the input, in the same order, with its coordinates, members, version and timestamp unchanged, and all its tags.
-- Added: every `name:<lang>:x-translit` (and `name:sr-Latn:x-translit`) key that `features` has and the file lacks, and the plain key of every marker the object then has, one the file already had included (`name:<lang>`; `name:sr-Latn` for Serbian), where the object has no value of its own there, after the object's own tags, sorted by key. Nothing else changes.
+- Added: every `name:<lang>:x-translit` (and `name:sr-Latn:x-translit`) key that `features` has and the file lacks, and, under the plain key (`name:<lang>`; `name:sr-Latn` for Serbian), the value of every such key the object then has, one the file already had included, where the object has no value of its own there, after the object's own tags, sorted by key. Nothing else changes.
 - The input's bounding box and replication fields (timestamp, sequence number and base URL) in the header, which also says the file is sorted.
 - To bring the names up to date with newer OSM data, import a newer extract, run, and export again. Don't apply the extract's change files to the output.
 
-**Generated names under their own keys.** A run writes the names under `name:<lang>:x-translit` (`name:sr-Latn:x-translit` for Serbian). The export writes each such value under the plain key too (`name:<lang>`; `name:sr-Latn` for Serbian), only where the object has no value of its own there, and keeps the marker beside it, so a style can still tell generated names from human ones. The database keeps only the `:x-translit` keys, so later runs never take them as sources.
+**Generated names under their own keys.** A run writes the names under `name:<lang>:x-translit` (`name:sr-Latn:x-translit` for Serbian). The export writes each such value under the plain key too (`name:<lang>`; `name:sr-Latn` for Serbian), only where the object has no value of its own there, and keeps the `:x-translit` key beside it, so a style can still tell generated names from human ones. The database keeps only the `:x-translit` keys, so later runs never take them as sources.
 
 **Serving tiles straight from PostGIS** (Martin, pg_tileserv and the like) needs no export: the names are in `features`. For example:
 

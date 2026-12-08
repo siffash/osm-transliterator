@@ -61,17 +61,19 @@ export const EXPORT_USAGE_LINE = `osm-transliterator export --db-url <connection
 
 export const EXPORT_USAGE = `Usage: ${EXPORT_USAGE_LINE}
 
-Writes a copy of the .osm.pbf file that features was imported from, with the names
-a run generated added: every name:<lang>:x-translit (and name:sr-Latn:x-translit)
-key that features has and the file lacks; and the value of every marker the object
-then has, also under the plain key (name:<lang>, and name:sr-Latn) where the object
-has none. Every other tag, object and coordinate is copied unchanged. Run it once a
-run has finished. The output is for your own maps and tiles; never upload it to
+Writes a copy of the .osm.pbf file that the features table was imported from, with
+the generated names added: every name:<lang>:x-translit (and name:sr-Latn:x-translit)
+tag that the table has and the file lacks. Where an object then has such a tag but
+no plain name:<lang> (or name:sr-Latn), its value goes under the plain key too.
+Every other tag, object and coordinate is copied unchanged. Run it once a run has
+finished. The output is for your own maps and tiles; never upload it to
 openstreetmap.org.
 
 Flags:
-  --db-url <connection-string>   PostgreSQL connection string (required)
-  --input <file>                 The file osm2pgsql imported into features (required)
+  --db-url <connection-string>   PostgreSQL connection string (required); leave the
+                                 password out and give it in ~/.pgpass or PGPASSWORD
+  --input <file>                 The file osm2pgsql imported into the features table
+                                 (required)
   --output <file>                The .pbf file to write; it must not exist yet (required)
   --help                         Print this usage and exit
 
@@ -80,8 +82,8 @@ Ctrl+C (or SIGTERM) stops the export without writing the output file.
 
 Exit codes:
   0    written, or --help
-  1    the input file does not match features, a run is unfinished, osmium failed,
-       or another error that needs a fix
+  1    the input file does not match the features table, a run is unfinished,
+       osmium failed, or another error that needs a fix
   2    invalid flags, a missing input file, or an output file that already exists
   3    the database could not be reached; rerun later
   130  stopped by Ctrl+C (SIGINT); no output file was written
