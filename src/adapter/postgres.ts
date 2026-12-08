@@ -343,36 +343,46 @@ WHERE locktype = 'advisory'
   AND granted
 LIMIT 1`;
 
-const WRITE_SQL = `UPDATE features f SET tags = tags || jsonb_build_object($3::text, u.v)
-FROM unnest($1::char(1)[], $2::bigint[], $4::text[]) AS u(osm_type, id, v)
-WHERE f.osm_type = u.osm_type AND f.osm_id = u.id AND NOT (f.tags ? $3::text)`;
+const WRITE_SQL = `UPDATE features f SET tags = a.added || f.tags
+FROM (
+  SELECT g.osm_type, g.osm_id, u.tags - ARRAY(SELECT jsonb_object_keys(g.tags)) AS added
+  FROM unnest($1::char(1)[], $2::bigint[], $3::jsonb[]) AS u(osm_type, id, tags)
+  JOIN features g ON g.osm_type = u.osm_type AND g.osm_id = u.id
+) AS a
+WHERE f.osm_type = a.osm_type AND f.osm_id = a.osm_id AND a.added <> '{}'::jsonb
+RETURNING ARRAY(SELECT jsonb_object_keys(a.added)) AS keys`;
 
 export const buildWriteQuery = ({
-  key,
   entries,
-}: WriteBatch): { text: string; values: [string[], number[], string, string[]] } => ({
+}: WriteBatch): { text: string; values: [string[], number[], string[]] } => ({
   text: WRITE_SQL,
   values: [
     entries.map(entry => entry.osmType),
     entries.map(entry => entry.osmId),
-    key,
-    entries.map(entry => entry.value),
+    entries.map(entry => JSON.stringify(entry.tags)),
   ],
 });
 
-const entryCount = (count: number): string => `${count} ${count === 1 ? "entry" : "entries"}`;
+const featureCount = (count: number): string => `${count} ${count === 1 ? "feature" : "features"}`;
 
-const assertNoDuplicateFeatures = ({ key, entries }: WriteBatch): void => {
+const describeBatch = ({ entries }: WriteBatch): string =>
+  `Writing names to ${featureCount(entries.length)}`;
+
+const assertNoDuplicateFeatures = (batch: WriteBatch): void => {
   const seen = new Set<string>();
-  for (const { osmType, osmId } of entries) {
+  for (const { osmType, osmId } of batch.entries) {
     const id = `${osmType}${osmId}`;
     if (seen.has(id)) {
-      throw new Error(
-        `${key} (${entryCount(entries.length)}): the batch lists ${id} more than once`,
-      );
+      throw new Error(`${describeBatch(batch)}: the batch lists ${id} more than once`);
     }
     seen.add(id);
   }
+};
+
+const countKeys = (rows: { keys: string[] }[]): Record<string, number> => {
+  const counts = new Map<string, number>();
+  for (const { keys } of rows) for (const key of keys) counts.set(key, (counts.get(key) ?? 0) + 1);
+  return Object.fromEntries(counts);
 };
 
 const canonicalFlags = ({ includePoi, targetLangs }: CheckpointFlags): CheckpointFlags => ({
@@ -600,32 +610,33 @@ export const createPostgresAdapter = ({
   const writeError = (batch: WriteBatch, error: unknown): Error => {
     if (error instanceof FeaturesHoldError) return error;
     const message = error instanceof Error ? error.message : String(error);
-    return new Error(`${batch.key} (${entryCount(batch.entries.length)}): ${message}`, {
-      cause: error,
-    });
+    return new Error(`${describeBatch(batch)}: ${message}`, { cause: error });
   };
 
-  const runWrite = async (client: pg.Client | pg.Pool, batch: WriteBatch): Promise<number> => {
+  const runWrite = async (
+    client: pg.Client | pg.Pool,
+    batch: WriteBatch,
+  ): Promise<Record<string, number>> => {
     try {
-      const { rowCount } = await client.query(buildWriteQuery(batch));
-      return rowCount ?? 0;
+      const { rows } = await client.query<{ keys: string[] }>(buildWriteQuery(batch));
+      return countKeys(rows);
     } catch (error) {
       throw writeError(batch, error);
     }
   };
 
-  const write = async (batch: WriteBatch): Promise<number> => {
+  const write = async (batch: WriteBatch): Promise<Record<string, number>> => {
     assertNoDuplicateFeatures(batch);
     const current = hold;
     if (current === undefined) return runWrite(pool, batch);
     return serially(async () => {
       const held = heldBy(current);
       try {
-        const rowCount = await runWrite(held.active.client, batch);
+        const counts = await runWrite(held.active.client, batch);
         current.held = await handOver(held).catch((error: unknown) => {
           throw writeError(batch, error);
         });
-        return rowCount;
+        return counts;
       } catch (error) {
         current.held = undefined;
         throw error;

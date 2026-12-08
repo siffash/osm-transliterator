@@ -109,7 +109,7 @@ const featureId = ({ osmType, osmId }: { osmType: string; osmId: number }) => `$
 type Run = {
   engine: TransliterationEngine;
   batches: WriteBatch[];
-  changedRows: number[];
+  changedRows: Record<string, number>[];
   written: Map<string, Map<string, string>>;
 };
 
@@ -121,31 +121,32 @@ const runEngine = async (
   tags: Tags = {},
 ): Promise<Run> => {
   const batches: WriteBatch[] = [];
-  const changedRows: number[] = [];
+  const changedRows: Record<string, number>[] = [];
   const written = new Map<string, Map<string, string>>();
   const engine = createTransliterationEngine({
-    batchSize: 10_000,
     transliterate,
     write: async batch => {
       batches.push(batch);
-      let changed = 0;
+      const changed: Record<string, number> = {};
       for (const entry of batch.entries) {
         const id = featureId(entry);
         const row = (tags[id] ??= {});
-        if (row[batch.key] !== undefined) continue;
-        row[batch.key] = entry.value;
-        let values = written.get(batch.key);
-        if (!values) written.set(batch.key, (values = new Map()));
-        values.set(id, entry.value);
-        changed++;
+        for (const [key, value] of Object.entries(entry.tags)) {
+          if (row[key] !== undefined) continue;
+          row[key] = value;
+          let values = written.get(key);
+          if (!values) written.set(key, (values = new Map()));
+          values.set(id, value);
+          changed[key] = (changed[key] ?? 0) + 1;
+        }
       }
       changedRows.push(changed);
       return changed;
     },
     warn: () => undefined,
   });
-  for (const result of results) await engine.addFeature(result);
-  await engine.flushAll();
+  for (const result of results) engine.addFeature(result);
+  await engine.flush();
   return { engine, batches, changedRows, written };
 };
 
@@ -557,12 +558,12 @@ describe("zh-mistagged-latin end to end", () => {
     const fx = loadFixture("zh-mistagged-latin");
     const tags: Tags = { W154210572: { ...fx.feature.tags } };
     const run = await runEngine([planFixture("zh-mistagged-latin")], tagTransliterate, tags);
-    expect(run.batches.filter(batch => batch.key.startsWith("name:zh"))).toEqual([
-      {
-        key: "name:zh:x-translit",
-        entries: [{ osmType: "W", osmId: 154210572, value: "吉祥路" }],
-      },
-    ]);
+    expect(run.batches).toHaveLength(1);
+    expect(run.batches[0].entries).toHaveLength(1);
+    expect(run.batches[0].entries[0]).toMatchObject({ osmType: "W", osmId: 154210572 });
+    expect(
+      Object.entries(run.batches[0].entries[0].tags).filter(([key]) => key.startsWith("name:zh")),
+    ).toEqual([["name:zh:x-translit", "吉祥路"]]);
     expect(tags.W154210572["name:zh"]).toBe("Jíxiáng lù");
     expect(tags.W154210572["name:zh:x-translit"]).toBe("吉祥路");
     expect(run.engine.getTotals().zh).toBe(1);
@@ -639,7 +640,7 @@ describe("canonically equivalent input", () => {
 });
 
 describe("engine hand-off", () => {
-  it("writes one key per call, totals matching the rows", async () => {
+  it("writes each feature once, every key a marker, totals matching the rows", async () => {
     const montreal = loadFixture("montreal");
     const hrMixed = loadFixture("hr-mixed");
     const tags: Tags = {
@@ -652,19 +653,18 @@ describe("engine hand-off", () => {
     ];
     const run = await runEngine(results, tagTransliterate, tags);
 
-    expect(run.batches.length).toBeGreaterThan(0);
-    for (const batch of run.batches) {
-      expect(typeof batch.key).toBe("string");
-      const ids = batch.entries.map(featureId);
-      expect(new Set(ids).size).toBe(ids.length);
+    expect(run.batches).toHaveLength(1);
+    const ids = run.batches[0].entries.map(featureId);
+    expect(ids).toEqual([featureId(montreal.feature), featureId(hrMixed.feature)]);
+    for (const entry of run.batches[0].entries) {
+      for (const key of Object.keys(entry.tags)) expect(key).toBe(marker(languageOfKey(key)));
     }
-    for (const batch of run.batches) expect(batch.key).toBe(marker(languageOfKey(batch.key)));
 
     const rows = new Map<string, number>();
-    run.batches.forEach((batch, index) => {
-      const language = languageOfKey(batch.key);
-      rows.set(language, (rows.get(language) ?? 0) + run.changedRows[index]);
-    });
+    for (const [key, count] of Object.entries(run.changedRows[0])) {
+      const language = languageOfKey(key);
+      rows.set(language, (rows.get(language) ?? 0) + count);
+    }
     const totals = run.engine.getTotals();
     for (const [language, count] of Object.entries(totals)) {
       expect(count, language).toBe(rows.get(language) ?? 0);

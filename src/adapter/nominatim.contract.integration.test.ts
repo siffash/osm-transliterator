@@ -147,7 +147,7 @@ describe("Nominatim contract", () => {
       nominatimUrl: NOMINATIM_URL,
       findCountryBoundary: async () => undefined,
     });
-    const location = await adapter.locate(MONTREAL.lat, MONTREAL.lon);
+    const { location } = await adapter.locate(MONTREAL.lat, MONTREAL.lon);
     const expectedIds = (montrealDetails.address as Json[])
       .filter(entry => isAdministrative(entry) && entry.isaddress && entry.osm_id !== undefined)
       .sort((a, b) => Number(b.admin_level) - Number(a.admin_level))

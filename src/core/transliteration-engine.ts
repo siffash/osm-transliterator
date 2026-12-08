@@ -13,16 +13,15 @@ export type TransliterateOptions = { from: Language; to: Language; spelling: Spe
 
 export type Transliterate = (texts: string[], options: TransliterateOptions) => Promise<string[]>;
 
-export type WriteEntry = { osmType: OsmType; osmId: number; value: string };
+export type WriteEntry = { osmType: OsmType; osmId: number; tags: Record<string, string> };
 
-export type WriteBatch = { key: string; entries: WriteEntry[] };
+export type WriteBatch = { entries: WriteEntry[] };
 
-export type Write = (batch: WriteBatch) => Promise<number>;
+export type Write = (batch: WriteBatch) => Promise<Record<string, number>>;
 
 export type Warn = (message: string) => void;
 
 export type TransliterationEngineOptions = {
-  batchSize: number;
   transliterate: Transliterate;
   write: Write;
   warn: Warn;
@@ -41,11 +40,13 @@ export type SkipCounts = {
   transliterationErrorsByPair: Record<string, number>;
 };
 
+export type FlushCounts = SkipCounts & { totals: Record<string, number> };
+
 export type BucketTarget = { osmType: OsmType; osmId: number };
 
 export type TransliterationEngine = {
-  addFeature(plan: FeaturePlan): Promise<void>;
-  flushAll(): Promise<void>;
+  addFeature(plan: FeaturePlan): void;
+  flush(): Promise<FlushCounts>;
   getTotals(): Record<string, number>;
   getSkipCounts(): SkipCounts;
 };
@@ -57,7 +58,6 @@ const MAX_REPORTED_TEXT_LENGTH = 200;
 const SKIPPED = Symbol("skipped");
 
 type Bucket = {
-  order: number;
   from: Language;
   to: Language;
   pair: string;
@@ -66,7 +66,17 @@ type Bucket = {
   targets: BucketTarget[];
 };
 
-type ReadyWrite = { batch: WriteBatch; countsFor: string };
+type ReadyEntry = {
+  osmType: OsmType;
+  osmId: number;
+  key: string;
+  value: string;
+  countsFor: string;
+};
+
+type Tally = { emptyResult: number; errorsByPair: Map<string, number> };
+
+type FeatureTags = { osmType: OsmType; osmId: number; tags: Map<string, string> };
 
 type CallOutcome = { ok: true; results: unknown[] } | { ok: false; failure: string };
 
@@ -82,64 +92,71 @@ const clip = (text: string): string => Array.from(text).slice(0, MAX_REPORTED_TE
 
 const isBlank = (value: unknown): boolean => typeof value !== "string" || value.trim() === "";
 
-const groupDirectWrites = (directWrites: readonly DirectWrite[]): ReadyWrite[] => {
-  const groups = new Map<string, ReadyWrite>();
-  for (const entry of directWrites) {
-    let group = groups.get(entry.key);
-    if (!group) {
-      group = { batch: { key: entry.key, entries: [] }, countsFor: entry.countsFor };
-      groups.set(entry.key, group);
+const addTo = (counts: Map<string, number>, key: string, count: number): void => {
+  counts.set(key, (counts.get(key) ?? 0) + count);
+};
+
+const sumOf = (counts: Map<string, number>): number => {
+  let sum = 0;
+  for (const count of counts.values()) sum += count;
+  return sum;
+};
+
+const mergeByFeature = (entries: readonly ReadyEntry[]): WriteBatch => {
+  const features = new Map<string, FeatureTags>();
+  for (const { osmType, osmId, key, value } of entries) {
+    const id = `${osmType}${osmId}`;
+    let feature = features.get(id);
+    if (!feature) {
+      feature = { osmType, osmId, tags: new Map() };
+      features.set(id, feature);
     }
-    group.batch.entries.push({ osmType: entry.osmType, osmId: entry.osmId, value: entry.value });
+    if (!feature.tags.has(key)) feature.tags.set(key, value);
   }
-  return [...groups.values()];
+  return {
+    entries: [...features.values()].map(({ osmType, osmId, tags }) => ({
+      osmType,
+      osmId,
+      tags: Object.fromEntries(tags),
+    })),
+  };
 };
 
 class Engine implements TransliterationEngine {
-  private readonly batchSize: number;
   private readonly transliterate: Transliterate;
   private readonly write: Write;
   private readonly warn: Warn;
   private buckets = new Map<string, Bucket>();
   private directQueue: DirectWrite[] = [];
-  private bucketsCreated = 0;
-  private tail: Promise<void> = Promise.resolve();
+  private queuedValidationSkips = 0;
+  private tail: Promise<unknown> = Promise.resolve();
   private readonly totals = new Map<string, number>();
   private validationSkips = 0;
   private emptyResultSkips = 0;
   private readonly errorsByPair = new Map<string, number>();
   private readonly reportLines = new Map<string, number>();
 
-  constructor({ batchSize, transliterate, write, warn }: TransliterationEngineOptions) {
-    if (!Number.isInteger(batchSize) || batchSize < 1) {
-      throw new RangeError(`batch size must be a positive integer, got ${batchSize}`);
-    }
-    this.batchSize = batchSize;
+  constructor({ transliterate, write, warn }: TransliterationEngineOptions) {
     this.transliterate = transliterate;
     this.write = write;
     this.warn = warn;
   }
 
-  async addFeature(plan: FeaturePlan): Promise<void> {
-    const full: Bucket[] = [];
-    for (const fill of plan.fills) {
-      const bucket = this.acceptFill(fill);
-      if (bucket && bucket.texts.length >= this.batchSize) {
-        this.buckets.delete(bucket.pair);
-        full.push(bucket);
-      }
-    }
-    full.sort((a, b) => a.order - b.order);
+  addFeature(plan: FeaturePlan): void {
+    for (const fill of plan.fills) this.acceptFill(fill);
     this.directQueue.push(...plan.directWrites);
-    const directs = this.directQueue.length >= this.batchSize ? this.takeDirectQueue() : [];
-    if (full.length === 0 && directs.length === 0) return;
-    await this.schedule(full, directs);
   }
 
-  async flushAll(): Promise<void> {
+  flush(): Promise<FlushCounts> {
     const buckets = [...this.buckets.values()];
+    const directs = this.directQueue;
+    const validation = this.queuedValidationSkips;
     this.buckets = new Map();
-    await this.schedule(buckets, this.takeDirectQueue());
+    this.directQueue = [];
+    this.queuedValidationSkips = 0;
+    const run = this.tail.then(() => this.flushTaken(buckets, directs, validation));
+    this.tail = run.catch(() => undefined);
+    return run;
   }
 
   getTotals(): Record<string, number> {
@@ -147,92 +164,95 @@ class Engine implements TransliterationEngine {
   }
 
   getSkipCounts(): SkipCounts {
-    let transliterationError = 0;
-    for (const count of this.errorsByPair.values()) transliterationError += count;
     return {
       validation: this.validationSkips,
       emptyResult: this.emptyResultSkips,
-      transliterationError,
+      transliterationError: sumOf(this.errorsByPair),
       transliterationErrorsByPair: Object.fromEntries(this.errorsByPair),
     };
   }
 
-  private acceptFill(fill: Fill): Bucket | undefined {
+  private acceptFill(fill: Fill): void {
     const from = fill.fromLanguage as Language;
     const to = fill.toLanguage as Language;
     const text = normalizeText(fill.text);
     if (!validateLanguage(from, text)) {
       this.validationSkips++;
-      return undefined;
+      this.queuedValidationSkips++;
+      return;
     }
     const pair = languagePair(from, to);
     let bucket = this.buckets.get(pair);
     if (!bucket) {
-      bucket = {
-        order: this.bucketsCreated++,
-        from,
-        to,
-        pair,
-        key: fill.key,
-        texts: [],
-        targets: [],
-      };
+      bucket = { from, to, pair, key: fill.key, texts: [], targets: [] };
       this.buckets.set(pair, bucket);
     }
     bucket.texts.push(text);
     bucket.targets.push({ osmType: fill.osmType, osmId: fill.osmId });
-    return bucket;
   }
 
-  private takeDirectQueue(): DirectWrite[] {
-    const taken = this.directQueue;
-    this.directQueue = [];
-    return taken;
-  }
-
-  private schedule(buckets: Bucket[], directs: DirectWrite[]): Promise<void> {
-    const run = this.tail.then(() => this.flush(buckets, directs));
-    this.tail = run.catch(() => undefined);
-    return run;
-  }
-
-  private async flush(buckets: Bucket[], directs: DirectWrite[]): Promise<void> {
-    const prepared = buckets.map(bucket => this.prepareBucket(bucket));
+  private async flushTaken(
+    buckets: Bucket[],
+    directs: DirectWrite[],
+    validation: number,
+  ): Promise<FlushCounts> {
+    const tally: Tally = { emptyResult: 0, errorsByPair: new Map() };
+    const prepared = buckets.map(bucket => this.prepareBucket(bucket, tally));
     for (const pending of prepared) pending.catch(() => undefined);
+    const entries: ReadyEntry[] = [];
     try {
-      for (const pending of prepared) {
-        const ready = await pending;
-        if (ready) await this.send(ready);
-      }
-      for (const ready of groupDirectWrites(directs)) await this.send(ready);
+      for (const pending of prepared) entries.push(...(await pending));
     } catch (error) {
       await Promise.allSettled(prepared);
       throw error;
     }
+    for (const { osmType, osmId, key, value, countsFor } of directs) {
+      entries.push({ osmType, osmId, key, value, countsFor });
+    }
+    const languages = new Map<string, string>();
+    for (const { key, countsFor } of entries) {
+      if (!languages.has(key)) languages.set(key, countsFor);
+    }
+    const batch = mergeByFeature(entries);
+    const written = batch.entries.length === 0 ? {} : await this.write(batch);
+    const totals = new Map<string, number>();
+    for (const [key, count] of Object.entries(written)) {
+      addTo(totals, languages.get(key) ?? key, count);
+    }
+    for (const [language, count] of totals) addTo(this.totals, language, count);
+    this.emptyResultSkips += tally.emptyResult;
+    for (const [pair, count] of tally.errorsByPair) addTo(this.errorsByPair, pair, count);
+    return {
+      totals: Object.fromEntries(totals),
+      validation,
+      emptyResult: tally.emptyResult,
+      transliterationError: sumOf(tally.errorsByPair),
+      transliterationErrorsByPair: Object.fromEntries(tally.errorsByPair),
+    };
   }
 
-  private async send({ batch, countsFor }: ReadyWrite): Promise<void> {
-    const count = await this.write(batch);
-    this.totals.set(countsFor, (this.totals.get(countsFor) ?? 0) + count);
-  }
-
-  private async prepareBucket(bucket: Bucket): Promise<ReadyWrite | undefined> {
-    const values = await this.transliterateBucket(bucket);
-    const entries: WriteEntry[] = [];
+  private async prepareBucket(bucket: Bucket, tally: Tally): Promise<ReadyEntry[]> {
+    const values = await this.transliterateBucket(bucket, tally);
+    const entries: ReadyEntry[] = [];
     values.forEach((value, index) => {
       if (value === SKIPPED) return;
       if (isBlank(value)) {
-        this.emptyResultSkips++;
+        tally.emptyResult++;
         return;
       }
       const { osmType, osmId } = bucket.targets[index];
-      entries.push({ osmType, osmId, value: value as string });
+      entries.push({
+        osmType,
+        osmId,
+        key: bucket.key,
+        value: value as string,
+        countsFor: bucket.to,
+      });
     });
-    if (entries.length === 0) return undefined;
-    return { batch: { key: bucket.key, entries }, countsFor: bucket.to };
+    return entries;
   }
 
-  private async transliterateBucket(bucket: Bucket): Promise<unknown[]> {
+  private async transliterateBucket(bucket: Bucket, tally: Tally): Promise<unknown[]> {
     const { texts, targets, pair } = bucket;
     const batch = await this.call(texts, bucket);
     if (batch.ok) return batch.results;
@@ -248,7 +268,7 @@ class Engine implements TransliterationEngine {
         continue;
       }
       const { osmType, osmId } = targets[index];
-      this.errorsByPair.set(pair, (this.errorsByPair.get(pair) ?? 0) + 1);
+      addTo(tally.errorsByPair, pair, 1);
       this.report(
         pair,
         `Transliteration ${pair} failed for ${osmType}${osmId} "${clip(texts[index])}": ${single.failure}; skipped`,

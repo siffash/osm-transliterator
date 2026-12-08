@@ -6,6 +6,7 @@ import {
   type CountryBoundary,
   createNominatimAdapter,
   type Fetch,
+  type NominatimAdapterOptions,
   NominatimUnavailableError,
   REQUEST_TIMEOUT_MS,
   RETRY_DELAYS_MS,
@@ -114,6 +115,21 @@ const detailsReply = (address: Entry[], countryCode?: unknown): Served =>
     address,
   });
 
+const countingAdapter = (options: NominatimAdapterOptions) => {
+  const adapter = createNominatimAdapter(options);
+  const counts = new Map<string, number>();
+  return {
+    ...adapter,
+    locate: async (lat: number, lon: number, signal?: AbortSignal) => {
+      const { location, ignoredEntries } = await adapter.locate(lat, lon, signal);
+      for (const key of ignoredEntries) counts.set(key, (counts.get(key) ?? 0) + 1);
+      return location;
+    },
+    locateWithEntries: adapter.locate,
+    ignoredEntryCounts: () => Object.fromEntries(counts),
+  };
+};
+
 const fakeCountries = (boundaries: Record<string, CountryBoundary | undefined> = {}) =>
   vi.fn(async (code: string) => boundaries[code]);
 
@@ -123,7 +139,7 @@ const setUp = (
   nominatimUrl = BASE_URL,
 ) => {
   const nominatim = fakeNominatim(world);
-  const adapter = createNominatimAdapter({
+  const adapter = countingAdapter({
     retryDelaysMs: [],
     nominatimUrl,
     findCountryBoundary,
@@ -157,7 +173,7 @@ describe("timeout", () => {
     "aborts a %s request that never answers after 60 seconds and fails",
     async path => {
       vi.useFakeTimers();
-      const adapter = createNominatimAdapter({
+      const adapter = countingAdapter({
         retryDelaysMs: [],
         nominatimUrl: BASE_URL,
         findCountryBoundary: fakeCountries({ ca: { id: "R1" } }),
@@ -181,7 +197,7 @@ describe("timeout", () => {
 
   it("times out when the headers arrive but the body never does", async () => {
     vi.useFakeTimers();
-    const adapter = createNominatimAdapter({
+    const adapter = countingAdapter({
       retryDelaysMs: [],
       nominatimUrl: BASE_URL,
       findCountryBoundary: fakeCountries(),
@@ -215,7 +231,7 @@ describe("timeout", () => {
   });
 
   it("names the request when fetch itself fails", async () => {
-    const adapter = createNominatimAdapter({
+    const adapter = countingAdapter({
       retryDelaysMs: [],
       nominatimUrl: BASE_URL,
       findCountryBoundary: fakeCountries(),
@@ -229,7 +245,7 @@ describe("timeout", () => {
 
 describe("the cause of a failed fetch", () => {
   const failingWith = (thrown: unknown) =>
-    createNominatimAdapter({
+    countingAdapter({
       retryDelaysMs: [],
       nominatimUrl: BASE_URL,
       findCountryBoundary: fakeCountries(),
@@ -282,7 +298,7 @@ describe("the cause of a failed fetch", () => {
     await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
     const { port } = server.address() as AddressInfo;
     await new Promise<void>(resolve => server.close(() => resolve()));
-    const adapter = createNominatimAdapter({
+    const adapter = countingAdapter({
       retryDelaysMs: [],
       nominatimUrl: `http://127.0.0.1:${port}`,
       findCountryBoundary: fakeCountries(),
@@ -319,7 +335,7 @@ describe("retries", () => {
 
   const adapterWith = (fetch: Fetch, retryDelaysMs?: number[]) => {
     const warnings: string[] = [];
-    const adapter = createNominatimAdapter({
+    const adapter = countingAdapter({
       nominatimUrl: BASE_URL,
       findCountryBoundary: fakeCountries({ ca: CANADA }),
       fetch,
@@ -472,7 +488,7 @@ describe("retries", () => {
 
   it("fails at once, without retrying, when the real fetch refuses the port", async () => {
     const warnings: string[] = [];
-    const adapter = createNominatimAdapter({
+    const adapter = countingAdapter({
       nominatimUrl: "http://127.0.0.1:6000",
       findCountryBoundary: fakeCountries(),
       retryDelaysMs: [60_000],
@@ -1237,7 +1253,7 @@ describe("readDataDate", () => {
         ? served({ status: 500, body: { status: 700, message: "Database connection failed" } })
         : served(ok({ status: 0, message: "OK", data_updated: "2026-12-04T21:19:52+00:00" }));
     const warnings: string[] = [];
-    const adapter = createNominatimAdapter({
+    const adapter = countingAdapter({
       nominatimUrl: BASE_URL,
       findCountryBoundary: fakeCountries(),
       fetch: replies,
@@ -1492,5 +1508,112 @@ describe("the /details cache", () => {
     await adapter.locate(5, 6);
     expect(callsTo("/details")).toHaveLength(2);
     expect(callsTo("/details")[1].searchParams.get("place_id")).toBe("11");
+  });
+});
+
+describe("the ignored entries", () => {
+  it("come back with each feature's location, and the adapter keeps no count of its own", async () => {
+    const { adapter } = setUp(
+      {
+        reverse: { "1,2": place(10), "3,4": place(11), "5,6": ok({ error: "Unable to geocode" }) },
+        details: {
+          10: detailsReply([admin(undefined, 6), admin(undefined, 8), admin("R4", 4)]),
+          11: detailsReply([admin("R4", 4)], "ca"),
+        },
+        lookup: { R4: "fr" },
+      },
+      fakeCountries({ ca: CANADA }),
+    );
+    expect(await adapter.locateWithEntries(1, 2)).toStrictEqual({
+      location: { chain: [{ id: "R4", defaultLanguage: "fr" }] },
+      ignoredEntries: ["6", "8", "country"],
+    });
+    expect(await adapter.locateWithEntries(3, 4)).toStrictEqual({
+      location: { chain: [{ id: "R4", defaultLanguage: "fr" }, CANADA], countryCode: "ca" },
+      ignoredEntries: [],
+    });
+    expect(await adapter.locateWithEntries(5, 6)).toStrictEqual({
+      location: { chain: [] },
+      ignoredEntries: [],
+    });
+    expect(
+      Object.keys(
+        createNominatimAdapter({ nominatimUrl: BASE_URL, findCountryBoundary: fakeCountries() }),
+      ).sort(),
+    ).toEqual(["findDefaultLanguages", "locate", "readDataDate"]);
+  });
+});
+
+describe("features located at once", () => {
+  const world: World = {
+    reverse: { "1,2": place(10), "3,4": place(10), "5,6": place(11) },
+    details: {
+      10: detailsReply([admin("R4", 4), admin("R5", 6)], "ca"),
+      11: detailsReply([admin("R4", 4), admin("R6", 8)], "ca"),
+    },
+    lookup: { R4: "fr", R5: null, R6: "en" },
+  };
+
+  it("share one /details request, one /lookup per boundary and one country query", async () => {
+    const { adapter, callsTo, lookedUpIds, findCountryBoundary } = setUp(
+      world,
+      fakeCountries({ ca: CANADA }),
+    );
+    const [first, second, third] = await Promise.all([
+      adapter.locate(1, 2),
+      adapter.locate(3, 4),
+      adapter.locate(5, 6),
+    ]);
+    expect(second).toStrictEqual(first);
+    expect(first.chain.map(item => item.id)).toEqual(["R5", "R4", CANADA.id]);
+    expect(third.chain).toStrictEqual([
+      { id: "R6", defaultLanguage: "en" },
+      { id: "R4", defaultLanguage: "fr" },
+      CANADA,
+    ]);
+    expect(callsTo("/reverse")).toHaveLength(3);
+    expect(callsTo("/details")).toHaveLength(2);
+    expect(lookedUpIds().sort()).toEqual(["R4", "R5", "R6"]);
+    expect(findCountryBoundary).toHaveBeenCalledTimes(1);
+  });
+
+  it("make their own request when the one they wait for was stopped by another feature's signal", async () => {
+    const stopReason = new Error("Stopped by SIGINT");
+    const nominatim = fakeNominatim(world);
+    let held = true;
+    const fetch: Fetch = (url, init) => {
+      if (held && route(new URL(url)) === "/details") {
+        held = false;
+        nominatim.calls.push(new URL(url));
+        return new Promise((_resolve, reject) => {
+          init.signal.addEventListener("abort", () => reject(init.signal.reason));
+        });
+      }
+      return nominatim.fetch(url, init);
+    };
+    const adapter = countingAdapter({
+      retryDelaysMs: [],
+      nominatimUrl: BASE_URL,
+      findCountryBoundary: fakeCountries({ ca: CANADA }),
+      fetch,
+    });
+    const stop = new AbortController();
+    const stopped = adapter.locate(1, 2, stop.signal).catch((error: unknown) => error);
+    const waiting = adapter.locate(3, 4, new AbortController().signal);
+    await vi.waitFor(() => expect(nominatim.callsTo("/reverse")).toHaveLength(2));
+    await new Promise(resolve => setTimeout(resolve, 5));
+    stop.abort(stopReason);
+    expect(await stopped).toBe(stopReason);
+    expect((await waiting).chain.map(item => item.id)).toEqual(["R5", "R4", CANADA.id]);
+    expect(nominatim.callsTo("/details")).toHaveLength(2);
+  });
+
+  it("fail together when the request they share fails", async () => {
+    const { adapter, callsTo } = setUp({ ...world, details: {} });
+    const outcomes = await Promise.allSettled([adapter.locate(1, 2), adapter.locate(3, 4)]);
+    expect(outcomes.map(outcome => outcome.status)).toEqual(["rejected", "rejected"]);
+    expect(callsTo("/details")).toHaveLength(1);
+    await expect(adapter.locate(3, 4)).rejects.toThrow(/details/);
+    expect(callsTo("/details")).toHaveLength(2);
   });
 });

@@ -20,9 +20,10 @@ export type NominatimAdapterOptions = {
   warn?: (line: string) => void;
 };
 
+export type Located = { location: FeatureLocation; ignoredEntries: string[] };
+
 export type NominatimAdapter = {
-  locate: (lat: number, lon: number, signal?: AbortSignal) => Promise<FeatureLocation>;
-  ignoredEntryCounts: () => Record<string, number>;
+  locate: (lat: number, lon: number, signal?: AbortSignal) => Promise<Located>;
   readDataDate: () => Promise<string>;
   findDefaultLanguages: (ids: readonly string[]) => Promise<Map<string, string | null>>;
 };
@@ -191,6 +192,36 @@ const isSyntheticCountryResult = (body: Record<string, unknown>): boolean =>
   body.category === "place" &&
   body.type === "country";
 
+type Loading<T> = { promise: Promise<T>; signal?: AbortSignal };
+
+const stoppedByOther = (loading: Loading<unknown>, signal: AbortSignal | undefined): boolean =>
+  loading.signal !== signal && loading.signal?.aborted === true;
+
+const share = async <T>(
+  cache: Map<string, Loading<T>>,
+  key: string,
+  signal: AbortSignal | undefined,
+  load: () => Promise<T>,
+): Promise<T> => {
+  for (;;) {
+    let loading = cache.get(key);
+    if (!loading) {
+      const started: Loading<T> = { promise: load(), signal };
+      cache.set(key, started);
+      started.promise.catch(() => {
+        if (cache.get(key) === started) cache.delete(key);
+      });
+      loading = started;
+    }
+    try {
+      return await loading.promise;
+    } catch (error) {
+      if (!stoppedByOther(loading, signal)) throw error;
+      signal?.throwIfAborted();
+    }
+  }
+};
+
 export const createNominatimAdapter = ({
   nominatimUrl,
   findCountryBoundary,
@@ -199,10 +230,10 @@ export const createNominatimAdapter = ({
   warn = () => {},
 }: NominatimAdapterOptions): NominatimAdapter => {
   const baseUrl = nominatimUrl.replace(/\/+$/, "");
-  const detailsCache = new Map<string, DetailsData>();
+  const detailsCache = new Map<string, Loading<DetailsData>>();
   const defaultLanguages = new Map<string, string | null>();
-  const countryBoundaries = new Map<string, BoundaryChainItem | null>();
-  const counts = new Map<string, number>();
+  const lookups = new Map<string, Loading<void>>();
+  const countryBoundaries = new Map<string, Loading<BoundaryChainItem | null>>();
 
   const request = async (
     url: string,
@@ -354,12 +385,10 @@ export const createNominatimAdapter = ({
     return { boundaries, ignoredKeys };
   };
 
-  const details = async (
+  const loadDetails = async (
     placeId: string,
     stopSignal: AbortSignal | undefined,
   ): Promise<DetailsData> => {
-    const cached = detailsCache.get(placeId);
-    if (cached) return cached;
     const { label, body } = await get(
       "/details",
       `place_id=${encodeURIComponent(placeId)}&addressdetails=1&format=json`,
@@ -368,27 +397,28 @@ export const createNominatimAdapter = ({
     if (!isObject(body)) throw new Error(`${label}: the reply is not a JSON object`);
     if ("error" in body) throw new Error(`${label}: ${describeError(body.error)}`);
     if (!Array.isArray(body.address)) throw new Error(`${label}: the reply has no address list`);
-    const data: DetailsData = {
+    return {
       ...readBoundaries(label, body.address),
       countryCode: readCountryCode(body.country_code),
     };
-    detailsCache.set(placeId, data);
-    return data;
   };
 
-  const countryBoundary = async (countryCode: string): Promise<BoundaryChainItem | null> => {
-    const cached = countryBoundaries.get(countryCode);
-    if (cached !== undefined) return cached;
+  const details = (placeId: string, stopSignal: AbortSignal | undefined): Promise<DetailsData> =>
+    share(detailsCache, placeId, stopSignal, () => loadDetails(placeId, stopSignal));
+
+  const loadCountryBoundary = async (countryCode: string): Promise<BoundaryChainItem | null> => {
     const found = await findCountryBoundary(countryCode);
     const item: BoundaryChainItem | null = found
       ? found.defaultLanguage === undefined
         ? { id: found.id }
         : { id: found.id, defaultLanguage: found.defaultLanguage }
       : null;
-    countryBoundaries.set(countryCode, item);
     if (item) defaultLanguages.set(item.id, item.defaultLanguage ?? null);
     return item;
   };
+
+  const countryBoundary = (countryCode: string): Promise<BoundaryChainItem | null> =>
+    share(countryBoundaries, countryCode, undefined, () => loadCountryBoundary(countryCode));
 
   const findDefaultLanguages = async (
     ids: readonly string[],
@@ -425,14 +455,41 @@ export const createNominatimAdapter = ({
     return found;
   };
 
+  const startLookup = (ids: string[], stopSignal: AbortSignal | undefined): void => {
+    const loading: Loading<void> = {
+      promise: findDefaultLanguages(ids, stopSignal).then(found => {
+        for (const id of ids) defaultLanguages.set(id, found.get(id) ?? null);
+      }),
+      signal: stopSignal,
+    };
+    for (const id of ids) lookups.set(id, loading);
+    const forget = () => {
+      for (const id of ids) if (lookups.get(id) === loading) lookups.delete(id);
+    };
+    loading.promise.then(forget, forget);
+  };
+
   const lookUpDefaultLanguages = async (
     ids: string[],
     stopSignal: AbortSignal | undefined,
   ): Promise<void> => {
-    const uncached = [...new Set(ids)].filter(id => !defaultLanguages.has(id));
-    if (uncached.length === 0) return;
-    const found = await findDefaultLanguages(uncached, stopSignal);
-    for (const id of uncached) defaultLanguages.set(id, found.get(id) ?? null);
+    for (;;) {
+      const uncached = [...new Set(ids)].filter(id => !defaultLanguages.has(id));
+      const missing = uncached.filter(id => !lookups.has(id));
+      if (missing.length > 0) startLookup(missing, stopSignal);
+      const pending = [...new Set(uncached.flatMap(id => lookups.get(id) ?? []))];
+      let stoppedElsewhere = false;
+      for (const loading of pending) {
+        try {
+          await loading.promise;
+        } catch (error) {
+          if (!stoppedByOther(loading, stopSignal)) throw error;
+          stoppedElsewhere = true;
+        }
+      }
+      if (!stoppedElsewhere) return;
+      stopSignal?.throwIfAborted();
+    }
   };
 
   const readDataDate = async (): Promise<string> => {
@@ -449,38 +506,34 @@ export const createNominatimAdapter = ({
     return body.data_updated;
   };
 
-  const locate = async (
-    lat: number,
-    lon: number,
-    stopSignal?: AbortSignal,
-  ): Promise<FeatureLocation> => {
+  const locate = async (lat: number, lon: number, stopSignal?: AbortSignal): Promise<Located> => {
     const reverseResult = await reverse(lat, lon, stopSignal);
-    if (reverseResult.kind === "noData") return { chain: [] };
+    if (reverseResult.kind === "noData") return { location: { chain: [] }, ignoredEntries: [] };
     const { boundaries, ignoredKeys, countryCode } =
       reverseResult.kind === "place"
         ? await details(reverseResult.placeId, stopSignal)
         : { boundaries: [], ignoredKeys: [], countryCode: reverseResult.countryCode };
-    const countKeys = [...ignoredKeys];
+    const ignoredEntries = [...ignoredKeys];
     const ids = boundaries.map(boundary => boundary.id);
     if (!boundaries.some(boundary => boundary.level === 2)) {
       const country = countryCode === undefined ? null : await countryBoundary(countryCode);
       if (country) ids.push(country.id);
-      else countKeys.push("country");
+      else ignoredEntries.push("country");
     }
     await lookUpDefaultLanguages(ids, stopSignal);
-    for (const key of countKeys) counts.set(key, (counts.get(key) ?? 0) + 1);
     const chain = ids.map(id => {
       const defaultLanguage = defaultLanguages.get(id);
       return defaultLanguage === null || defaultLanguage === undefined
         ? { id }
         : { id, defaultLanguage };
     });
-    return countryCode === undefined ? { chain } : { chain, countryCode };
+    const location: FeatureLocation =
+      countryCode === undefined ? { chain } : { chain, countryCode };
+    return { location, ignoredEntries };
   };
 
   return {
     locate,
-    ignoredEntryCounts: () => Object.fromEntries(counts),
     readDataDate,
     findDefaultLanguages: ids => findDefaultLanguages(ids),
   };

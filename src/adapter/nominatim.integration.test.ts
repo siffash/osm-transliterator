@@ -18,7 +18,7 @@ const adapterWith = (countries: Record<string, CountryBoundary> = {}) => {
 describe("adapter/nominatim against the real instance", () => {
   it("finds Quebec's boundary, with default_language fr, and country code ca for Montreal", async () => {
     const { adapter } = adapterWith();
-    const location = await adapter.locate(MONTREAL.lat, MONTREAL.lon);
+    const { location } = await adapter.locate(MONTREAL.lat, MONTREAL.lon);
     console.log("Montreal chain:", JSON.stringify(location.chain));
     expect(location.chain).toContainEqual({ id: QUEBEC, defaultLanguage: "fr" });
     expect(location.chain.every(item => /^[NWR]\d+$/.test(item.id))).toBe(true);
@@ -27,7 +27,7 @@ describe("adapter/nominatim against the real instance", () => {
 
   it("takes the country from findCountryBoundary, not from Nominatim", async () => {
     const { adapter, findCountryBoundary } = adapterWith({ ca: CANADA });
-    const location = await adapter.locate(MONTREAL.lat, MONTREAL.lon);
+    const { location } = await adapter.locate(MONTREAL.lat, MONTREAL.lon);
     expect(location.chain.at(-1)).toStrictEqual(CANADA);
     expect(findCountryBoundary).toHaveBeenCalledTimes(1);
     expect(findCountryBoundary).toHaveBeenCalledWith("ca");
@@ -49,7 +49,10 @@ describe("adapter/nominatim against the real instance", () => {
 
   it("gives no hierarchy for open water", async () => {
     const { adapter, findCountryBoundary } = adapterWith({ ca: CANADA });
-    expect(await adapter.locate(OPEN_WATER.lat, OPEN_WATER.lon)).toStrictEqual({ chain: [] });
+    expect(await adapter.locate(OPEN_WATER.lat, OPEN_WATER.lon)).toStrictEqual({
+      location: { chain: [] },
+      ignoredEntries: [],
+    });
     expect(findCountryBoundary).not.toHaveBeenCalled();
   });
 });

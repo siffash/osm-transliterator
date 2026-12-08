@@ -81,11 +81,19 @@ async function tagsOf(client: pg.Client, osmType: OsmType, osmId: number) {
   return rows.find(stored => stored.osmType === osmType && stored.osmId === osmId)?.tags;
 }
 
-const entry = (osmType: OsmType, osmId: number, value: string): WriteEntry => ({
+const entry = (osmType: OsmType, osmId: number, tags: Record<string, string>): WriteEntry => ({
   osmType,
   osmId,
-  value,
+  tags,
 });
+
+const xminOf = async (client: pg.Client, osmType: OsmType, osmId: number): Promise<string> => {
+  const { rows } = await client.query<{ xmin: string }>(
+    `SELECT xmin::text FROM features WHERE osm_type = $1 AND osm_id = $2`,
+    [osmType, osmId],
+  );
+  return rows[0].xmin;
+};
 
 const ROWS: Row[] = [
   row("N", 1, { name: "Montréal", place: "city" }),
@@ -96,10 +104,10 @@ const ROWS: Row[] = [
   row("R", 1, { name: "Fleuve Saint-Laurent", type: "waterway", "name:sr": "Река" }),
 ];
 
-const withTag = (rows: Row[], targets: WriteEntry[], key: string): StoredRow[] =>
+const withTags = (rows: Row[], targets: WriteEntry[]): StoredRow[] =>
   rows.map(({ osmType, osmId, tags, wkt }) => {
     const target = targets.find(t => t.osmType === osmType && t.osmId === osmId);
-    return { osmType, osmId, tags: target ? { ...tags, [key]: target.value } : tags, wkt };
+    return { osmType, osmId, tags: target ? { ...target.tags, ...tags } : tags, wkt };
   });
 
 const sorted = (rows: StoredRow[]): StoredRow[] =>
@@ -133,99 +141,123 @@ describe("adapter/postgres write", () => {
     original = await readRows(db.client);
   });
 
-  it("sets name:<lang> on each target and changes nothing else", async () => {
+  it("adds every key of each entry and changes nothing else", async () => {
     const entries = [
-      entry("N", 1, "Монреаль"),
-      entry("W", 1, "Улица Сент-Катрин"),
-      entry("W", 12345678901, "Автотрасса"),
+      entry("N", 1, {
+        "name:ru:x-translit": "Монреаль",
+        "name:de:x-translit": 'Sag "Hallo" \\ {x}',
+      }),
+      entry("W", 1, { "name:ru:x-translit": "Улица Сент-Катрин" }),
+      entry("W", 12345678901, { "name:ru:x-translit": "Автотрасса", "name:zh:x-translit": "高速" }),
     ];
-    const count = await db.adapter.write({ key: "name:ru", entries });
-    expect(count).toBe(3);
-    expect(await readRows(db.client)).toStrictEqual(sorted(withTag(ROWS, entries, "name:ru")));
+    expect(await db.adapter.write({ entries })).toStrictEqual({
+      "name:ru:x-translit": 3,
+      "name:de:x-translit": 1,
+      "name:zh:x-translit": 1,
+    });
+    expect(await readRows(db.client)).toStrictEqual(sorted(withTags(ROWS, entries)));
   });
 
-  it("writes exactly the key it is given, name:<lang>:x-translit included", async () => {
-    const entries = [entry("N", 1, "Монреаль"), entry("R", 1, "Fleuve")];
-    const count = await db.adapter.write({ key: "name:ru:x-translit", entries });
-    expect(count).toBe(2);
+  it("writes exactly the keys it is given, plain name:<lang> included", async () => {
+    const entries = [
+      entry("N", 1, { "name:ru": "Монреаль" }),
+      entry("R", 1, { "name:ru": "Fleuve" }),
+    ];
+    expect(await db.adapter.write({ entries })).toStrictEqual({ "name:ru": 2 });
     const after = await readRows(db.client);
-    expect(after).toStrictEqual(sorted(withTag(ROWS, entries, "name:ru:x-translit")));
-    expect(after.some(stored => "name:ru" in stored.tags)).toBe(false);
+    expect(after).toStrictEqual(sorted(withTags(ROWS, entries)));
+    expect(after.some(stored => "name:ru:x-translit" in stored.tags)).toBe(false);
   });
 
-  it("returns the number of rows changed, not the batch size", async () => {
-    const count = await db.adapter.write({
-      key: "name:fr",
-      entries: [entry("N", 1, "Montréal"), entry("N", 2, "Ville de Québec"), entry("W", 1, "Rue")],
+  it("never replaces a key a row has, even a blank one, and still adds the row's other keys", async () => {
+    const counts = await db.adapter.write({
+      entries: [
+        entry("N", 1, { "name:fr": "Montréal" }),
+        entry("N", 2, { "name:fr": "Ville de Québec", "name:en": "Quebec City" }),
+        entry("N", 3, { "name:de": "Laval", "name:it": "Laval" }),
+        entry("W", 1, { "name:fr": "Rue" }),
+      ],
     });
-    expect(count).toBe(2);
-  });
-
-  it("leaves a row that already has the key untouched and writes the rest of the batch", async () => {
-    await db.adapter.write({
-      key: "name:fr",
-      entries: [entry("N", 1, "Montréal"), entry("N", 2, "Ville de Québec"), entry("W", 1, "Rue")],
+    expect(counts).toStrictEqual({ "name:fr": 2, "name:en": 1, "name:it": 1 });
+    expect(await tagsOf(db.client, "N", 2)).toStrictEqual({
+      ...ROWS[1].tags,
+      "name:en": "Quebec City",
     });
-    expect(await tagsOf(db.client, "N", 2)).toStrictEqual(ROWS[1].tags);
+    expect(await tagsOf(db.client, "N", 3)).toStrictEqual({ ...ROWS[2].tags, "name:it": "Laval" });
     expect((await tagsOf(db.client, "N", 1))?.["name:fr"]).toBe("Montréal");
     expect((await tagsOf(db.client, "W", 1))?.["name:fr"]).toBe("Rue");
   });
 
-  it("changes no row when the key exists, even with a blank value", async () => {
-    const count = await db.adapter.write({
-      key: "name:de",
-      entries: [entry("N", 3, "Laval")],
+  it("leaves a row that already has every key unwritten", async () => {
+    const before = await xminOf(db.client, "N", 2);
+    const counts = await db.adapter.write({
+      entries: [entry("N", 2, { "name:fr": "Ville de Québec" }), entry("N", 3, { "name:de": "X" })],
     });
-    expect(count).toBe(0);
+    expect(counts).toStrictEqual({});
+    expect(await readRows(db.client)).toStrictEqual(original);
+    expect(await xminOf(db.client, "N", 2)).toBe(before);
+  });
+
+  it("writes nothing for a feature that is not in features", async () => {
+    expect(
+      await db.adapter.write({ entries: [entry("N", 999, { "name:ru": "Нет" })] }),
+    ).toStrictEqual({});
     expect(await readRows(db.client)).toStrictEqual(original);
   });
 
   it("rejects a batch that lists the same feature twice and writes nothing", async () => {
     const batch: WriteBatch = {
-      key: "name:ru",
-      entries: [entry("N", 1, "Монреаль"), entry("W", 1, "Улица"), entry("N", 1, "Другое")],
+      entries: [
+        entry("N", 1, { "name:ru": "Монреаль" }),
+        entry("W", 1, { "name:ru": "Улица" }),
+        entry("N", 1, { "name:de": "Anders" }),
+      ],
     };
-    await expect(db.adapter.write(batch)).rejects.toThrow(/^name:ru \(3 entries\): .*N1/);
+    await expect(db.adapter.write(batch)).rejects.toThrow(
+      /^Writing names to 3 features: the batch lists N1 more than once$/,
+    );
     expect(await readRows(db.client)).toStrictEqual(original);
   });
 
   it("treats the same ID under different types as different features", async () => {
-    const count = await db.adapter.write({
-      key: "name:ru",
-      entries: [entry("N", 1, "Узел"), entry("W", 1, "Путь"), entry("R", 1, "Отношение")],
+    const counts = await db.adapter.write({
+      entries: [
+        entry("N", 1, { "name:ru": "Узел" }),
+        entry("W", 1, { "name:ru": "Путь" }),
+        entry("R", 1, { "name:ru": "Отношение" }),
+      ],
     });
-    expect(count).toBe(3);
+    expect(counts).toStrictEqual({ "name:ru": 3 });
   });
 
-  it("puts the key and the entry count in front of a database error and writes nothing", async () => {
+  it("puts the number of features in front of a database error and writes nothing", async () => {
     const write = db.adapter.write({
-      key: "name:ru",
-      entries: [entry("N", 1, "Монреаль"), entry("W", 1, "Bad\u0000value")],
+      entries: [
+        entry("N", 1, { "name:ru": "Монреаль" }),
+        entry("W", 1, { "name:ru": "Bad\u0000value" }),
+      ],
     });
-    await expect(write).rejects.toThrow(/^name:ru \(2 entries\): \S/);
+    await expect(write).rejects.toThrow(/^Writing names to 2 features: \S/);
     expect(await readRows(db.client)).toStrictEqual(original);
 
-    const single = db.adapter.write({
-      key: "name:ru",
-      entries: [entry("W", 1, "\u0000")],
-    });
-    await expect(single).rejects.toThrow(/^name:ru \(1 entry\): \S/);
+    const single = db.adapter.write({ entries: [entry("W", 1, { "name:ru": "\u0000" })] });
+    await expect(single).rejects.toThrow(/^Writing names to 1 feature: \S/);
     expect(await readRows(db.client)).toStrictEqual(original);
   });
 
   it("keeps the database error as the cause", async () => {
     const error = await db.adapter
-      .write({ key: "name:ru", entries: [entry("W", 1, "\u0000")] })
+      .write({ entries: [entry("W", 1, { "name:ru": "\u0000" })] })
       .catch((caught: unknown) => caught);
     expect(error).toBeInstanceOf(Error);
     const { cause, message } = error as Error;
     expect(cause).toBeInstanceOf(Error);
-    expect((cause as Error & { code?: string }).code).toBe("22021");
-    expect(message).toBe(`name:ru (1 entry): ${(cause as Error).message}`);
+    expect((cause as Error & { code?: string }).code).toMatch(/^22/);
+    expect(message).toBe(`Writing names to 1 feature: ${(cause as Error).message}`);
   });
 
   it("does nothing for an empty batch", async () => {
-    expect(await db.adapter.write({ key: "name:ru", entries: [] })).toBe(0);
+    expect(await db.adapter.write({ entries: [] })).toStrictEqual({});
     expect(await readRows(db.client)).toStrictEqual(original);
   });
 });
@@ -238,30 +270,27 @@ describe("adapter/postgres write statement plan", () => {
     Plans?: PlanNode[];
   };
 
-  const findFeaturesScan = (plan: PlanNode): PlanNode | undefined => {
-    if (plan["Relation Name"] === "features" && plan["Node Type"] !== "ModifyTable") return plan;
-    for (const child of plan.Plans ?? []) {
-      const found = findFeaturesScan(child);
-      if (found) return found;
-    }
-    return undefined;
-  };
+  const featuresScans = (plan: PlanNode): PlanNode[] => [
+    ...(plan["Relation Name"] === "features" && plan["Node Type"] !== "ModifyTable" ? [plan] : []),
+    ...(plan.Plans ?? []).flatMap(featuresScans),
+  ];
 
   let db: TestDatabase;
 
-  const explain = async (text: string, values: unknown[]): Promise<PlanNode> => {
+  const explain = async (text: string, values: unknown[]): Promise<PlanNode[]> => {
     const { rows } = await db.adapter.pool.query<{ "QUERY PLAN": [{ Plan: PlanNode }] }>({
       text: `EXPLAIN (FORMAT JSON) ${text}`,
       values,
     });
-    const scan = findFeaturesScan(rows[0]["QUERY PLAN"][0].Plan);
-    if (!scan) throw new Error("No scan of features in the plan");
-    return scan;
+    return featuresScans(rows[0]["QUERY PLAN"][0].Plan);
   };
 
   const batch: WriteBatch = {
-    key: "name:ru",
-    entries: [entry("N", 3, "Один"), entry("R", 4, "Два"), entry("W", 5, "Три")],
+    entries: [
+      entry("N", 3, { "name:ru": "Один" }),
+      entry("R", 4, { "name:ru": "Два" }),
+      entry("W", 5, { "name:ru": "Три" }),
+    ],
   };
 
   beforeAll(async () => {
@@ -276,20 +305,23 @@ describe("adapter/postgres write statement plan", () => {
     await db.client.query("ANALYZE features");
   }, 60_000);
 
-  it("joins through an Index Scan on (osm_type, osm_id)", async () => {
+  it("reads and updates features through Index Scans on (osm_type, osm_id)", async () => {
     const { text, values } = buildWriteQuery(batch);
-    const scan = await explain(text, values);
-    expect(scan["Node Type"]).toBe("Index Scan");
-    expect(scan["Index Cond"]).toMatch(/osm_type/);
-    expect(scan["Index Cond"]).toMatch(/osm_id/);
+    const scans = await explain(text, values);
+    expect(scans).toHaveLength(2);
+    for (const scan of scans) {
+      expect(scan["Node Type"]).toBe("Index Scan");
+      expect(scan["Index Cond"]).toMatch(/osm_type/);
+      expect(scan["Index Cond"]).toMatch(/osm_id/);
+    }
   });
 
-  it("loses osm_type from the Index Cond when the types are cast to text[]", async () => {
+  it("loses osm_type from an Index Cond when the types are cast to text[]", async () => {
     const { text, values } = buildWriteQuery(batch);
     const textCast = text.replace("$1::char(1)[]", "$1::text[]");
     expect(textCast).not.toBe(text);
-    const scan = await explain(textCast, values);
-    expect(scan["Index Cond"] ?? "").not.toMatch(/osm_type/);
+    const scans = await explain(textCast, values);
+    expect(scans.some(scan => !(scan["Index Cond"] ?? "").includes("osm_type"))).toBe(true);
   });
 });
 

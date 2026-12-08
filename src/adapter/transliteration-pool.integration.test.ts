@@ -73,11 +73,19 @@ const recording = (transliterate: Transliterate) => {
   return { calls, transliterate: wrapped };
 };
 
+const keyCounts = (batch: WriteBatch): Record<string, number> => {
+  const counts: Record<string, number> = {};
+  for (const entry of batch.entries) {
+    for (const key of Object.keys(entry.tags)) counts[key] = (counts[key] ?? 0) + 1;
+  }
+  return counts;
+};
+
 const recordingWrite = () => {
   const batches: WriteBatch[] = [];
   const write = async (batch: WriteBatch) => {
     batches.push(batch);
-    return batch.entries.length;
+    return keyCounts(batch);
   };
   return { batches, write };
 };
@@ -168,7 +176,6 @@ describe("the pool behind the engine", () => {
       let jobsInFlight = 0;
       let maxJobsInFlight = 0;
       const engine = createTransliterationEngine({
-        batchSize: 1000,
         transliterate: async (texts, options) => {
           jobsInFlight++;
           maxJobsInFlight = Math.max(maxJobsInFlight, jobsInFlight);
@@ -184,17 +191,19 @@ describe("the pool behind the engine", () => {
           await delay(10);
           inFlight--;
           writes++;
-          return batch.entries.length;
+          return keyCounts(batch);
         },
         warn: () => undefined,
       });
       const names = ["Lakeview", "Springfield", "Riverside", "Oakwood"];
       const targets = ["ru", "ka", "uk", "el", "hy", "bg"];
+      const flushes: Promise<unknown>[] = [];
       for (const [index, name] of names.entries()) {
-        await engine.addFeature(plan(targets.map(to => fill(index + 1, "en", to, name))));
+        engine.addFeature(plan(targets.map(to => fill(index + 1, "en", to, name))));
+        if (index % 2 === 1) flushes.push(engine.flush());
       }
-      await engine.flushAll();
-      expect(writes).toBe(targets.length);
+      await Promise.all(flushes);
+      expect(writes).toBe(names.length / 2);
       expect(maxJobsInFlight).toBeGreaterThan(1);
       expect(maxInFlight).toBe(1);
       expect(engine.getTotals()).toEqual(Object.fromEntries(targets.map(to => [to, names.length])));
@@ -252,13 +261,15 @@ describe("the pool behind the engine", () => {
         write: async batch => {
           outstandingWrites++;
           await delay(15);
-          const language = batch.key.slice("name:".length).replace(/:x-translit$/, "");
           for (const entry of batch.entries) {
-            written.add(`${language}:${entry.value}`);
-            filled.add(`${language}:${entry.osmType}${entry.osmId}`);
+            for (const [key, value] of Object.entries(entry.tags)) {
+              const language = key.slice("name:".length).replace(/:x-translit$/, "");
+              written.add(`${language}:${value}`);
+              filled.add(`${language}:${entry.osmType}${entry.osmId}`);
+            }
           }
           outstandingWrites--;
-          return batch.entries.length;
+          return keyCounts(batch);
         },
         createCheckpointTable: async () => undefined,
         readCheckpoint: async () => undefined,
@@ -289,8 +300,7 @@ describe("the pool behind the engine", () => {
         },
         {
           nominatim: {
-            locate: async () => ({ chain: [] }),
-            ignoredEntryCounts: () => ({}),
+            locate: async () => ({ location: { chain: [] }, ignoredEntries: [] }),
             readDataDate: async () => NOMINATIM_SETUP_DATA_DATE,
             findDefaultLanguages: async () => new Map(),
           },
@@ -338,21 +348,19 @@ describe("a text the library fails for, inside a worker", () => {
       const { batches, write } = recordingWrite();
       const warnings: string[] = [];
       const engine = createTransliterationEngine({
-        batchSize: 1000,
         transliterate: pool.transliterate,
         write,
         warn: line => warnings.push(line),
       });
-      await engine.addFeature(plan([fill(1, "en", "ru", "Lakeview")]));
-      await engine.addFeature(plan([fill(2, "en", "ru", FAILING_TEXT)]));
-      await engine.addFeature(plan([fill(3, "en", "ru", "Oakwood")]));
-      await engine.flushAll();
+      engine.addFeature(plan([fill(1, "en", "ru", "Lakeview")]));
+      engine.addFeature(plan([fill(2, "en", "ru", FAILING_TEXT)]));
+      engine.addFeature(plan([fill(3, "en", "ru", "Oakwood")]));
+      await engine.flush();
       expect(batches).toEqual([
         {
-          key: "name:ru:x-translit",
           entries: [
-            { osmType: "N", osmId: 1, value: "Лейквью" },
-            { osmType: "N", osmId: 3, value: "Оквуд" },
+            { osmType: "N", osmId: 1, tags: { "name:ru:x-translit": "Лейквью" } },
+            { osmType: "N", osmId: 3, tags: { "name:ru:x-translit": "Оквуд" } },
           ],
         },
       ]);
@@ -430,15 +438,14 @@ describe("a failed worker", () => {
       const { batches, write } = recordingWrite();
       const warnings: string[] = [];
       const engine = createTransliterationEngine({
-        batchSize: 1000,
         transliterate,
         write,
         warn: line => warnings.push(line),
       });
-      await engine.addFeature(plan([fill(1, "en", "ru", "Lakeview")]));
-      await engine.addFeature(plan([fill(2, "en", "ru", EXIT_TEXT)]));
-      await engine.addFeature(plan([fill(3, "en", "ru", "Oakwood")]));
-      const error = await rejection(engine.flushAll());
+      engine.addFeature(plan([fill(1, "en", "ru", "Lakeview")]));
+      engine.addFeature(plan([fill(2, "en", "ru", EXIT_TEXT)]));
+      engine.addFeature(plan([fill(3, "en", "ru", "Oakwood")]));
+      const error = await rejection(engine.flush());
       expect(error).toBeInstanceOf(TransliteratorUnavailableError);
       expect(error.message).toMatch(/code 3/);
       expect(calls).toEqual([{ texts: ["Lakeview", EXIT_TEXT, "Oakwood"], options: EN_TO_RU }]);
@@ -455,18 +462,13 @@ describe("a failed worker", () => {
       const { calls, transliterate } = recording(pool.transliterate);
       const { batches, write } = recordingWrite();
       const engine = createTransliterationEngine({
-        batchSize: 1000,
         transliterate,
         write,
         warn: () => undefined,
       });
-      await engine.addFeature(
-        plan([fill(1, "en", "ru", "Lakeview"), fill(1, "en", "ka", "Lakeview")]),
-      );
-      await engine.addFeature(
-        plan([fill(2, "en", "ru", "Oakwood"), fill(2, "en", "ka", "Oakwood")]),
-      );
-      const error = await rejection(engine.flushAll());
+      engine.addFeature(plan([fill(1, "en", "ru", "Lakeview"), fill(1, "en", "ka", "Lakeview")]));
+      engine.addFeature(plan([fill(2, "en", "ru", "Oakwood"), fill(2, "en", "ka", "Oakwood")]));
+      const error = await rejection(engine.flush());
       expect(error).toBeInstanceOf(TransliteratorUnavailableError);
       expect(error.message).toContain("Cannot find module");
       expect(calls).toEqual([

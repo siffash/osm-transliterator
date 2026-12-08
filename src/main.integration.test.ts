@@ -13,7 +13,7 @@ import {
   type ThrowawayDatabase,
   throwawayDatabases,
 } from "../test/throwaway-db";
-import { createNominatimAdapter, type Fetch } from "./adapter/nominatim";
+import { createNominatimAdapter, type Fetch, type Located } from "./adapter/nominatim";
 import { createPostgresAdapter, type PostgresAdapter, RUN_LOCK_KEY } from "./adapter/postgres";
 import { SUPPORTED_LANGUAGES } from "./core/language-resolver";
 import {
@@ -27,6 +27,7 @@ import {
   exitCodeFor,
   formatSummary,
   libraryTransliterateFunction,
+  NOMINATIM_LOOKUPS_IN_FLIGHT,
   parseFlags,
   RESUMED_NOTE,
   run,
@@ -38,6 +39,29 @@ import {
 vi.mock("./index", async importOriginal => {
   const actual = await importOriginal<typeof import("./index")>();
   return { ...actual, planFeature: vi.fn(actual.planFeature) };
+});
+
+const actualPlanFeature = vi.mocked(pipeline.planFeature).getMockImplementation() as
+  typeof pipeline.planFeature | undefined;
+if (!actualPlanFeature) throw new Error("planFeature is not mocked");
+
+const whenPlanned = (id: string, action: () => void) => {
+  vi.mocked(pipeline.planFeature).mockImplementation((feature, location, options) => {
+    if (`${feature.osmType}${feature.osmId}` === id) action();
+    return actualPlanFeature(feature, location, options);
+  });
+};
+
+const afterSaving = (
+  postgres: PostgresAdapter,
+  id: string,
+  action: () => unknown,
+): PostgresAdapter => ({
+  ...postgres,
+  saveCheckpoint: async (position, flags, inputs, counts) => {
+    await postgres.saveCheckpoint(position, flags, inputs, counts);
+    if (`${position.osmType}${position.osmId}` === id) await action();
+  },
 });
 
 const databases = throwawayDatabases("osmt_main");
@@ -83,9 +107,9 @@ const FIVE_VILLAGES = [
 type FakeNominatimOptions = {
   locations?: Record<string, FeatureLocation>;
   failOnCall?: number;
-  ignored?: Record<string, number>;
+  ignored?: Record<string, string[]>;
   onLocate?: (id: string) => void | Promise<void>;
-  countIgnoredPerCall?: boolean;
+  ignoreCountryOnEveryCall?: boolean;
   dataDate?: () => string;
   defaultLanguages?: Map<string, string | null>;
 };
@@ -109,17 +133,20 @@ const fakeNominatim = (features: SeedFeature[], options: FakeNominatimOptions = 
       lookups.push([...ids]);
       return new Map([...(options.defaultLanguages ?? [])].filter(([id]) => ids.includes(id)));
     },
-    locate: async (lat: number, lon: number): Promise<FeatureLocation> => {
+    locate: async (lat: number, lon: number): Promise<Located> => {
       const id = byPoint.get(`${lat},${lon}`) ?? `unknown point ${lat},${lon}`;
-      calls.push(id);
+      const call = calls.push(id);
       await options.onLocate?.(id);
-      if (options.failOnCall === calls.length) {
+      if (options.failOnCall === call) {
         throw new Error("Nominatim GET http://nominatim.test/reverse: HTTP 503: unavailable");
       }
-      return options.locations?.[id] ?? CANADA_EN;
+      return {
+        location: options.locations?.[id] ?? CANADA_EN,
+        ignoredEntries: options.ignoreCountryOnEveryCall
+          ? ["country"]
+          : (options.ignored?.[id] ?? []),
+      };
     },
-    ignoredEntryCounts: () =>
-      options.countIgnoredPerCall ? { country: calls.length } : { ...options.ignored },
   };
 };
 
@@ -173,7 +200,9 @@ const failingWriteOnCall = (postgres: PostgresAdapter, failOnCall: number): Post
     ...postgres,
     write: async batch => {
       calls++;
-      if (calls === failOnCall) throw new Error(`${batch.key} (2 entries): connection lost`);
+      if (calls === failOnCall) {
+        throw new Error(`Writing names to ${batch.entries.length} features: connection lost`);
+      }
       return postgres.write(batch);
     },
   };
@@ -194,6 +223,7 @@ describe("run", () => {
   beforeEach(async () => {
     await resetDatabase(db.client);
     vi.mocked(pipeline.planFeature).mockClear();
+    vi.mocked(pipeline.planFeature).mockImplementation(actualPlanFeature);
   });
 
   const seed = (features: SeedFeature[]) => insertFeatures(db.client, features);
@@ -221,11 +251,11 @@ describe("run", () => {
   describe("resuming", () => {
     it("picks up right after the saved position after a killed run", async () => {
       await seed(FIVE_VILLAGES);
-      const killed = failingWriteOnCall(postgres, 5);
+      const killed = failingWriteOnCall(postgres, 2);
       const error = await rejection(
         run(runOptions(), depsFor(killed, fakeNominatim(FIVE_VILLAGES))),
       );
-      expect(error.message).toMatch(/^name:[a-z]+:x-translit \(2 entries\): connection lost$/);
+      expect(error.message).toBe("Writing names to 2 features: connection lost");
       expect(await readCheckpointRows(db.client)).toEqual([
         {
           position: "N2",
@@ -664,16 +694,13 @@ describe("run", () => {
     it("stops at the next checkpoint when Nominatim's data changes during the run, and resumes once it is back", async () => {
       await seed(FIVE_VILLAGES);
       let dataDate = NOMINATIM_SETUP_DATA_DATE;
-      const changing = fakeNominatim(FIVE_VILLAGES, {
-        dataDate: () => dataDate,
-        onLocate: id => {
-          if (id === "N3") dataDate = "2026-12-05T03:00:00+00:00";
-        },
+      const changing = fakeNominatim(FIVE_VILLAGES, { dataDate: () => dataDate });
+      const changed = afterSaving(postgres, "N2", () => {
+        dataDate = "2026-12-05T03:00:00+00:00";
       });
-      const error = await rejection(run(runOptions(), depsFor(postgres, changing)));
+      const error = await rejection(run(runOptions(), depsFor(changed, changing)));
       expect(error.message).toMatch(/^features and Nominatim hold data of different dates/);
       expect(exitCodeFor(error)).toBe(1);
-      expect(changing.calls).toEqual(["N1", "N2", "N3", "N4"]);
       expect(await readCheckpointRows(db.client)).toMatchObject([{ position: "N2" }]);
 
       const nominatim = fakeNominatim(FIVE_VILLAGES);
@@ -685,13 +712,11 @@ describe("run", () => {
     it("does not delete the checkpoint when the data changed after the last one", async () => {
       await seed(FIVE_VILLAGES);
       let dataDate = NOMINATIM_SETUP_DATA_DATE;
-      const changing = fakeNominatim(FIVE_VILLAGES, {
-        dataDate: () => dataDate,
-        onLocate: id => {
-          if (id === "N5") dataDate = "2026-12-05T03:00:00+00:00";
-        },
+      const changing = fakeNominatim(FIVE_VILLAGES, { dataDate: () => dataDate });
+      const changed = afterSaving(postgres, "N4", () => {
+        dataDate = "2026-12-05T03:00:00+00:00";
       });
-      await rejection(run(runOptions(), depsFor(postgres, changing)));
+      await rejection(run(runOptions(), depsFor(changed, changing)));
       expect(await readCheckpointRows(db.client)).toMatchObject([{ position: "N4" }]);
     });
   });
@@ -754,38 +779,29 @@ describe("run", () => {
       expect(nominatim.calls).toEqual(["N3", "N4", "N5"]);
     });
 
+    const killLock = () =>
+      db.client.query(
+        `SELECT pg_terminate_backend(pid) FROM pg_locks
+          WHERE locktype = 'advisory' AND granted AND database = ${THIS_DATABASE}`,
+      );
+
     it("stops at its next write when the lock's connection is lost (exit 3)", async () => {
       await seed(FIVE_VILLAGES);
-      const nominatim = fakeNominatim(FIVE_VILLAGES, {
-        onLocate: async id => {
-          if (id !== "N3") return;
-          await db.client.query(
-            `SELECT pg_terminate_backend(pid) FROM pg_locks
-              WHERE locktype = 'advisory' AND granted AND database = ${THIS_DATABASE}`,
-          );
-        },
-      });
-      const error = await rejection(run(runOptions(), depsFor(postgres, nominatim)));
-      expect(error.message).toMatch(/^name:[a-z]+:x-translit \(2 entries\): /);
+      const nominatim = fakeNominatim(FIVE_VILLAGES);
+      const error = await rejection(
+        run(runOptions(), depsFor(afterSaving(postgres, "N2", killLock), nominatim)),
+      );
+      expect(error.message).toMatch(/^Writing names to 2 features: /);
       expect(exitCodeFor(error)).toBe(3);
       expect(await readCheckpointRows(db.client)).toMatchObject([{ position: "N2" }]);
     });
 
     it("stops at the next confirmation when the lock's connection is lost and nothing was written since", async () => {
       await seed(FIVE_VILLAGES);
-      const nominatim = fakeNominatim(FIVE_VILLAGES, {
-        onLocate: async id => {
-          if (id !== "N3") return;
-          await db.client.query(
-            `SELECT pg_terminate_backend(pid) FROM pg_locks
-              WHERE locktype = 'advisory' AND granted AND database = ${THIS_DATABASE}`,
-          );
-        },
-      });
       const error = await rejection(
         run(
           runOptions(),
-          depsFor(postgres, nominatim, {
+          depsFor(afterSaving(postgres, "N2", killLock), fakeNominatim(FIVE_VILLAGES), {
             getTransliterate: () => async texts => texts.map(() => ""),
           }),
         ),
@@ -841,16 +857,15 @@ describe("run", () => {
       await seed(FIVE_VILLAGES);
       const { client, pid } = await otherSession();
       let otherWrite: Promise<unknown> | undefined;
-      const nominatim = fakeNominatim(FIVE_VILLAGES, {
-        onLocate: async id => {
-          if (id !== "N3") return;
-          otherWrite = client.query(
-            `UPDATE features SET tags = tags || '{"name:de": "Fairfield-Ost"}' WHERE osm_id = 5`,
-          );
-          await waitUntilWaiting(pid);
-        },
+      const writing = afterSaving(postgres, "N2", async () => {
+        otherWrite = client.query(
+          `UPDATE features SET tags = tags || '{"name:de": "Fairfield-Ost"}' WHERE osm_id = 5`,
+        );
+        await waitUntilWaiting(pid);
       });
-      const error = await rejection(run(runOptions(), depsFor(postgres, nominatim)));
+      const error = await rejection(
+        run(runOptions(), depsFor(writing, fakeNominatim(FIVE_VILLAGES))),
+      );
       expect(error.message).toMatch(/^Another session is writing to features/);
       expect(error.message).toContain(`\n  pid ${pid} (`);
       expect(error.message).toContain("RowExclusiveLock, waiting): UPDATE features SET tags");
@@ -878,7 +893,7 @@ describe("run", () => {
       expect(error.message).toBe(
         "N4: Nominatim GET http://nominatim.test/reverse: HTTP 503: unavailable",
       );
-      expect(failing.calls).toEqual(["N1", "N2", "N3", "N4"]);
+      expect(failing.calls).toEqual(["N1", "N2", "N3", "N4", "N5"]);
       expect(await readCheckpointRows(db.client)).toMatchObject([{ position: "N2" }]);
 
       const nominatim = fakeNominatim(FIVE_VILLAGES);
@@ -949,13 +964,16 @@ describe("run", () => {
         if (broken) throw unavailable;
         return libraryTransliterateFunction(texts, options);
       };
-      const nominatim = fakeNominatim(FIVE_VILLAGES, {
-        onLocate: id => {
-          if (id === "N4") broken = true;
-        },
+      const breaking = afterSaving(postgres, "N2", () => {
+        broken = true;
       });
       const error = await rejection(
-        run(runOptions(), depsFor(postgres, nominatim, { getTransliterate: () => transliterate })),
+        run(
+          runOptions(),
+          depsFor(breaking, fakeNominatim(FIVE_VILLAGES), {
+            getTransliterate: () => transliterate,
+          }),
+        ),
       );
       expect(error).toBe(unavailable);
       expect(await readCheckpointRows(db.client)).toMatchObject([{ position: "N2" }]);
@@ -1027,7 +1045,7 @@ describe("run", () => {
     const nominatimFor = (options: FakeNominatimOptions = {}) =>
       fakeNominatim(features, {
         locations: { N2: nowhere, N4: nowhere },
-        countIgnoredPerCall: true,
+        ignoreCountryOnEveryCall: true,
         ...options,
       });
     const withoutRunState = (summary: RunSummary) => ({
@@ -1069,23 +1087,32 @@ describe("run", () => {
   describe("a stop signal", () => {
     const stopReason = new Error("Stopped by SIGINT");
 
-    const stopOn = (id: string, stop: AbortController, rejectWithReason = false) => ({
-      onLocate: (located: string) => {
-        if (located !== id) return;
-        stop.abort(stopReason);
-        if (rejectWithReason) throw stopReason;
-      },
-    });
+    const stopWhenPlanned = (id: string, stop: AbortController) =>
+      whenPlanned(id, () => stop.abort(stopReason));
+
+    const settleAfterPlanning = (id: string, settle: () => void) => {
+      let planned: () => void = () => undefined;
+      const plannedBefore = new Promise<void>(resolve => {
+        planned = resolve;
+      });
+      whenPlanned(id, () => planned());
+      return async () => {
+        await plannedBefore;
+        await new Promise(resolve => setTimeout(resolve, 20));
+        settle();
+      };
+    };
 
     it("stops after the current feature, saving its position and the counts, and the rerun resumes after it", async () => {
       await seed(FIVE_VILLAGES);
       const stop = new AbortController();
-      const nominatim = fakeNominatim(FIVE_VILLAGES, stopOn("N3", stop));
+      stopWhenPlanned("N3", stop);
+      const nominatim = fakeNominatim(FIVE_VILLAGES);
       const stopped = await run(
         runOptions(),
         depsFor(postgres, nominatim, { stopSignal: stop.signal }),
       );
-      expect(nominatim.calls).toEqual(["N1", "N2", "N3"]);
+      expect(vi.mocked(pipeline.planFeature)).toHaveBeenCalledTimes(3);
       expect(stopped).toMatchObject({ stopped: true, resumed: false, processed: 3 });
       expect(await readCheckpointRows(db.client)).toMatchObject([{ position: "N3" }]);
       expect(Object.keys((await readAllTags(db.client)).N3)).toEqual(
@@ -1093,6 +1120,7 @@ describe("run", () => {
       );
       expect(formatSummary(stopped).split("\n")[0]).toMatch(/^Stopped before the end/);
 
+      vi.mocked(pipeline.planFeature).mockImplementation(actualPlanFeature);
       const nominatimAfter = fakeNominatim(FIVE_VILLAGES);
       const resumed = await run(runOptions(), depsFor(postgres, nominatimAfter));
       expect(nominatimAfter.calls).toEqual(["N4", "N5"]);
@@ -1106,10 +1134,38 @@ describe("run", () => {
       expect(resumed.skips).toStrictEqual(whole.skips);
     });
 
+    it("drops the features located ahead, their ignored entries included", async () => {
+      await seed(FIVE_VILLAGES);
+      const stop = new AbortController();
+      stopWhenPlanned("N2", stop);
+      const nominatim = fakeNominatim(FIVE_VILLAGES, { ignoreCountryOnEveryCall: true });
+      const stopped = await run(
+        runOptions({ batchSize: 10 }),
+        depsFor(postgres, nominatim, { stopSignal: stop.signal }),
+      );
+      expect(nominatim.calls).toEqual(["N1", "N2", "N3", "N4", "N5"]);
+      expect(stopped).toMatchObject({
+        stopped: true,
+        processed: 2,
+        ignoredEntries: { country: 2 },
+      });
+      const { rows } = await db.client.query(`SELECT counts FROM osm_transliterator_checkpoint`);
+      expect(rows[0].counts).toMatchObject({ processed: 2, ignoredEntries: { country: 2 } });
+      const tags = await readAllTags(db.client);
+      expect(Object.keys(tags.N3)).toEqual(["name", "place"]);
+    });
+
     it("drops the feature whose Nominatim call the stop ended, and saves the one before it", async () => {
       await seed(FIVE_VILLAGES);
       const stop = new AbortController();
-      const nominatim = fakeNominatim(FIVE_VILLAGES, stopOn("N3", stop, true));
+      const stopAfterN2 = settleAfterPlanning("N2", () => stop.abort(stopReason));
+      const nominatim = fakeNominatim(FIVE_VILLAGES, {
+        onLocate: async id => {
+          if (id !== "N3") return;
+          await stopAfterN2();
+          throw stopReason;
+        },
+      });
       const stopped = await run(
         runOptions({ batchSize: 3 }),
         depsFor(postgres, nominatim, { stopSignal: stop.signal }),
@@ -1126,10 +1182,11 @@ describe("run", () => {
     it("still stops on another error in a Nominatim call, even after a stop", async () => {
       await seed(FIVE_VILLAGES);
       const stop = new AbortController();
+      const stopAfterN2 = settleAfterPlanning("N2", () => stop.abort(stopReason));
       const nominatim = fakeNominatim(FIVE_VILLAGES, {
-        onLocate: id => {
+        onLocate: async id => {
           if (id !== "N3") return;
-          stop.abort(stopReason);
+          await stopAfterN2();
           throw new Error("HTTP 400");
         },
       });
@@ -1139,7 +1196,7 @@ describe("run", () => {
       expect(error.message).toBe("N3: HTTP 400");
     });
 
-    it("processes no feature and saves nothing when it comes before the first one", async () => {
+    it("processes no feature, asks Nominatim nothing and saves nothing when it comes before the first one", async () => {
       await seed(FIVE_VILLAGES);
       const stop = new AbortController();
       stop.abort(stopReason);
@@ -1172,11 +1229,10 @@ describe("run", () => {
     it("finishes a run whose last feature is done when the stop comes", async () => {
       await seed(FIVE_VILLAGES);
       const stop = new AbortController();
+      stopWhenPlanned("N5", stop);
       const summary = await run(
         runOptions(),
-        depsFor(postgres, fakeNominatim(FIVE_VILLAGES, stopOn("N5", stop)), {
-          stopSignal: stop.signal,
-        }),
+        depsFor(postgres, fakeNominatim(FIVE_VILLAGES), { stopSignal: stop.signal }),
       );
       expect(summary).toMatchObject({ stopped: false, processed: 5 });
       expect(await readCheckpointRows(db.client)).toEqual([]);
@@ -1190,15 +1246,8 @@ describe("run", () => {
     ) => {
       let time = 1_000_000;
       const lines: string[] = [];
-      const ticking: RunDeps["nominatim"] = {
-        ...nominatim,
-        locate: async (lat, lon) => {
-          time += 10_000;
-          return nominatim.locate(lat, lon);
-        },
-      };
-      const deps = depsFor({ ...postgres, countFeatures: count }, ticking, {
-        now: () => time,
+      const deps = depsFor({ ...postgres, countFeatures: count }, nominatim, {
+        now: () => (time += 10_000),
         progress: line => lines.push(line),
       });
       return { deps, lines };
@@ -1455,10 +1504,106 @@ describe("run", () => {
     });
   });
 
-  describe("ignored boundary entries", () => {
-    it("carries the Nominatim adapter's counts into the summary and prints them on one line", async () => {
+  describe("the pipeline", () => {
+    const villages = (count: number) =>
+      Array.from({ length: count }, (_, index) => village(index + 1, `Village ${index + 1}`));
+
+    it("writes each batch in one statement, each feature once, and saves after each write", async () => {
       await seed(FIVE_VILLAGES);
-      const nominatim = fakeNominatim(FIVE_VILLAGES, { ignored: { country: 3, "6": 2 } });
+      const events: string[] = [];
+      const recording: PostgresAdapter = {
+        ...postgres,
+        write: async batch => {
+          events.push(
+            `write ${batch.entries.map(entry => `${entry.osmType}${entry.osmId}`).join(",")}`,
+          );
+          for (const entry of batch.entries) {
+            expect(Object.keys(entry.tags).sort()).toEqual(MARKERS);
+          }
+          return postgres.write(batch);
+        },
+        saveCheckpoint: async (position, ...rest) => {
+          events.push(`save ${position.osmType}${position.osmId}`);
+          return postgres.saveCheckpoint(position, ...rest);
+        },
+        deleteCheckpoint: async () => {
+          events.push("delete");
+          return postgres.deleteCheckpoint();
+        },
+      };
+      const summary = await run(runOptions(), depsFor(recording, fakeNominatim(FIVE_VILLAGES)));
+      expect(events).toEqual([
+        "write N1,N2",
+        "save N2",
+        "write N3,N4",
+        "save N4",
+        "write N5",
+        "delete",
+      ]);
+      expect(summary.totals).toEqual({ de: 5, lt: 5, ru: 5 });
+    });
+
+    it(`keeps ${NOMINATIM_LOOKUPS_IN_FLIGHT} Nominatim lookups in flight and processes the features in order`, async () => {
+      const features = villages(20);
+      await seed(features);
+      let inFlight = 0;
+      let most = 0;
+      const nominatim = fakeNominatim(features, {
+        onLocate: async () => {
+          inFlight++;
+          most = Math.max(most, inFlight);
+          await new Promise(resolve => setTimeout(resolve, 5));
+          inFlight--;
+        },
+      });
+      const summary = await run(runOptions({ batchSize: 4 }), depsFor(postgres, nominatim));
+      expect(most).toBe(NOMINATIM_LOOKUPS_IN_FLIGHT);
+      expect(nominatim.calls).toEqual(features.map(feature => `N${feature.osmId}`));
+      expect(
+        vi.mocked(pipeline.planFeature).mock.calls.map(([feature]) => `N${feature.osmId}`),
+      ).toEqual(features.map(feature => `N${feature.osmId}`));
+      expect(summary.processed).toBe(20);
+    });
+
+    it("goes on locating and planning the next batch while a batch is written", async () => {
+      const features = villages(6);
+      await seed(features);
+      let planned: () => void = () => undefined;
+      const n4Planned = new Promise<void>(resolve => {
+        planned = resolve;
+      });
+      whenPlanned("N4", () => planned());
+      let writes = 0;
+      const slow: PostgresAdapter = {
+        ...postgres,
+        write: async batch => {
+          writes++;
+          if (writes === 1) {
+            await Promise.race([
+              n4Planned,
+              new Promise((_, reject) =>
+                setTimeout(
+                  () => reject(new Error("N4 was not planned during the first write")),
+                  5_000,
+                ),
+              ),
+            ]);
+          }
+          return postgres.write(batch);
+        },
+      };
+      const summary = await run(runOptions(), depsFor(slow, fakeNominatim(features)));
+      expect(summary).toMatchObject({ stopped: false, processed: 6 });
+      expect(writes).toBe(3);
+    });
+  });
+
+  describe("ignored boundary entries", () => {
+    it("adds up each feature's ignored entries in the summary and prints them on one line", async () => {
+      await seed(FIVE_VILLAGES);
+      const nominatim = fakeNominatim(FIVE_VILLAGES, {
+        ignored: { N1: ["country", "6"], N2: ["6", "country"], N4: ["country"] },
+      });
       const summary = await run(runOptions(), depsFor(postgres, nominatim));
       expect(summary.ignoredEntries).toEqual({ "6": 2, country: 3 });
       const lines = formatSummary(summary).split("\n");

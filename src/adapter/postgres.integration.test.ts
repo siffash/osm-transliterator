@@ -1073,8 +1073,7 @@ describe("adapter/postgres holding features during a run", () => {
       .tags;
 
   const batch = (value: string, key = "name:de:x-translit"): WriteBatch => ({
-    key,
-    entries: [{ osmType: "N", osmId: 1, value }],
+    entries: [{ osmType: "N", osmId: 1, tags: { [key]: value } }],
   });
 
   beforeAll(async () => {
@@ -1099,7 +1098,7 @@ describe("adapter/postgres holding features during a run", () => {
   it("commits each of its own writes at once, and still reads", async () => {
     const lock = await held();
     try {
-      expect(await db.adapter.write(batch("Lakeview"))).toBe(1);
+      expect(await db.adapter.write(batch("Lakeview"))).toStrictEqual({ "name:de:x-translit": 1 });
       expect((await tagsOfN1())["name:de:x-translit"]).toBe("Lakeview");
       const rows: string[] = [];
       for await (const row of db.adapter.readFeatures({ includePoi: false })) {
@@ -1172,7 +1171,7 @@ describe("adapter/postgres holding features during a run", () => {
       );
       expect(error.message).toMatch(/\nRerun the same command later; it resumes\.$/);
       expect(error.cause).toMatchObject({ code: "55P03" });
-      expect(await adapter.write(batch("Pool"))).toBe(1);
+      expect(await adapter.write(batch("Pool"))).toStrictEqual({ "name:de:x-translit": 1 });
     } finally {
       await lock.release();
       await other.query("ROLLBACK");
@@ -1257,11 +1256,13 @@ describe("adapter/postgres holding features during a run", () => {
     try {
       const first = await holders();
       expect(first).toHaveLength(1);
-      expect(await db.adapter.write(batch("One"))).toBe(1);
+      expect(await db.adapter.write(batch("One"))).toStrictEqual({ "name:de:x-translit": 1 });
       const second = await holders();
       expect(second).toHaveLength(1);
       expect(second).not.toEqual(first);
-      expect(await db.adapter.write(batch("Two", "name:fr:x-translit"))).toBe(1);
+      expect(await db.adapter.write(batch("Two", "name:fr:x-translit"))).toStrictEqual({
+        "name:fr:x-translit": 1,
+      });
       expect(await holders()).toEqual(first);
       expect(await tagsOfN1()).toMatchObject({
         "name:de:x-translit": "One",
@@ -1348,7 +1349,7 @@ describe("adapter/postgres holding features during a run", () => {
       await lock.holdFeatures();
       await new Promise(resolve => setTimeout(resolve, 800));
       await lock.confirm();
-      expect(await adapter.write(batch("Lakeview"))).toBe(1);
+      expect(await adapter.write(batch("Lakeview"))).toStrictEqual({ "name:de:x-translit": 1 });
       await new Promise(resolve => setTimeout(resolve, 800));
       await lock.confirm();
       await lock.release();

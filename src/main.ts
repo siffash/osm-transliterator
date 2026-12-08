@@ -1,7 +1,7 @@
 import os from "node:os";
 import { parseArgs } from "node:util";
 import { transliterate as libraryTransliterate } from "transliterate-any-to-any";
-import { createNominatimAdapter, type NominatimAdapter } from "./adapter/nominatim";
+import { createNominatimAdapter, type Located, type NominatimAdapter } from "./adapter/nominatim";
 import { readInstalledPackages } from "./adapter/installed-packages";
 import {
   type CheckpointFlags,
@@ -37,7 +37,8 @@ import {
   UsageError,
 } from "./cli-common";
 import { EXPORT_USAGE_LINE, mainExport } from "./export";
-import { type Feature, type FeatureLocation, planFeature, type PipelineResult } from "./index";
+import { type Feature, planFeature, type PipelineResult } from "./index";
+import { lookAhead } from "./look-ahead";
 
 export {
   EXIT_CODES,
@@ -77,9 +78,9 @@ Flags:
   --include-poi                  Also process POI classes (default: off)
   --target-langs <list>          Comma-separated subset of the 52 languages, e.g. fr,de,sr
                                  (default: all 52)
-  --batch-size <n>               Entries per bucket, and in the direct-write queue, before
-                                 flushing; also the number of features between checkpoints
-                                 (default: ${DEFAULT_BATCH_SIZE})
+  --batch-size <n>               Features per batch: their names are transliterated and
+                                 written together, in one statement, and the position is
+                                 saved after each batch (default: ${DEFAULT_BATCH_SIZE})
   --concurrency <n>              Worker threads for transliteration only; 1 = no worker
                                  threads (default: os.availableParallelism())
   --help                         Print this usage and exit
@@ -187,10 +188,7 @@ export type RunOptions = Pick<
 >;
 
 export type RunDeps = {
-  nominatim: Pick<
-    NominatimAdapter,
-    "locate" | "ignoredEntryCounts" | "readDataDate" | "findDefaultLanguages"
-  >;
+  nominatim: Pick<NominatimAdapter, "locate" | "readDataDate" | "findDefaultLanguages">;
   postgres: Pick<
     PostgresAdapter,
     | "readFeatures"
@@ -240,6 +238,8 @@ export type ProgressState = {
 };
 
 export const PROGRESS_INTERVAL_MS = 30_000;
+
+export const NOMINATIM_LOOKUPS_IN_FLIGHT = 8;
 
 const CHECKPOINT_TABLE = "osm_transliterator_checkpoint";
 
@@ -501,7 +501,11 @@ const confirmDataUnchanged = async (deps: RunDeps, inputs: RunInputs): Promise<v
 const featureError = ({ osmType, osmId }: Feature, error: unknown): Error =>
   new Error(`${osmType}${osmId}: ${errorMessage(error)}`, { cause: error });
 
-const NO_LOCATION: FeatureLocation = { chain: [] };
+const NOT_LOCATED: Located = { location: { chain: [] }, ignoredEntries: [] };
+
+type BatchCounts = { processed: number; wholeFeature: number; ignored: Map<string, number> };
+
+const newBatch = (): BatchCounts => ({ processed: 0, wholeFeature: 0, ignored: new Map() });
 
 const formatCount = (count: number): string => count.toLocaleString("en-US");
 
@@ -596,34 +600,54 @@ const runLocked = async (
     saved = savedCounts;
   }
   const engine = createTransliterationEngine({
-    batchSize: options.batchSize,
     transliterate: deps.getTransliterate(options.concurrency),
     write: postgres.write,
     warn: deps.warn,
   });
-  let processed = 0;
-  let wholeFeatureSkips = 0;
-  const countsSoFar = (): RunCounts => {
-    const skips = engine.getSkipCounts();
-    return addCounts(saved, {
-      processed,
-      totals: engine.getTotals(),
-      skips: {
-        wholeFeature: wholeFeatureSkips,
-        validation: skips.validation,
-        emptyResult: skips.emptyResult,
-        transliterationError: skips.transliterationError,
-      },
-      transliterationErrorsByPair: skips.transliterationErrorsByPair,
-      ignoredEntries: nominatim.ignoredEntryCounts(),
-    });
+  let committed = saved;
+  let batch = newBatch();
+  const takeBatch = (): BatchCounts => {
+    const taken = batch;
+    batch = newBatch();
+    return taken;
   };
-  const saveProgress = async (position: FeaturePosition | undefined): Promise<void> => {
-    await engine.flushAll();
+  const commit = async (
+    position: FeaturePosition | undefined,
+    counts: BatchCounts,
+  ): Promise<void> => {
+    const flushed = await engine.flush();
+    const next = addCounts(committed, {
+      processed: counts.processed,
+      totals: flushed.totals,
+      skips: {
+        wholeFeature: counts.wholeFeature,
+        validation: flushed.validation,
+        emptyResult: flushed.emptyResult,
+        transliterationError: flushed.transliterationError,
+      },
+      transliterationErrorsByPair: flushed.transliterationErrorsByPair,
+      ignoredEntries: Object.fromEntries(counts.ignored),
+    });
     await confirmDataUnchanged(deps, inputs);
     await lock.confirm();
-    if (position) await postgres.saveCheckpoint(position, flags, inputs, countsSoFar());
+    if (position) await postgres.saveCheckpoint(position, flags, inputs, next);
     else await postgres.deleteCheckpoint();
+    committed = next;
+  };
+  let committing: Promise<void> | undefined;
+  let commitFailure: { error: unknown } | undefined;
+  const finishCommit = async (): Promise<void> => {
+    const current = committing;
+    committing = undefined;
+    await current;
+  };
+  const startCommit = async (position: FeaturePosition): Promise<void> => {
+    await finishCommit();
+    const started = commit(position, takeBatch());
+    committing = started;
+    started.catch((error: unknown) => {
+      commitFailure ??= { error };
+    });
   };
   const counting = new AbortController();
   let inScope: number | undefined;
@@ -645,25 +669,32 @@ const runLocked = async (
   const pipelineOptions = { targetLangs: options.targetLangs };
   const startedAt = now();
   let nextReportAt = startedAt + PROGRESS_INTERVAL_MS;
+  let processed = 0;
   let unsaved: FeaturePosition | undefined;
   let stopped = false;
+  const located = lookAhead(
+    postgres.readFeatures({ includePoi: options.includePoi, after: checkpoint?.position }),
+    NOMINATIM_LOOKUPS_IN_FLIGHT,
+    (row, signal) =>
+      row.lat === null || row.lon === null
+        ? Promise.resolve(NOT_LOCATED)
+        : nominatim.locate(row.lat, row.lon, signal),
+    stopSignal,
+  );
   try {
-    for await (const row of postgres.readFeatures({
-      includePoi: options.includePoi,
-      after: checkpoint?.position,
-    })) {
+    for await (const { item: row, result } of located) {
+      if (commitFailure) throw commitFailure.error;
       if (stopSignal?.aborted) {
         stopped = true;
         break;
       }
       const feature: Feature = { osmType: row.osmType, osmId: row.osmId, tags: row.tags };
       let plan: PipelineResult;
+      let ignoredEntries: readonly string[];
       try {
-        const location =
-          row.lat === null || row.lon === null
-            ? NO_LOCATION
-            : await nominatim.locate(row.lat, row.lon, stopSignal);
-        plan = planFeature(feature, location, pipelineOptions);
+        const found = await result;
+        plan = planFeature(feature, found.location, pipelineOptions);
+        ignoredEntries = found.ignoredEntries;
       } catch (error) {
         if (stopSignal?.aborted && error === stopSignal.reason) {
           stopped = true;
@@ -671,12 +702,14 @@ const runLocked = async (
         }
         throw featureError(feature, error);
       }
-      if (plan.noPrimarySource) wholeFeatureSkips++;
-      await engine.addFeature(plan);
+      engine.addFeature(plan);
+      batch.processed++;
+      if (plan.noPrimarySource) batch.wholeFeature++;
+      for (const key of ignoredEntries) batch.ignored.set(key, (batch.ignored.get(key) ?? 0) + 1);
       processed++;
       unsaved = { osmType: feature.osmType, osmId: feature.osmId };
       if (processed % options.batchSize === 0) {
-        await saveProgress(unsaved);
+        await startCommit(unsaved);
         unsaved = undefined;
       }
       const time = now();
@@ -693,19 +726,22 @@ const runLocked = async (
         nextReportAt = time + PROGRESS_INTERVAL_MS;
       }
     }
-    if (!stopped) await saveProgress(undefined);
-    else if (unsaved) await saveProgress(unsaved);
+    await finishCommit();
+    if (!stopped) await commit(undefined, takeBatch());
+    else if (unsaved) await commit(unsaved, takeBatch());
+  } catch (error) {
+    await committing?.catch(() => undefined);
+    throw commitFailure?.error ?? error;
   } finally {
     counting.abort();
     await counted;
   }
-  const counts = countsSoFar();
   const totals: Record<string, number> = Object.fromEntries(
     (options.targetLangs ?? SUPPORTED_LANGUAGES).map(language => [language, 0]),
   );
   return {
-    ...counts,
-    totals: addRecords(totals, counts.totals),
+    ...committed,
+    totals: addRecords(totals, committed.totals),
     resumed: checkpoint !== undefined,
     stopped,
   };

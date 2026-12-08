@@ -171,7 +171,7 @@ The database user in `--db-url` must be able to read and update `features`, and 
 | `--nominatim-url <url>` | Base URL of your Nominatim                                                                   | required                    |
 | `--include-poi`         | Also process `amenity`, `shop`, `tourism`, `office`, `craft`, `healthcare` features          | off                         |
 | `--target-langs <list>` | Only fill these languages, comma-separated base codes, e.g. `fr,de,sr`                       | all 52                      |
-| `--batch-size <n>`      | Entries per write batch, and features between checkpoints                                    | 500                         |
+| `--batch-size <n>`      | Features per batch: written together in one statement, position saved after each batch       | 500                         |
 | `--concurrency <n>`     | Worker threads for transliteration; `1` means none. Database writes are always one at a time | `os.availableParallelism()` |
 | `--help`                | Print usage and exit 0                                                                       |                             |
 
@@ -255,13 +255,13 @@ Progress: 1,500,000 of 12,000,000 features (12.5%), 250 features/second, about 1
 - The features in scope are counted in the background when the run starts (about 12 seconds on Quebec). Until then the line reads `Progress: 600 features done (still counting the features in scope), 20 features/second`. If the count fails, a line says so, and the next lines give no total and no time left.
 - No line comes while one feature takes longer, such as while Nominatim is retried (each retry has a line of its own).
 
-The tool also saves its position every `--batch-size` features in a one-row table:
+The tool also saves its position after each batch of `--batch-size` features in a one-row table:
 
 ```sh
 psql -d osm -c 'SELECT osm_type, osm_id, flags, updated_at FROM osm_transliterator_checkpoint;'
 ```
 
-Features are processed in a fixed order: nodes (`N`), then relations (`R`), then ways (`W`), by `osm_id` within each type. `updated_at` changing means the run is moving. Every in-scope feature that has a geometry costs one Nominatim `/reverse` call, made one at a time (boundary details are cached). For scale: Quebec (12.5 million rows imported) took about 67 minutes with `--concurrency 2`.
+Features are processed in a fixed order: nodes (`N`), then relations (`R`), then ways (`W`), by `osm_id` within each type. `updated_at` changing means the run is moving. Every in-scope feature that has a geometry costs one Nominatim `/reverse` call (boundary details are cached). Up to 8 calls are made at once, for the next features in order, and each batch is transliterated and written while the next one is being located. For scale: Quebec (12.5 million rows imported, 680,891 features in scope) took about 25 minutes with `--concurrency 2`, at about 470 features/second.
 
 ## Stopping, resuming, restarting
 
@@ -278,7 +278,7 @@ psql -d osm -c 'DELETE FROM osm_transliterator_checkpoint;'
 - **Different inputs while a position is saved**: refused with exit 1 and a message naming what changed (see Checks the tool makes).
 - **Clean finish**: the saved row is deleted (the table stays, empty).
 - **Nominatim hiccups are retried**: when a request can't connect, times out (60 seconds) or gets HTTP 429 or 5xx, the tool waits and tries again, 10 times: 1, 2, 4, 8, 15, 30 seconds, then 1 minute four times. That is about 5 minutes of waiting, plus the requests' own time (up to about 16 minutes when every try times out). Each retry is a line on stderr, ending in `; retry 3 of 10 in 4 s`. If Nominatim answers, the run goes on; if not, it stops with exit 3.
-- **A failure stops the run**: a Nominatim error that a retry can't fix (another HTTP error, a malformed reply, a certificate error on `https`, a port that Node's `fetch` refuses to use, such as 6000), Nominatim still failing after its retries, a failed database write, a lost database connection (not retried), a crashed worker. Nothing is skipped. An error while handling one feature starts with that feature's type and ID (e.g. `N13308608377: Nominatim GET … request failed: fetch failed (cause: ECONNREFUSED; connect ECONNREFUSED ::1:8080; connect ECONNREFUSED 127.0.0.1:8080) (still failing after 10 retries over 5 min 1 s)`); a failed write names the tag key and the number of entries in the batch. Fix the cause if there is one, then rerun the same command to resume. The exit code says which kind of failure it was (see Output and exit codes).
+- **A failure stops the run**: a Nominatim error that a retry can't fix (another HTTP error, a malformed reply, a certificate error on `https`, a port that Node's `fetch` refuses to use, such as 6000), Nominatim still failing after its retries, a failed database write, a lost database connection (not retried), a crashed worker. Nothing is skipped. An error while handling one feature starts with that feature's type and ID (e.g. `N13308608377: Nominatim GET … request failed: fetch failed (cause: ECONNREFUSED; connect ECONNREFUSED ::1:8080; connect ECONNREFUSED 127.0.0.1:8080) (still failing after 10 retries over 5 min 1 s)`); a failed write starts with `Writing names to <n> features:`. Fix the cause if there is one, then rerun the same command to resume. The exit code says which kind of failure it was (see Output and exit codes).
 - **A transliteration library error never stops the run**: that one name in that one language is skipped, counted, and reported on stderr.
 
 ### Checks the tool makes

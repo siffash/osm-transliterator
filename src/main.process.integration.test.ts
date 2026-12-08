@@ -161,7 +161,7 @@ describe("the built CLI as a child process", () => {
       reply = path => {
         if (path !== "/reverse") return { status: 404, body: { error: "unexpected request" } };
         if (requests.length < 2) return NO_DATA;
-        child?.kill(signal);
+        if (requests.length === 2) child?.kill(signal);
         return never;
       };
       const result = await runCli(cliArgs(), [], spawned => {
@@ -177,7 +177,9 @@ describe("the built CLI as a child process", () => {
       expect(result.stdout).toMatch(
         /^Stopped before the end: the counts below cover the work up to the saved position\. Rerun the same command to resume\.\nFeatures processed: 1\nNames filled per language:\n {2}de: 1\n {2}ru: 1\n/,
       );
-      expect(requests.filter(url => url.startsWith("/reverse"))).toHaveLength(2);
+      const located = requests.filter(url => url.startsWith("/reverse")).length;
+      expect(located).toBeGreaterThanOrEqual(2);
+      expect(located).toBeLessThanOrEqual(3);
       expect(await readCheckpointRows(db.client)).toMatchObject([{ position: "N1" }]);
       const tags = await readAllTags(db.client);
       expect(tags.N1["name:de:x-translit"]).toBe("Lakeview");
