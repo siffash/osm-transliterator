@@ -78,7 +78,7 @@ describe("parseExportFlags", () => {
   });
 
   it("rejects unknown and repeated flags and stray arguments", () => {
-    expect(() => parseExportFlags([...REQUIRED, "--prefixed"])).toThrow();
+    expect(() => parseExportFlags([...REQUIRED, "--verbose"])).toThrow();
     expect(() => parseExportFlags([...REQUIRED, "stray"])).toThrow();
     expect(() => parseExportFlags([...REQUIRED, "--input", "other.osm.pbf"])).toThrow(
       "--input is given more than once",

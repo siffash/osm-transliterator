@@ -1,5 +1,4 @@
 import os from "node:os";
-import { NominatimUnavailableError } from "./adapter/nominatim";
 
 export const STOP_SIGNALS = ["SIGINT", "SIGTERM"] as const;
 
@@ -73,7 +72,6 @@ const UNAVAILABLE_PG_MESSAGES = new Set([
 ]);
 
 const isUnavailableError = (error: Error): boolean => {
-  if (error instanceof NominatimUnavailableError) return true;
   if (UNAVAILABLE_PG_MESSAGES.has(error.message)) return true;
   const { code, syscall } = error as { code?: unknown; syscall?: unknown };
   if (typeof code !== "string") return false;

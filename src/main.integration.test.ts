@@ -4,7 +4,6 @@ import {
   checkpointTableExists,
   featuresTableOid,
   insertFeatures,
-  NOMINATIM_SETUP_DATA_DATE,
   readAllTags,
   readCheckpointRows,
   resetDatabase,
@@ -13,7 +12,7 @@ import {
   type ThrowawayDatabase,
   throwawayDatabases,
 } from "../test/throwaway-db";
-import { createNominatimAdapter, type Fetch, type Located } from "./adapter/nominatim";
+import type { Located, Point } from "./adapter/boundaries";
 import { createPostgresAdapter, type PostgresAdapter, RUN_LOCK_KEY } from "./adapter/postgres";
 import { SUPPORTED_LANGUAGES } from "./core/language-resolver";
 import {
@@ -27,7 +26,8 @@ import {
   exitCodeFor,
   formatSummary,
   libraryTransliterateFunction,
-  NOMINATIM_LOOKUPS_IN_FLIGHT,
+  LOCATE_BATCH_SIZE,
+  NO_COUNTRY_GRID_WARNING,
   parseFlags,
   RESUMED_NOTE,
   run,
@@ -49,6 +49,15 @@ const whenPlanned = (id: string, action: () => void) => {
   vi.mocked(pipeline.planFeature).mockImplementation((feature, location, options) => {
     if (`${feature.osmType}${feature.osmId}` === id) action();
     return actualPlanFeature(feature, location, options);
+  });
+};
+
+const failPlanningOnce = (id: string) => {
+  let failed = false;
+  whenPlanned(id, () => {
+    if (failed) return;
+    failed = true;
+    throw new Error("killed");
   });
 };
 
@@ -104,17 +113,16 @@ const FIVE_VILLAGES = [
   village(5, "Fairfield"),
 ];
 
-type FakeNominatimOptions = {
+type FakeLocatorOptions = {
   locations?: Record<string, FeatureLocation>;
-  failOnCall?: number;
-  ignored?: Record<string, string[]>;
+  failWith?: Error;
+  withoutCountry?: string[];
   onLocate?: (id: string) => void | Promise<void>;
-  ignoreCountryOnEveryCall?: boolean;
-  dataDate?: () => string;
-  defaultLanguages?: Map<string, string | null>;
+  withoutCountryEverywhere?: boolean;
+  invalid?: string[];
 };
 
-const fakeNominatim = (features: SeedFeature[], options: FakeNominatimOptions = {}) => {
+const fakeLocator = (features: SeedFeature[], options: FakeLocatorOptions = {}) => {
   const byPoint = new Map(
     features
       .filter(feature => feature.point)
@@ -124,31 +132,43 @@ const fakeNominatim = (features: SeedFeature[], options: FakeNominatimOptions = 
       ]),
   );
   const calls: string[] = [];
-  const lookups: string[][] = [];
+  const batches: number[] = [];
+  const sessions = { opened: 0, closed: 0 };
+  const locate = async (points: readonly Point[]): Promise<Located[]> => {
+    batches.push(points.length);
+    const found: Located[] = [];
+    for (const { lat, lon } of points) {
+      const id = byPoint.get(`${lat},${lon}`) ?? `unknown point ${lat},${lon}`;
+      calls.push(id);
+      await options.onLocate?.(id);
+      if (options.failWith !== undefined) throw options.failWith;
+      found.push({
+        location: options.locations?.[id] ?? CANADA_EN,
+        withoutCountry:
+          options.withoutCountryEverywhere === true ||
+          (options.withoutCountry?.includes(id) ?? false),
+      });
+    }
+    return found;
+  };
   return {
     calls,
-    lookups,
-    readDataDate: async () => options.dataDate?.() ?? NOMINATIM_SETUP_DATA_DATE,
-    findDefaultLanguages: async (ids: readonly string[]) => {
-      lookups.push([...ids]);
-      return new Map([...(options.defaultLanguages ?? [])].filter(([id]) => ids.includes(id)));
-    },
-    locate: async (lat: number, lon: number): Promise<Located> => {
-      const id = byPoint.get(`${lat},${lon}`) ?? `unknown point ${lat},${lon}`;
-      const call = calls.push(id);
-      await options.onLocate?.(id);
-      if (options.failOnCall === call) {
-        throw new Error("Nominatim GET http://nominatim.test/reverse: HTTP 503: unavailable");
-      }
+    batches,
+    sessions,
+    openLocator: async () => {
+      sessions.opened++;
       return {
-        location: options.locations?.[id] ?? CANADA_EN,
-        ignoredEntries: options.ignoreCountryOnEveryCall
-          ? ["country"]
-          : (options.ignored?.[id] ?? []),
+        invalid: options.invalid ?? [],
+        locate,
+        close: async () => {
+          sessions.closed++;
+        },
       };
     },
   };
 };
+
+type FakeLocator = ReturnType<typeof fakeLocator>;
 
 const INSTALLED_PACKAGES = ["osm-transliterator@1.0.0", "transliterate-any-to-any@1.4.61"];
 
@@ -163,24 +183,24 @@ const runOptions = (extra: Partial<RunOptions> = {}): RunOptions => ({
 });
 
 const parsedOptions = (...args: string[]): RunOptions => {
-  const parsed = parseFlags(["--db-url", "unused", "--nominatim-url", "http://unused", ...args]);
+  const parsed = parseFlags(["--db-url", "unused", ...args]);
   if (parsed.help) throw new Error("unexpected --help");
   return parsed.options;
 };
 
 const depsFor = (
   postgres: PostgresAdapter,
-  nominatim: RunDeps["nominatim"],
+  locator: Pick<FakeLocator, "openLocator">,
   overrides: Partial<RunDeps> = {},
 ): RunDeps & { warnings: string[] } => {
   const warnings: string[] = [];
   return {
-    nominatim,
-    postgres,
+    postgres: { ...postgres, openLocator: locator.openLocator },
     installedPackages: INSTALLED_PACKAGES,
     getTransliterate: () => libraryTransliterateFunction,
     warn: line => warnings.push(line),
     warnings,
+    cores: 16,
     ...overrides,
   };
 };
@@ -228,10 +248,30 @@ describe("run", () => {
 
   const seed = (features: SeedFeature[]) => insertFeatures(db.client, features);
 
+  const createCountryGrid = async (): Promise<void> => {
+    await db.client.query(
+      `CREATE TABLE country_osm_grid (country_code varchar(2), area double precision, geometry geometry)`,
+    );
+  };
+
+  const countryGridOid = async (): Promise<number> => {
+    const { rows } = await db.client.query<{ oid: string }>(
+      `SELECT 'country_osm_grid'::regclass::oid AS oid`,
+    );
+    return Number(rows[0].oid);
+  };
+
+  const setDataDate = async (value: string): Promise<void> => {
+    await db.client.query(
+      `UPDATE osm2pgsql_properties SET value = $1 WHERE property = 'current_timestamp'`,
+      [value],
+    );
+  };
+
   const killAfterSecondFeature = async (options: RunOptions) => {
-    const nominatim = fakeNominatim(FIVE_VILLAGES, { failOnCall: 4 });
-    const error = await rejection(run(options, depsFor(postgres, nominatim)));
-    expect(error.message).toMatch(/^N4: /);
+    failPlanningOnce("N4");
+    const error = await rejection(run(options, depsFor(postgres, fakeLocator(FIVE_VILLAGES))));
+    expect(error.message).toBe("N4: killed");
     expect(await readCheckpointRows(db.client)).toMatchObject([{ position: "N2" }]);
   };
 
@@ -239,10 +279,10 @@ describe("run", () => {
     it("creates a missing checkpoint table and starts from the beginning", async () => {
       await seed(FIVE_VILLAGES);
       expect(await checkpointTableExists(db.client)).toBe(false);
-      const nominatim = fakeNominatim(FIVE_VILLAGES);
-      const summary = await run(runOptions(), depsFor(postgres, nominatim));
+      const locator = fakeLocator(FIVE_VILLAGES);
+      const summary = await run(runOptions(), depsFor(postgres, locator));
       expect(await checkpointTableExists(db.client)).toBe(true);
-      expect(nominatim.calls).toEqual(["N1", "N2", "N3", "N4", "N5"]);
+      expect(locator.calls).toEqual(["N1", "N2", "N3", "N4", "N5"]);
       expect(summary.resumed).toBe(false);
       expect(await readCheckpointRows(db.client)).toEqual([]);
     });
@@ -252,9 +292,7 @@ describe("run", () => {
     it("picks up right after the saved position after a killed run", async () => {
       await seed(FIVE_VILLAGES);
       const killed = failingWriteOnCall(postgres, 2);
-      const error = await rejection(
-        run(runOptions(), depsFor(killed, fakeNominatim(FIVE_VILLAGES))),
-      );
+      const error = await rejection(run(runOptions(), depsFor(killed, fakeLocator(FIVE_VILLAGES))));
       expect(error.message).toBe("Writing names to 2 features: connection lost");
       expect(await readCheckpointRows(db.client)).toEqual([
         {
@@ -263,9 +301,9 @@ describe("run", () => {
         },
       ]);
 
-      const nominatim = fakeNominatim(FIVE_VILLAGES);
-      const summary = await run(runOptions(), depsFor(postgres, nominatim));
-      expect(nominatim.calls).toEqual(["N3", "N4", "N5"]);
+      const locator = fakeLocator(FIVE_VILLAGES);
+      const summary = await run(runOptions(), depsFor(postgres, locator));
+      expect(locator.calls).toEqual(["N3", "N4", "N5"]);
       expect(summary.resumed).toBe(true);
       expect(await readCheckpointRows(db.client)).toEqual([]);
       const tags = await readAllTags(db.client);
@@ -301,8 +339,8 @@ describe("run", () => {
       await killAfterSecondFeature(first);
       const savedRow = await readCheckpointRows(db.client);
 
-      const nominatim = fakeNominatim(FIVE_VILLAGES);
-      const error = await rejection(run(second, depsFor(postgres, nominatim)));
+      const locator = fakeLocator(FIVE_VILLAGES);
+      const error = await rejection(run(second, depsFor(postgres, locator)));
       expect(error.message).toContain("osm_transliterator_checkpoint (at N2)");
       expect(error.message).toMatch(/different flags/);
       expect(exitCodeFor(error)).toBe(2);
@@ -311,7 +349,7 @@ describe("run", () => {
       expect(error.message.split("\n")).toEqual(
         expect.arrayContaining([`  Saved:    ${saved}`, `  This run: ${current}`]),
       );
-      expect(nominatim.calls).toEqual([]);
+      expect(locator.calls).toEqual([]);
       expect(await readCheckpointRows(db.client)).toEqual(savedRow);
     });
 
@@ -319,14 +357,14 @@ describe("run", () => {
       await seed(FIVE_VILLAGES);
       await postgres.createCheckpointTable();
       await db.client.query(
-        `INSERT INTO osm_transliterator_checkpoint (osm_type, osm_id, flags)
-         VALUES ('N', 2, '{"includePoi": false, "targetLangs": "de,lt,ru"}')`,
+        `INSERT INTO osm_transliterator_checkpoint (osm_type, osm_id, flags, inputs, counts)
+         VALUES ('N', 2, '{"includePoi": false, "targetLangs": "de,lt,ru"}', '{}', '{}')`,
       );
-      const nominatim = fakeNominatim(FIVE_VILLAGES);
-      const error = await rejection(run(runOptions(), depsFor(postgres, nominatim)));
+      const locator = fakeLocator(FIVE_VILLAGES);
+      const error = await rejection(run(runOptions(), depsFor(postgres, locator)));
       expect(error.message).toMatch(/different flags/);
       expect(error.message).toContain('--target-langs "de,lt,ru"');
-      expect(nominatim.calls).toEqual([]);
+      expect(locator.calls).toEqual([]);
     });
 
     it("resumes from a stored row whose flags and inputs match", async () => {
@@ -334,32 +372,33 @@ describe("run", () => {
       await postgres.createCheckpointTable();
       await db.client.query(
         `INSERT INTO osm_transliterator_checkpoint (osm_type, osm_id, flags, inputs, counts)
-         VALUES ('N', 3, '{"targetLangs": ["de", "lt", "ru"], "prefixed": true, "includePoi": false}', $1, $2)`,
+         VALUES ('N', 3, '{"targetLangs": ["de", "lt", "ru"], "includePoi": false}', $1, $2)`,
         [
           {
             packages: [...INSTALLED_PACKAGES].reverse(),
             featuresTable: await featuresTableOid(db.client),
             dataDate: SETUP_DATA_DATE,
+            countryGrid: null,
           },
           {
             processed: 3,
             totals: { de: 3, lt: 2 },
             skips: { wholeFeature: 1, validation: 2, emptyResult: 3, transliterationError: 4 },
             transliterationErrorsByPair: { "en->ru": 4 },
-            ignoredEntries: { "6": 1 },
+            ignoredEntries: { country: 1 },
           },
         ],
       );
-      const nominatim = fakeNominatim(FIVE_VILLAGES);
-      const summary = await run(runOptions(), depsFor(postgres, nominatim));
+      const locator = fakeLocator(FIVE_VILLAGES, { withoutCountry: ["N4", "N5"] });
+      const summary = await run(runOptions(), depsFor(postgres, locator));
       expect(summary.resumed).toBe(true);
-      expect(nominatim.calls).toEqual(["N4", "N5"]);
+      expect(locator.calls).toEqual(["N4", "N5"]);
       expect(summary).toMatchObject({
         processed: 5,
         totals: { de: 5, lt: 4, ru: 2 },
         skips: { wholeFeature: 1, validation: 2, emptyResult: 3, transliterationError: 4 },
         transliterationErrorsByPair: { "en->ru": 4 },
-        ignoredEntries: { "6": 1 },
+        ignoredEntries: { country: 3 },
       });
     });
 
@@ -369,23 +408,23 @@ describe("run", () => {
       expect(await readCheckpointRows(db.client)).toMatchObject([
         { flags: { targetLangs: ["en", "fr"] } },
       ]);
-      const nominatim = fakeNominatim(FIVE_VILLAGES);
+      const locator = fakeLocator(FIVE_VILLAGES);
       const summary = await run(
         parsedOptions("--target-langs", "en,fr", "--batch-size", "2"),
-        depsFor(postgres, nominatim),
+        depsFor(postgres, locator),
       );
       expect(summary.resumed).toBe(true);
-      expect(nominatim.calls).toEqual(["N3", "N4", "N5"]);
+      expect(locator.calls).toEqual(["N3", "N4", "N5"]);
     });
 
     it("resumes with a different --batch-size and --concurrency", async () => {
       await seed(FIVE_VILLAGES);
       await killAfterSecondFeature(parsedOptions("--batch-size", "2", "--concurrency", "1"));
-      const nominatim = fakeNominatim(FIVE_VILLAGES);
+      const locator = fakeLocator(FIVE_VILLAGES);
       const concurrencies: number[] = [];
       const summary = await run(
         parsedOptions("--batch-size", "3", "--concurrency", "4"),
-        depsFor(postgres, nominatim, {
+        depsFor(postgres, locator, {
           getTransliterate: concurrency => {
             concurrencies.push(concurrency);
             return libraryTransliterateFunction;
@@ -393,14 +432,14 @@ describe("run", () => {
         }),
       );
       expect(summary.resumed).toBe(true);
-      expect(nominatim.calls).toEqual(["N3", "N4", "N5"]);
+      expect(locator.calls).toEqual(["N3", "N4", "N5"]);
       expect(concurrencies).toEqual([4]);
     });
 
     it("resumes with a --target-langs naming all 52 after a run without it", async () => {
       await seed(FIVE_VILLAGES);
       await killAfterSecondFeature(parsedOptions("--batch-size", "2"));
-      const nominatim = fakeNominatim(FIVE_VILLAGES);
+      const locator = fakeLocator(FIVE_VILLAGES);
       const summary = await run(
         parsedOptions(
           "--batch-size",
@@ -408,15 +447,15 @@ describe("run", () => {
           "--target-langs",
           [...SUPPORTED_LANGUAGES].reverse().join(","),
         ),
-        depsFor(postgres, nominatim),
+        depsFor(postgres, locator),
       );
       expect(summary.resumed).toBe(true);
-      expect(nominatim.calls).toEqual(["N3", "N4", "N5"]);
+      expect(locator.calls).toEqual(["N3", "N4", "N5"]);
     });
 
     it("reports a resumed run as resumed and a fresh run as not", async () => {
       await seed(FIVE_VILLAGES);
-      const fresh = await run(runOptions(), depsFor(postgres, fakeNominatim(FIVE_VILLAGES)));
+      const fresh = await run(runOptions(), depsFor(postgres, fakeLocator(FIVE_VILLAGES)));
       expect(fresh.resumed).toBe(false);
       expect(formatSummary(fresh)).not.toContain(RESUMED_NOTE);
       expect(formatSummary(fresh)).toMatch(/^Features processed: 5\nNames filled per language:/);
@@ -424,77 +463,28 @@ describe("run", () => {
       await resetDatabase(db.client);
       await seed(FIVE_VILLAGES);
       await killAfterSecondFeature(runOptions());
-      const resumed = await run(runOptions(), depsFor(postgres, fakeNominatim(FIVE_VILLAGES)));
+      const resumed = await run(runOptions(), depsFor(postgres, fakeLocator(FIVE_VILLAGES)));
       expect(resumed.resumed).toBe(true);
       expect(formatSummary(resumed).split("\n")[0]).toBe(RESUMED_NOTE);
     });
   });
 
   describe("setup checks before the first feature", () => {
-    const QUEBEC: SeedFeature = {
-      osmType: "R",
-      osmId: 61549,
-      tags: {
-        type: "boundary",
-        boundary: "administrative",
-        admin_level: "4",
-        name: "Québec",
-        default_language: "fr",
-      },
-      point: { lat: 52, lon: -72 },
-    };
-
     const refusedBeforeAnyFeature = async (
-      nominatim: ReturnType<typeof fakeNominatim>,
+      locator: FakeLocator,
       deps: Partial<RunDeps> = {},
     ): Promise<Error> => {
-      const error = await rejection(run(runOptions(), depsFor(postgres, nominatim, deps)));
-      expect(nominatim.calls).toEqual([]);
+      const error = await rejection(run(runOptions(), depsFor(postgres, locator, deps)));
+      expect(locator.calls).toEqual([]);
       expect(await checkpointTableExists(db.client)).toBe(false);
       expect(exitCodeFor(error)).toBe(1);
       return error;
     };
 
-    it("accepts the same data date written in osm2pgsql's and Nominatim's own formats", async () => {
-      await seed(FIVE_VILLAGES);
-      const nominatim = fakeNominatim(FIVE_VILLAGES, {
-        dataDate: () => "2026-12-04T21:19:52+00:00",
-      });
-      await run(runOptions(), depsFor(postgres, nominatim));
-      expect(nominatim.calls).toHaveLength(5);
-    });
-
-    it("stops when features and Nominatim hold data of different dates", async () => {
-      await seed(FIVE_VILLAGES);
-      const nominatim = fakeNominatim(FIVE_VILLAGES, {
-        dataDate: () => "2026-12-05T20:10:00+00:00",
-      });
-      const error = await refusedBeforeAnyFeature(nominatim);
-      expect(error.message).toMatch(/^features and Nominatim hold data of different dates/);
-      expect(error.message).toContain(
-        "  features (osm2pgsql_properties current_timestamp): 2026-12-04T21:19:52Z\n",
-      );
-      expect(error.message).toContain(
-        "  Nominatim (/status data_updated):                  2026-12-05T20:10:00Z\n",
-      );
-    });
-
-    it.each(["yesterday", "2026-12-04T21:19:52"])(
-      "stops when Nominatim's data_updated is not a date with a time zone: %s",
-      async dataDate => {
-        await seed(FIVE_VILLAGES);
-        const nominatim = fakeNominatim(FIVE_VILLAGES, { dataDate: () => dataDate });
-        const error = await refusedBeforeAnyFeature(nominatim);
-        expect(error.message).toBe(
-          `Nominatim's /status gives a data_updated that is not a time with a time zone: ${JSON.stringify(dataDate)}`,
-        );
-      },
-    );
-
     it("stops when there is no osm2pgsql_properties table", async () => {
       await seed(FIVE_VILLAGES);
       await db.client.query("DROP TABLE osm2pgsql_properties");
-      const error = await refusedBeforeAnyFeature(fakeNominatim(FIVE_VILLAGES));
+      const error = await refusedBeforeAnyFeature(fakeLocator(FIVE_VILLAGES));
       expect(error.message).toMatch(/^This database has no osm2pgsql_properties table/);
       expect(error.message).toMatch(/osm2pgsql 1\.9 or later/);
     });
@@ -509,7 +499,7 @@ describe("run", () => {
     ])("stops on %s in osm2pgsql_properties", async (_, statement, shown) => {
       await seed(FIVE_VILLAGES);
       await db.client.query(statement);
-      const error = await refusedBeforeAnyFeature(fakeNominatim(FIVE_VILLAGES));
+      const error = await refusedBeforeAnyFeature(fakeLocator(FIVE_VILLAGES));
       expect(error.message).toContain(
         `osm2pgsql_properties has no usable current_timestamp (${shown})`,
       );
@@ -517,61 +507,105 @@ describe("run", () => {
 
     it("stops when there is no features table", async () => {
       await db.client.query("DROP TABLE features");
-      const error = await refusedBeforeAnyFeature(fakeNominatim([]));
+      const error = await refusedBeforeAnyFeature(fakeLocator([]));
       expect(error.message).toMatch(/^This database has no features table/);
     });
 
-    it("stops when Nominatim has no default_language for a boundary that has one in features", async () => {
-      await seed([QUEBEC, ...FIVE_VILLAGES]);
-      const nominatim = fakeNominatim(FIVE_VILLAGES, {
-        defaultLanguages: new Map([["R61549", null]]),
-      });
-      const error = await refusedBeforeAnyFeature(nominatim);
-      expect(nominatim.lookups).toEqual([["R61549"]]);
-      expect(error.message).toBe(
-        "Nominatim was not imported with the extratags style: its /lookup gives no default_language " +
-          "for R61549, which has default_language=fr in features. Without it no region language is " +
-          "ever found. Re-import Nominatim with the extratags style (README, Setup step 3).",
-      );
-    });
-
-    it("goes on when Nominatim has that boundary's default_language", async () => {
-      await seed([QUEBEC, ...FIVE_VILLAGES]);
-      const nominatim = fakeNominatim(FIVE_VILLAGES, {
-        defaultLanguages: new Map([["R61549", "fr"]]),
-      });
-      const deps = depsFor(postgres, nominatim);
+    it("builds the boundary index once features is held, and closes it when the run ends", async () => {
+      await seed(FIVE_VILLAGES);
+      const locator = fakeLocator(FIVE_VILLAGES);
+      const order: string[] = [];
+      const lockRun: PostgresAdapter["lockRun"] = async () => {
+        const lock = await postgres.lockRun();
+        if (!lock.acquired) return lock;
+        return {
+          ...lock,
+          holdFeatures: async () => {
+            await lock.holdFeatures();
+            order.push("hold");
+          },
+        };
+      };
+      const deps = depsFor({ ...postgres, lockRun }, locator);
+      const openLocator = deps.postgres.openLocator;
+      deps.postgres = {
+        ...deps.postgres,
+        openLocator: async () => {
+          order.push("open");
+          return openLocator();
+        },
+      };
       await run(runOptions(), deps);
-      expect(nominatim.lookups).toEqual([["R61549"]]);
-      expect(deps.warnings).toEqual([]);
+      expect(order).toEqual(["hold", "open"]);
+      expect(locator.sessions).toEqual({ opened: 1, closed: 1 });
+      expect(locator.calls).toEqual(["N1", "N2", "N3", "N4", "N5"]);
     });
 
-    it("warns and goes on when Nominatim does not know that boundary at all", async () => {
-      await seed([QUEBEC, ...FIVE_VILLAGES]);
-      const nominatim = fakeNominatim(FIVE_VILLAGES);
-      const deps = depsFor(postgres, nominatim);
+    it("closes the boundary index when the run fails", async () => {
+      await seed(FIVE_VILLAGES);
+      const locator = fakeLocator(FIVE_VILLAGES);
+      await rejection(run(runOptions(), depsFor(failingWriteOnCall(postgres, 1), locator)));
+      expect(locator.sessions).toEqual({ opened: 1, closed: 1 });
+    });
+
+    it("builds no boundary index when a setup check stops the run", async () => {
+      await db.client.query("DROP TABLE osm2pgsql_properties");
+      const locator = fakeLocator(FIVE_VILLAGES);
+      await rejection(run(runOptions(), depsFor(postgres, locator)));
+      expect(locator.sessions.opened).toBe(0);
+    });
+
+    it("warns once about boundaries whose shape is invalid, listing the first 20", async () => {
+      await seed(FIVE_VILLAGES);
+      await createCountryGrid();
+      const invalid = Array.from({ length: 23 }, (_, index) => `R${index + 1}`);
+      const deps = depsFor(postgres, fakeLocator(FIVE_VILLAGES, { invalid }));
       await run(runOptions(), deps);
       expect(deps.warnings).toEqual([
-        "Could not check Nominatim's import style: its /lookup does not know R61549, which has default_language=fr in features.",
+        "Boundaries left out of the region lookup, as their shape in features is invalid: " +
+          `${invalid.slice(0, 20).join(", ")} and 3 more`,
       ]);
-      expect(nominatim.calls).toHaveLength(6);
     });
 
-    it("makes no style check when no boundary in features has a default_language", async () => {
+    it("names a single invalid boundary without a count, and warns about nothing when all are valid", async () => {
       await seed(FIVE_VILLAGES);
-      const nominatim = fakeNominatim(FIVE_VILLAGES);
-      await run(runOptions(), depsFor(postgres, nominatim));
-      expect(nominatim.lookups).toEqual([]);
+      await createCountryGrid();
+      const deps = depsFor(postgres, fakeLocator(FIVE_VILLAGES, { invalid: ["W7"] }));
+      await run(runOptions(), deps);
+      expect(deps.warnings).toEqual([
+        "Boundaries left out of the region lookup, as their shape in features is invalid: W7",
+      ]);
+      const clean = depsFor(postgres, fakeLocator(FIVE_VILLAGES));
+      await resetDatabase(db.client);
+      await seed(FIVE_VILLAGES);
+      await createCountryGrid();
+      await run(runOptions(), clean);
+      expect(clean.warnings).toEqual([]);
+    });
+
+    it("warns once, before the first feature, when the database has no country_osm_grid", async () => {
+      await seed(FIVE_VILLAGES);
+      const deps = depsFor(postgres, fakeLocator(FIVE_VILLAGES, { invalid: ["R9"] }));
+      whenPlanned("N1", () => expect(deps.warnings).toHaveLength(2));
+      await run(runOptions(), deps);
+      expect(deps.warnings).toEqual([
+        NO_COUNTRY_GRID_WARNING,
+        "Boundaries left out of the region lookup, as their shape in features is invalid: R9",
+      ]);
+      expect(NO_COUNTRY_GRID_WARNING).toBe(
+        "This database has no country_osm_grid table, so a feature outside every complete country " +
+          "boundary in features gets no country (README, Setup step 3).",
+      );
     });
   });
 
   describe("inputs saved with the checkpoint", () => {
     const refusedResume = async (
-      nominatim: ReturnType<typeof fakeNominatim>,
+      locator: FakeLocator,
       deps: Partial<RunDeps> = {},
     ): Promise<Error> => {
       const savedRow = await readCheckpointRows(db.client);
-      const error = await rejection(run(runOptions(), depsFor(postgres, nominatim, deps)));
+      const error = await rejection(run(runOptions(), depsFor(postgres, locator, deps)));
       expect(error.message).toMatch(
         /^The saved checkpoint in osm_transliterator_checkpoint \(at N2\) was made with different inputs:\n/,
       );
@@ -579,7 +613,7 @@ describe("run", () => {
         /\nNames already written are never replaced, so going on would mix names made from different inputs\. Either put the saved inputs back and rerun the same command to resume, or start over: delete the checkpoint row \(DELETE FROM osm_transliterator_checkpoint;\) and run again on a fresh import of features\.$/,
       );
       expect(exitCodeFor(error)).toBe(1);
-      expect(nominatim.calls).toEqual([]);
+      expect(locator.calls).toEqual([]);
       expect(await readCheckpointRows(db.client)).toEqual(savedRow);
       return error;
     };
@@ -591,14 +625,58 @@ describe("run", () => {
       expect(rows[0].inputs).toStrictEqual({
         dataDate: SETUP_DATA_DATE,
         featuresTable: await featuresTableOid(db.client),
+        countryGrid: null,
         packages: INSTALLED_PACKAGES,
       });
+    });
+
+    it("records the OID of country_osm_grid when the database has one", async () => {
+      await seed(FIVE_VILLAGES);
+      await createCountryGrid();
+      await killAfterSecondFeature(runOptions());
+      const { rows } = await db.client.query(`SELECT inputs FROM osm_transliterator_checkpoint`);
+      expect(rows[0].inputs.countryGrid).toBe(await countryGridOid());
+    });
+
+    it.each<[string, () => Promise<void>, () => Promise<void>, string]>([
+      [
+        "country_osm_grid was loaded",
+        async () => undefined,
+        async () => createCountryGrid(),
+        "country_osm_grid: there was none, now there is one",
+      ],
+      [
+        "country_osm_grid was dropped",
+        async () => createCountryGrid(),
+        async () => {
+          await db.client.query("DROP TABLE country_osm_grid");
+        },
+        "country_osm_grid: there was one, now there is none",
+      ],
+      [
+        "country_osm_grid was loaded again",
+        async () => createCountryGrid(),
+        async () => {
+          await db.client.query("DROP TABLE country_osm_grid");
+          await createCountryGrid();
+        },
+        "country_osm_grid is not the same table any more: it was loaded again",
+      ],
+    ])("refuses to resume after %s", async (_, before, after, change) => {
+      await seed(FIVE_VILLAGES);
+      await before();
+      await killAfterSecondFeature(runOptions());
+      await after();
+      const error = await refusedResume(fakeLocator(FIVE_VILLAGES));
+      expect(error.message).toContain(
+        `was made with different inputs:\n  ${change}\nNames already written`,
+      );
     });
 
     it("refuses to resume after a package changed", async () => {
       await seed(FIVE_VILLAGES);
       await killAfterSecondFeature(runOptions());
-      const error = await refusedResume(fakeNominatim(FIVE_VILLAGES), {
+      const error = await refusedResume(fakeLocator(FIVE_VILLAGES), {
         installedPackages: [
           "@scope/new@1.0.0",
           "osm-transliterator@1.0.0",
@@ -616,7 +694,7 @@ describe("run", () => {
     it("names a package that is gone, and lists every installed version of one package", async () => {
       await seed(FIVE_VILLAGES);
       await killAfterSecondFeature(runOptions());
-      const error = await refusedResume(fakeNominatim(FIVE_VILLAGES), {
+      const error = await refusedResume(fakeLocator(FIVE_VILLAGES), {
         installedPackages: ["osm-transliterator@1.0.0", "pinyin-pro@3.29.4", "pinyin-pro@3.30.0"],
       });
       expect(error.message).toContain(
@@ -636,87 +714,76 @@ describe("run", () => {
          INSERT INTO features SELECT * FROM features_before;
          DROP TABLE features_before;`,
       );
-      const error = await refusedResume(fakeNominatim(FIVE_VILLAGES));
+      const error = await refusedResume(fakeLocator(FIVE_VILLAGES));
       expect(error.message).toContain(
         "\n  features is not the same table any more: it was re-imported, or restored from a backup\n",
       );
     });
 
-    it("refuses to resume after features and Nominatim both moved to a newer extract", async () => {
+    it("refuses to resume after features moved to a newer extract", async () => {
       await seed(FIVE_VILLAGES);
       await killAfterSecondFeature(runOptions());
-      await db.client.query(
-        `UPDATE osm2pgsql_properties SET value = '2026-12-06T08:00:00Z' WHERE property = 'current_timestamp'`,
-      );
-      const nominatim = fakeNominatim(FIVE_VILLAGES, {
-        dataDate: () => "2026-12-06T08:00:00+00:00",
-      });
-      const error = await refusedResume(nominatim);
+      await setDataDate("2026-12-06T08:00:00+00:00");
+      const error = await refusedResume(fakeLocator(FIVE_VILLAGES));
       expect(error.message).toContain(
-        "\n  data date of features and Nominatim: was 2026-12-04T21:19:52Z, now 2026-12-06T08:00:00Z\n",
+        "\n  data date of features: was 2026-12-04T21:19:52Z, now 2026-12-06T08:00:00Z\n",
       );
     });
 
     it.each([
-      ["no inputs", "inputs = NULL"],
-      ["no counts", "counts = NULL"],
+      ["inputs that are not an object", `inputs = '[]'`],
       ["counts it cannot read", `counts = counts || '{"processed": -1}'`],
       ["counts without a skip count", `counts = counts #- '{skips,validation}'`],
-    ])("refuses to resume from a row with %s, as saved by an earlier version", async (_, set) => {
+    ])("refuses to resume from a row with %s", async (_, set) => {
       await seed(FIVE_VILLAGES);
       await killAfterSecondFeature(runOptions());
       await db.client.query(`UPDATE osm_transliterator_checkpoint SET ${set}`);
-      const error = await refusedResume(fakeNominatim(FIVE_VILLAGES));
-      expect(error.message).toContain(
-        "\n  the checkpoint was saved by an earlier osm-transliterator, which did not record its inputs and counts\n",
+      const savedRow = await readCheckpointRows(db.client);
+      const locator = fakeLocator(FIVE_VILLAGES);
+      const error = await rejection(run(runOptions(), depsFor(postgres, locator)));
+      expect(exitCodeFor(error)).toBe(1);
+      expect(locator.sessions.opened).toBe(0);
+      expect(await readCheckpointRows(db.client)).toEqual(savedRow);
+      expect(error.message).toBe(
+        "The saved checkpoint in osm_transliterator_checkpoint (at N2) has inputs or counts that cannot be read, " +
+          "so the run cannot resume from it. Delete the checkpoint row " +
+          "(DELETE FROM osm_transliterator_checkpoint;) and run again on a fresh import of features.",
       );
     });
 
-    it("refuses to resume from a row saved by an earlier run without --prefixed", async () => {
+    it("stops at the next checkpoint when the data date changes during the run, and resumes once it is back", async () => {
       await seed(FIVE_VILLAGES);
-      await killAfterSecondFeature(runOptions());
-      await db.client.query(
-        `UPDATE osm_transliterator_checkpoint SET flags = flags || '{"prefixed": false}'`,
+      const changed = afterSaving(postgres, "N2", () => setDataDate("2026-12-05T03:00:00Z"));
+      const error = await rejection(
+        run(runOptions(), depsFor(changed, fakeLocator(FIVE_VILLAGES))),
       );
-      const error = await refusedResume(fakeNominatim(FIVE_VILLAGES));
-      expect(error.message).toContain(
-        "\n  the checkpoint was saved by an earlier osm-transliterator run without --prefixed, " +
-          "which wrote plain name:<lang> keys; this version writes only name:<lang>:x-translit\n",
+      expect(error.message).toMatch(
+        /^The inputs changed during the run \(the checkpoint stays at its last saved position\):\n {2}data date of features: was 2026-12-04T21:19:52Z, now 2026-12-05T03:00:00Z\nNames already written/,
       );
-      const withOtherFlags = await rejection(
-        run({ ...runOptions(), includePoi: true }, depsFor(postgres, fakeNominatim(FIVE_VILLAGES))),
-      );
-      expect(withOtherFlags.message).toContain("without --prefixed");
-      expect(withOtherFlags.message).not.toContain("different flags");
-      expect(exitCodeFor(withOtherFlags)).toBe(1);
-    });
-
-    it("stops at the next checkpoint when Nominatim's data changes during the run, and resumes once it is back", async () => {
-      await seed(FIVE_VILLAGES);
-      let dataDate = NOMINATIM_SETUP_DATA_DATE;
-      const changing = fakeNominatim(FIVE_VILLAGES, { dataDate: () => dataDate });
-      const changed = afterSaving(postgres, "N2", () => {
-        dataDate = "2026-12-05T03:00:00+00:00";
-      });
-      const error = await rejection(run(runOptions(), depsFor(changed, changing)));
-      expect(error.message).toMatch(/^features and Nominatim hold data of different dates/);
       expect(exitCodeFor(error)).toBe(1);
       expect(await readCheckpointRows(db.client)).toMatchObject([{ position: "N2" }]);
 
-      const nominatim = fakeNominatim(FIVE_VILLAGES);
-      const summary = await run(runOptions(), depsFor(postgres, nominatim));
+      await setDataDate(SETUP_DATA_DATE);
+      const locator = fakeLocator(FIVE_VILLAGES);
+      const summary = await run(runOptions(), depsFor(postgres, locator));
       expect(summary.resumed).toBe(true);
-      expect(nominatim.calls).toEqual(["N3", "N4", "N5"]);
+      expect(locator.calls).toEqual(["N3", "N4", "N5"]);
+    });
+
+    it("stops at the next checkpoint when country_osm_grid is loaded during the run", async () => {
+      await seed(FIVE_VILLAGES);
+      const changed = afterSaving(postgres, "N2", () => createCountryGrid());
+      const error = await rejection(
+        run(runOptions(), depsFor(changed, fakeLocator(FIVE_VILLAGES))),
+      );
+      expect(error.message).toContain("\n  country_osm_grid: there was none, now there is one\n");
+      expect(await readCheckpointRows(db.client)).toMatchObject([{ position: "N2" }]);
     });
 
     it("does not delete the checkpoint when the data changed after the last one", async () => {
       await seed(FIVE_VILLAGES);
-      let dataDate = NOMINATIM_SETUP_DATA_DATE;
-      const changing = fakeNominatim(FIVE_VILLAGES, { dataDate: () => dataDate });
-      const changed = afterSaving(postgres, "N4", () => {
-        dataDate = "2026-12-05T03:00:00+00:00";
-      });
-      await rejection(run(runOptions(), depsFor(changed, changing)));
+      const changed = afterSaving(postgres, "N4", () => setDataDate("2026-12-05T03:00:00Z"));
+      await rejection(run(runOptions(), depsFor(changed, fakeLocator(FIVE_VILLAGES))));
       expect(await readCheckpointRows(db.client)).toMatchObject([{ position: "N4" }]);
     });
   });
@@ -729,20 +796,20 @@ describe("run", () => {
       try {
         await other.query(`SELECT pg_advisory_lock($1::bigint)`, [String(RUN_LOCK_KEY)]);
         const { rows } = await other.query<{ pid: number }>(`SELECT pg_backend_pid() AS pid`);
-        const nominatim = fakeNominatim(FIVE_VILLAGES);
-        const error = await rejection(run(runOptions(), depsFor(postgres, nominatim)));
+        const locator = fakeLocator(FIVE_VILLAGES);
+        const error = await rejection(run(runOptions(), depsFor(postgres, locator)));
         expect(error.message).toBe(
           `Another osm-transliterator run or export is already working on this database (PostgreSQL backend pid ${rows[0].pid}). ` +
             "A run needs the database to itself, and an export cannot start while a run is going: " +
             "wait for it to finish, or stop it, then rerun.",
         );
         expect(exitCodeFor(error)).toBe(1);
-        expect(nominatim.calls).toEqual([]);
+        expect(locator.calls).toEqual([]);
         expect(await checkpointTableExists(db.client)).toBe(false);
       } finally {
         await other.end();
       }
-      const summary = await run(runOptions(), depsFor(postgres, fakeNominatim(FIVE_VILLAGES)));
+      const summary = await run(runOptions(), depsFor(postgres, fakeLocator(FIVE_VILLAGES)));
       expect(summary.resumed).toBe(false);
     });
 
@@ -751,16 +818,16 @@ describe("run", () => {
       const exporting = await postgres.lockExport();
       expect(exporting.acquired).toBe(true);
       try {
-        const nominatim = fakeNominatim(FIVE_VILLAGES);
-        const error = await rejection(run(runOptions(), depsFor(postgres, nominatim)));
+        const locator = fakeLocator(FIVE_VILLAGES);
+        const error = await rejection(run(runOptions(), depsFor(postgres, locator)));
         expect(error.message).toMatch(
           /^Another osm-transliterator run or export is already working on this database \(PostgreSQL backend pid \d+\)\./,
         );
-        expect(nominatim.calls).toEqual([]);
+        expect(locator.calls).toEqual([]);
       } finally {
         if (exporting.acquired) await exporting.release();
       }
-      const summary = await run(runOptions(), depsFor(postgres, fakeNominatim(FIVE_VILLAGES)));
+      const summary = await run(runOptions(), depsFor(postgres, fakeLocator(FIVE_VILLAGES)));
       expect(summary.resumed).toBe(false);
     });
 
@@ -773,10 +840,10 @@ describe("run", () => {
             AND (locktype = 'advisory' OR relation = 'features'::regclass)`,
       );
       expect(rows).toEqual([]);
-      const nominatim = fakeNominatim(FIVE_VILLAGES);
-      const summary = await run(runOptions(), depsFor(postgres, nominatim));
+      const locator = fakeLocator(FIVE_VILLAGES);
+      const summary = await run(runOptions(), depsFor(postgres, locator));
       expect(summary.resumed).toBe(true);
-      expect(nominatim.calls).toEqual(["N3", "N4", "N5"]);
+      expect(locator.calls).toEqual(["N3", "N4", "N5"]);
     });
 
     const killLock = () =>
@@ -787,9 +854,9 @@ describe("run", () => {
 
     it("stops at its next write when the lock's connection is lost (exit 3)", async () => {
       await seed(FIVE_VILLAGES);
-      const nominatim = fakeNominatim(FIVE_VILLAGES);
+      const locator = fakeLocator(FIVE_VILLAGES);
       const error = await rejection(
-        run(runOptions(), depsFor(afterSaving(postgres, "N2", killLock), nominatim)),
+        run(runOptions(), depsFor(afterSaving(postgres, "N2", killLock), locator)),
       );
       expect(error.message).toMatch(/^Writing names to 2 features: /);
       expect(exitCodeFor(error)).toBe(3);
@@ -801,7 +868,7 @@ describe("run", () => {
       const error = await rejection(
         run(
           runOptions(),
-          depsFor(afterSaving(postgres, "N2", killLock), fakeNominatim(FIVE_VILLAGES), {
+          depsFor(afterSaving(postgres, "N2", killLock), fakeLocator(FIVE_VILLAGES), {
             getTransliterate: () => async texts => texts.map(() => ""),
           }),
         ),
@@ -843,13 +910,13 @@ describe("run", () => {
       await seed(FIVE_VILLAGES);
       const { client, pid } = await otherSession();
       await client.query(`BEGIN; UPDATE features SET tags = tags WHERE osm_id = 5`);
-      const nominatim = fakeNominatim(FIVE_VILLAGES);
-      const error = await rejection(run(runOptions(), depsFor(postgres, nominatim)));
+      const locator = fakeLocator(FIVE_VILLAGES);
+      const error = await rejection(run(runOptions(), depsFor(postgres, locator)));
       await client.query("ROLLBACK");
       expect(error.message).toMatch(/^Another session is writing to features/);
       expect(error.message).toContain(`\n  pid ${pid} (`);
       expect(exitCodeFor(error)).toBe(1);
-      expect(nominatim.calls).toEqual([]);
+      expect(locator.calls).toEqual([]);
       expect(await checkpointTableExists(db.client)).toBe(false);
     });
 
@@ -864,7 +931,7 @@ describe("run", () => {
         await waitUntilWaiting(pid);
       });
       const error = await rejection(
-        run(runOptions(), depsFor(writing, fakeNominatim(FIVE_VILLAGES))),
+        run(runOptions(), depsFor(writing, fakeLocator(FIVE_VILLAGES))),
       );
       expect(error.message).toMatch(/^Another session is writing to features/);
       expect(error.message).toContain(`\n  pid ${pid} (`);
@@ -876,7 +943,7 @@ describe("run", () => {
       expect(Object.keys(before.N3).filter(key => key.startsWith("name:"))).toEqual([]);
       expect(before.N5["name:de"]).toBe("Fairfield-Ost");
 
-      const summary = await run(runOptions(), depsFor(postgres, fakeNominatim(FIVE_VILLAGES)));
+      const summary = await run(runOptions(), depsFor(postgres, fakeLocator(FIVE_VILLAGES)));
       expect(summary.resumed).toBe(true);
       const after = await readAllTags(db.client);
       expect(after.N5["name:de"]).toBe("Fairfield-Ost");
@@ -886,20 +953,34 @@ describe("run", () => {
   });
 
   describe("failures", () => {
-    it("stops on a failed Nominatim call, names the feature and keeps the checkpoint", async () => {
+    it("stops when finding the boundaries fails, naming the features it was finding them for", async () => {
       await seed(FIVE_VILLAGES);
-      const failing = fakeNominatim(FIVE_VILLAGES, { failOnCall: 4 });
+      const failing = fakeLocator(FIVE_VILLAGES, { failWith: new Error("out of memory") });
+      const error = await rejection(run(runOptions(), depsFor(postgres, failing)));
+      expect(error.message).toBe("Finding the boundaries of N1 to N5: out of memory");
+      expect(exitCodeFor(error)).toBe(1);
+      expect(vi.mocked(pipeline.planFeature)).not.toHaveBeenCalled();
+      expect(await readCheckpointRows(db.client)).toEqual([]);
+    });
+
+    it("gives exit code 3 when the locator's connection is lost", async () => {
+      await seed(FIVE_VILLAGES);
+      const failing = fakeLocator(FIVE_VILLAGES, {
+        failWith: new Error("Connection terminated unexpectedly"),
+      });
       const error = await rejection(run(runOptions(), depsFor(postgres, failing)));
       expect(error.message).toBe(
-        "N4: Nominatim GET http://nominatim.test/reverse: HTTP 503: unavailable",
+        "Finding the boundaries of N1 to N5: Connection terminated unexpectedly",
       );
-      expect(failing.calls).toEqual(["N1", "N2", "N3", "N4", "N5"]);
-      expect(await readCheckpointRows(db.client)).toMatchObject([{ position: "N2" }]);
+      expect(exitCodeFor(error)).toBe(3);
+    });
 
-      const nominatim = fakeNominatim(FIVE_VILLAGES);
-      const summary = await run(runOptions(), depsFor(postgres, nominatim));
-      expect(nominatim.calls).toEqual(["N3", "N4", "N5"]);
-      expect(summary.resumed).toBe(true);
+    it("names a single feature when the failing batch holds only one", async () => {
+      const one = [village(1, "Lakeview")];
+      await seed(one);
+      const failing = fakeLocator(one, { failWith: new Error("boom") });
+      const error = await rejection(run(runOptions(), depsFor(postgres, failing)));
+      expect(error.message).toBe("Finding the boundaries of N1: boom");
     });
 
     it("stops when planFeature throws, naming the feature", async () => {
@@ -908,7 +989,7 @@ describe("run", () => {
         throw new Error("broken feature");
       });
       const error = await rejection(
-        run(runOptions(), depsFor(postgres, fakeNominatim(FIVE_VILLAGES))),
+        run(runOptions(), depsFor(postgres, fakeLocator(FIVE_VILLAGES))),
       );
       expect(error.message).toBe("N1: broken feature");
     });
@@ -922,7 +1003,7 @@ describe("run", () => {
         }
         return libraryTransliterateFunction(texts, options);
       };
-      const deps = depsFor(postgres, fakeNominatim(features), {
+      const deps = depsFor(postgres, fakeLocator(features), {
         getTransliterate: () => transliterate,
       });
       const summary = await run(runOptions(), deps);
@@ -951,7 +1032,7 @@ describe("run", () => {
 
       await resetDatabase(db.client);
       await seed(features);
-      const clean = await run(runOptions(), depsFor(postgres, fakeNominatim(features)));
+      const clean = await run(runOptions(), depsFor(postgres, fakeLocator(features)));
       expect(clean.transliterationErrorsByPair).toEqual({});
       expect(formatSummary(clean)).not.toContain("per language pair");
     });
@@ -970,7 +1051,7 @@ describe("run", () => {
       const error = await rejection(
         run(
           runOptions(),
-          depsFor(breaking, fakeNominatim(FIVE_VILLAGES), {
+          depsFor(breaking, fakeLocator(FIVE_VILLAGES), {
             getTransliterate: () => transliterate,
           }),
         ),
@@ -978,7 +1059,7 @@ describe("run", () => {
       expect(error).toBe(unavailable);
       expect(await readCheckpointRows(db.client)).toMatchObject([{ position: "N2" }]);
 
-      const restart = fakeNominatim(FIVE_VILLAGES);
+      const restart = fakeLocator(FIVE_VILLAGES);
       const summary = await run(runOptions(), depsFor(postgres, restart));
       expect(restart.calls).toEqual(["N3", "N4", "N5"]);
       expect(summary.resumed).toBe(true);
@@ -1010,7 +1091,7 @@ describe("run", () => {
       };
       const summary = await run(
         runOptions(),
-        depsFor(recording, fakeNominatim(features, { locations: { N2: nowhere, N4: nowhere } }), {
+        depsFor(recording, fakeLocator(features, { locations: { N2: nowhere, N4: nowhere } }), {
           getTransliterate: () => transliterate,
         }),
       );
@@ -1044,10 +1125,10 @@ describe("run", () => {
       village(5, "Fairfield"),
     ];
     const nowhere: FeatureLocation = { chain: [] };
-    const nominatimFor = (options: FakeNominatimOptions = {}) =>
-      fakeNominatim(features, {
+    const locatorFor = (options: FakeLocatorOptions = {}) =>
+      fakeLocator(features, {
         locations: { N2: nowhere, N4: nowhere },
-        ignoreCountryOnEveryCall: true,
+        withoutCountryEverywhere: true,
         ...options,
       });
     const withoutRunState = (summary: RunSummary) => ({
@@ -1061,12 +1142,13 @@ describe("run", () => {
     const uninterrupted = async () => {
       await resetDatabase(db.client);
       await seed(features);
-      return withoutRunState(await run(runOptions(), depsFor(postgres, nominatimFor())));
+      return withoutRunState(await run(runOptions(), depsFor(postgres, locatorFor())));
     };
 
     it("saves the counts up to the saved position", async () => {
       await seed(features);
-      await rejection(run(runOptions(), depsFor(postgres, nominatimFor({ failOnCall: 4 }))));
+      failPlanningOnce("N4");
+      await rejection(run(runOptions(), depsFor(postgres, locatorFor())));
       const { rows } = await db.client.query(`SELECT counts FROM osm_transliterator_checkpoint`);
       expect(rows[0].counts).toStrictEqual({
         processed: 2,
@@ -1079,8 +1161,9 @@ describe("run", () => {
 
     it("gives a run resumed after a failure the counts of a run that was never stopped", async () => {
       await seed(features);
-      await rejection(run(runOptions(), depsFor(postgres, nominatimFor({ failOnCall: 4 }))));
-      const resumed = await run(runOptions(), depsFor(postgres, nominatimFor()));
+      failPlanningOnce("N4");
+      await rejection(run(runOptions(), depsFor(postgres, locatorFor())));
+      const resumed = await run(runOptions(), depsFor(postgres, locatorFor()));
       expect(resumed.resumed).toBe(true);
       expect(withoutRunState(resumed)).toStrictEqual(await uninterrupted());
     });
@@ -1092,27 +1175,14 @@ describe("run", () => {
     const stopWhenPlanned = (id: string, stop: AbortController) =>
       whenPlanned(id, () => stop.abort(stopReason));
 
-    const settleAfterPlanning = (id: string, settle: () => void) => {
-      let planned: () => void = () => undefined;
-      const plannedBefore = new Promise<void>(resolve => {
-        planned = resolve;
-      });
-      whenPlanned(id, () => planned());
-      return async () => {
-        await plannedBefore;
-        await new Promise(resolve => setTimeout(resolve, 20));
-        settle();
-      };
-    };
-
     it("stops after the current feature, saving its position and the counts, and the rerun resumes after it", async () => {
       await seed(FIVE_VILLAGES);
       const stop = new AbortController();
       stopWhenPlanned("N3", stop);
-      const nominatim = fakeNominatim(FIVE_VILLAGES);
+      const locator = fakeLocator(FIVE_VILLAGES);
       const stopped = await run(
         runOptions(),
-        depsFor(postgres, nominatim, { stopSignal: stop.signal }),
+        depsFor(postgres, locator, { stopSignal: stop.signal }),
       );
       expect(vi.mocked(pipeline.planFeature)).toHaveBeenCalledTimes(3);
       expect(stopped).toMatchObject({ stopped: true, resumed: false, processed: 3 });
@@ -1123,29 +1193,29 @@ describe("run", () => {
       expect(formatSummary(stopped).split("\n")[0]).toMatch(/^Stopped before the end/);
 
       vi.mocked(pipeline.planFeature).mockImplementation(actualPlanFeature);
-      const nominatimAfter = fakeNominatim(FIVE_VILLAGES);
-      const resumed = await run(runOptions(), depsFor(postgres, nominatimAfter));
-      expect(nominatimAfter.calls).toEqual(["N4", "N5"]);
+      const locatorAfter = fakeLocator(FIVE_VILLAGES);
+      const resumed = await run(runOptions(), depsFor(postgres, locatorAfter));
+      expect(locatorAfter.calls).toEqual(["N4", "N5"]);
       expect(resumed).toMatchObject({ stopped: false, resumed: true, processed: 5 });
       expect(await readCheckpointRows(db.client)).toEqual([]);
 
       await resetDatabase(db.client);
       await seed(FIVE_VILLAGES);
-      const whole = await run(runOptions(), depsFor(postgres, fakeNominatim(FIVE_VILLAGES)));
+      const whole = await run(runOptions(), depsFor(postgres, fakeLocator(FIVE_VILLAGES)));
       expect(resumed.totals).toStrictEqual(whole.totals);
       expect(resumed.skips).toStrictEqual(whole.skips);
     });
 
-    it("drops the features located ahead, their ignored entries included", async () => {
+    it("drops the features located ahead, their missing countries included", async () => {
       await seed(FIVE_VILLAGES);
       const stop = new AbortController();
       stopWhenPlanned("N2", stop);
-      const nominatim = fakeNominatim(FIVE_VILLAGES, { ignoreCountryOnEveryCall: true });
+      const locator = fakeLocator(FIVE_VILLAGES, { withoutCountryEverywhere: true });
       const stopped = await run(
         runOptions({ batchSize: 10 }),
-        depsFor(postgres, nominatim, { stopSignal: stop.signal }),
+        depsFor(postgres, locator, { stopSignal: stop.signal }),
       );
-      expect(nominatim.calls).toEqual(["N1", "N2", "N3", "N4", "N5"]);
+      expect(locator.calls).toEqual(["N1", "N2", "N3", "N4", "N5"]);
       expect(stopped).toMatchObject({
         stopped: true,
         processed: 2,
@@ -1157,57 +1227,16 @@ describe("run", () => {
       expect(Object.keys(tags.N3)).toEqual(["name", "place"]);
     });
 
-    it("drops the feature whose Nominatim call the stop ended, and saves the one before it", async () => {
-      await seed(FIVE_VILLAGES);
-      const stop = new AbortController();
-      const stopAfterN2 = settleAfterPlanning("N2", () => stop.abort(stopReason));
-      const nominatim = fakeNominatim(FIVE_VILLAGES, {
-        onLocate: async id => {
-          if (id !== "N3") return;
-          await stopAfterN2();
-          throw stopReason;
-        },
-      });
-      const stopped = await run(
-        runOptions({ batchSize: 3 }),
-        depsFor(postgres, nominatim, { stopSignal: stop.signal }),
-      );
-      expect(stopped).toMatchObject({ stopped: true, processed: 2 });
-      expect(await readCheckpointRows(db.client)).toMatchObject([{ position: "N2" }]);
-      const tags = await readAllTags(db.client);
-      expect(Object.keys(tags.N2)).toEqual(
-        expect.arrayContaining(["name:de:x-translit", "name:lt:x-translit"]),
-      );
-      expect(Object.keys(tags.N3)).toEqual(["name", "place"]);
-    });
-
-    it("still stops on another error in a Nominatim call, even after a stop", async () => {
-      await seed(FIVE_VILLAGES);
-      const stop = new AbortController();
-      const stopAfterN2 = settleAfterPlanning("N2", () => stop.abort(stopReason));
-      const nominatim = fakeNominatim(FIVE_VILLAGES, {
-        onLocate: async id => {
-          if (id !== "N3") return;
-          await stopAfterN2();
-          throw new Error("HTTP 400");
-        },
-      });
-      const error = await rejection(
-        run(runOptions(), depsFor(postgres, nominatim, { stopSignal: stop.signal })),
-      );
-      expect(error.message).toBe("N3: HTTP 400");
-    });
-
-    it("processes no feature, asks Nominatim nothing and saves nothing when it comes before the first one", async () => {
+    it("processes no feature, locates nothing and saves nothing when it comes before the first one", async () => {
       await seed(FIVE_VILLAGES);
       const stop = new AbortController();
       stop.abort(stopReason);
-      const nominatim = fakeNominatim(FIVE_VILLAGES);
+      const locator = fakeLocator(FIVE_VILLAGES);
       const stopped = await run(
         runOptions(),
-        depsFor(postgres, nominatim, { stopSignal: stop.signal }),
+        depsFor(postgres, locator, { stopSignal: stop.signal }),
       );
-      expect(nominatim.calls).toEqual([]);
+      expect(locator.calls).toEqual([]);
       expect(stopped).toMatchObject({ stopped: true, resumed: false, processed: 0 });
       expect(await readCheckpointRows(db.client)).toEqual([]);
     });
@@ -1220,7 +1249,7 @@ describe("run", () => {
       stop.abort(stopReason);
       const stopped = await run(
         runOptions(),
-        depsFor(postgres, fakeNominatim(FIVE_VILLAGES), { stopSignal: stop.signal }),
+        depsFor(postgres, fakeLocator(FIVE_VILLAGES), { stopSignal: stop.signal }),
       );
       expect(stopped).toMatchObject({ stopped: true, resumed: true, processed: 2 });
       expect((await db.client.query(`SELECT * FROM osm_transliterator_checkpoint`)).rows).toEqual(
@@ -1234,7 +1263,7 @@ describe("run", () => {
       stopWhenPlanned("N5", stop);
       const summary = await run(
         runOptions(),
-        depsFor(postgres, fakeNominatim(FIVE_VILLAGES), { stopSignal: stop.signal }),
+        depsFor(postgres, fakeLocator(FIVE_VILLAGES), { stopSignal: stop.signal }),
       );
       expect(summary).toMatchObject({ stopped: false, processed: 5 });
       expect(await readCheckpointRows(db.client)).toEqual([]);
@@ -1243,12 +1272,12 @@ describe("run", () => {
 
   describe("progress lines", () => {
     const clockedDeps = (
-      nominatim: ReturnType<typeof fakeNominatim>,
+      locator: FakeLocator,
       count: RunDeps["postgres"]["countFeatures"] = async () => 5,
     ) => {
       let time = 1_000_000;
       const lines: string[] = [];
-      const deps = depsFor({ ...postgres, countFeatures: count }, nominatim, {
+      const deps = depsFor({ ...postgres, countFeatures: count }, locator, {
         now: () => (time += 10_000),
         progress: line => lines.push(line),
       });
@@ -1263,7 +1292,7 @@ describe("run", () => {
     ): { deps: RunDeps; lines: string[] } => {
       let time = 1_000_000;
       const lines: string[] = [];
-      const deps = depsFor(postgres, fakeNominatim(features), {
+      const deps = depsFor(postgres, fakeLocator(features), {
         now: () => time,
         progress: line => lines.push(line),
         getTransliterate: () => async (texts, options) => {
@@ -1279,19 +1308,19 @@ describe("run", () => {
 
     it("go out every 30 seconds with the total, the rate and the time left", async () => {
       await seed(SEVEN_VILLAGES);
-      const { deps, lines } = clockedDeps(fakeNominatim(SEVEN_VILLAGES), async () => 7);
+      const { deps, lines } = clockedDeps(fakeLocator(SEVEN_VILLAGES), async () => 7);
       await run(oneBatch(), deps);
       expect(lines).toEqual([
         "Progress: 3 of 7 features (42.8%), 0.1 features/second, about 1 min left",
         "Progress: 6 of 7 features (85.7%), 0.1 features/second, less than a minute left",
       ]);
-      expect(deps.warnings).toEqual([]);
+      expect(deps.warnings).toEqual([NO_COUNTRY_GRID_WARNING]);
     });
 
     it("count the features done before a resume as done", async () => {
       await seed(FIVE_VILLAGES);
       await killAfterSecondFeature(runOptions());
-      const { deps, lines } = clockedDeps(fakeNominatim(FIVE_VILLAGES));
+      const { deps, lines } = clockedDeps(fakeLocator(FIVE_VILLAGES));
       await run(oneBatch(), deps);
       expect(lines).toEqual([
         "Progress: 5 of 5 features (100.0%), 0.1 features/second, less than a minute left",
@@ -1300,7 +1329,7 @@ describe("run", () => {
 
     it("go on without a total when the count fails, after a line that says so", async () => {
       await seed(FIVE_VILLAGES);
-      const { deps, lines } = clockedDeps(fakeNominatim(FIVE_VILLAGES), async () => {
+      const { deps, lines } = clockedDeps(fakeLocator(FIVE_VILLAGES), async () => {
         throw new Error("canceling statement due to lock timeout");
       });
       await run(oneBatch(), deps);
@@ -1314,7 +1343,7 @@ describe("run", () => {
       await seed(FIVE_VILLAGES);
       const signals: AbortSignal[] = [];
       const { deps, lines } = clockedDeps(
-        fakeNominatim(FIVE_VILLAGES),
+        fakeLocator(FIVE_VILLAGES),
         ({ signal }) =>
           new Promise((_, reject) => {
             if (signal) signals.push(signal);
@@ -1327,6 +1356,18 @@ describe("run", () => {
         "Progress: 3 features done (still counting the features in scope), 0.1 features/second",
       ]);
       expect(signals.map(signal => signal.aborted)).toEqual([true]);
+    });
+
+    it("suggest no worker beyond the machine's cores", async () => {
+      await seed(SEVEN_VILLAGES);
+      const { deps, lines } = slowlyTransliterated(SEVEN_VILLAGES, async () => undefined);
+      await run(runOptions({ concurrency: 1 }), { ...deps, cores: 1 });
+      expect(lines.length).toBeGreaterThan(0);
+      for (const line of lines) {
+        expect(line).toMatch(
+          /\(transliteration held it up 100% of the time; this machine has no core free for another worker\)$/,
+        );
+      }
     });
 
     it("say when transliteration held the run up at --concurrency 1, and suggest 2", async () => {
@@ -1359,7 +1400,7 @@ describe("run", () => {
     it("count the features in scope with the run's --include-poi", async () => {
       await seed(FIVE_VILLAGES);
       const asked: boolean[] = [];
-      const { deps } = clockedDeps(fakeNominatim(FIVE_VILLAGES), async ({ includePoi }) => {
+      const { deps } = clockedDeps(fakeLocator(FIVE_VILLAGES), async ({ includePoi }) => {
         asked.push(includePoi);
         return 5;
       });
@@ -1376,7 +1417,7 @@ describe("run", () => {
       const locations = { N1: nowhere, N2: nowhere };
       const summary = await run(
         runOptions(),
-        depsFor(postgres, fakeNominatim(features, { locations })),
+        depsFor(postgres, fakeLocator(features, { locations })),
       );
       expect(summary.totals).toEqual({ de: 0, lt: 0, ru: 0 });
       expect(formatSummary(summary)).toContain(
@@ -1387,7 +1428,7 @@ describe("run", () => {
       await seed(features);
       const all = await run(
         runOptions({ targetLangs: undefined }),
-        depsFor(postgres, fakeNominatim(features, { locations })),
+        depsFor(postgres, fakeLocator(features, { locations })),
       );
       expect(Object.keys(all.totals).sort()).toEqual([...SUPPORTED_LANGUAGES].sort());
       expect(Object.values(all.totals).every(count => count === 0)).toBe(true);
@@ -1396,7 +1437,7 @@ describe("run", () => {
     it("add the engine's real row counts to the target languages", async () => {
       const features = [village(1, "Lakeview"), village(2, "Oakridge", { "name:de": "Oakridge" })];
       await seed(features);
-      const summary = await run(runOptions(), depsFor(postgres, fakeNominatim(features)));
+      const summary = await run(runOptions(), depsFor(postgres, fakeLocator(features)));
       expect(summary.totals).toEqual({ de: 1, lt: 2, ru: 2 });
     });
   });
@@ -1423,7 +1464,7 @@ describe("run", () => {
       await seed(features);
       const options = runOptions({ targetLangs: ["de", "en", "lt", "ru", "sr"] });
 
-      const first = await run(options, depsFor(postgres, fakeNominatim(features, { locations })));
+      const first = await run(options, depsFor(postgres, fakeLocator(features, { locations })));
       expect(first.skips).toEqual({
         wholeFeature: 0,
         validation: 0,
@@ -1447,10 +1488,10 @@ describe("run", () => {
           return postgres.write(batch);
         },
       };
-      const nominatim = fakeNominatim(features, { locations });
-      const second = await run(options, depsFor(recording, nominatim));
+      const locator = fakeLocator(features, { locations });
+      const second = await run(options, depsFor(recording, locator));
       expect(second.resumed).toBe(false);
-      expect(nominatim.calls).toEqual(["N1", "N2", "N3", "N4", "N5", "N6", "N7"]);
+      expect(locator.calls).toEqual(["N1", "N2", "N3", "N4", "N5", "N6", "N7"]);
       expect(writes).toEqual([]);
       expect(second.totals).toEqual({ de: 0, en: 0, lt: 0, ru: 0, sr: 0 });
       expect(await readAllTags(db.client)).toEqual(afterFirst);
@@ -1459,7 +1500,7 @@ describe("run", () => {
   });
 
   describe("features without coordinates", () => {
-    it("are never sent to Nominatim and get an empty chain, and a boundary still uses its own default_language", async () => {
+    it("are never located and get an empty chain, and a boundary still uses its own default_language", async () => {
       const features: SeedFeature[] = [
         { osmType: "N", osmId: 1, tags: { place: "village", name: "Lakeview" } },
         {
@@ -1475,10 +1516,10 @@ describe("run", () => {
         },
       ];
       await seed(features);
-      const nominatim = fakeNominatim(features);
-      await run(runOptions({ targetLangs: ["de", "lt"] }), depsFor(postgres, nominatim));
+      const locator = fakeLocator(features);
+      await run(runOptions({ targetLangs: ["de", "lt"] }), depsFor(postgres, locator));
 
-      expect(nominatim.calls).toEqual([]);
+      expect(locator.calls).toEqual([]);
       const planned = vi.mocked(pipeline.planFeature).mock.calls;
       expect(planned.map(([feature]) => `${feature.osmType}${feature.osmId}`)).toEqual([
         "N1",
@@ -1549,7 +1590,7 @@ describe("run", () => {
           return postgres.deleteCheckpoint();
         },
       };
-      await run(options, depsFor(checking, fakeNominatim(features, { locations })));
+      await run(options, depsFor(checking, fakeLocator(features, { locations })));
       expect(positions).toEqual(["N3", "N6", "end"]);
     });
   });
@@ -1581,7 +1622,7 @@ describe("run", () => {
           return postgres.deleteCheckpoint();
         },
       };
-      const summary = await run(runOptions(), depsFor(recording, fakeNominatim(FIVE_VILLAGES)));
+      const summary = await run(runOptions(), depsFor(recording, fakeLocator(FIVE_VILLAGES)));
       expect(events).toEqual([
         "write N1,N2",
         "save N2",
@@ -1593,27 +1634,29 @@ describe("run", () => {
       expect(summary.totals).toEqual({ de: 5, lt: 5, ru: 5 });
     });
 
-    it(`keeps ${NOMINATIM_LOOKUPS_IN_FLIGHT} Nominatim lookups in flight and processes the features in order`, async () => {
-      const features = villages(20);
+    it(`locates ${LOCATE_BATCH_SIZE} features at a time, one batch ahead, and processes them in order`, async () => {
+      const features = villages(2 * LOCATE_BATCH_SIZE + 500);
       await seed(features);
-      let inFlight = 0;
-      let most = 0;
-      const nominatim = fakeNominatim(features, {
-        onLocate: async () => {
-          inFlight++;
-          most = Math.max(most, inFlight);
-          await new Promise(resolve => setTimeout(resolve, 5));
-          inFlight--;
+      const plannedWhenAsked: number[] = [];
+      const locator = fakeLocator(features, {
+        onLocate: id => {
+          if (Number(id.slice(1)) % LOCATE_BATCH_SIZE === 1) {
+            plannedWhenAsked.push(vi.mocked(pipeline.planFeature).mock.calls.length);
+          }
         },
       });
-      const summary = await run(runOptions({ batchSize: 4 }), depsFor(postgres, nominatim));
-      expect(most).toBe(NOMINATIM_LOOKUPS_IN_FLIGHT);
-      expect(nominatim.calls).toEqual(features.map(feature => `N${feature.osmId}`));
+      const summary = await run(runOptions({ batchSize: 500 }), depsFor(postgres, locator));
+      expect(locator.batches).toEqual([LOCATE_BATCH_SIZE, LOCATE_BATCH_SIZE, 500]);
+      expect(plannedWhenAsked[0]).toBe(0);
+      expect(plannedWhenAsked[1]).toBeLessThan(LOCATE_BATCH_SIZE);
+      expect(plannedWhenAsked[2]).toBeGreaterThanOrEqual(LOCATE_BATCH_SIZE);
+      expect(plannedWhenAsked[2]).toBeLessThan(2 * LOCATE_BATCH_SIZE);
+      expect(locator.calls).toEqual(features.map(feature => `N${feature.osmId}`));
       expect(
         vi.mocked(pipeline.planFeature).mock.calls.map(([feature]) => `N${feature.osmId}`),
       ).toEqual(features.map(feature => `N${feature.osmId}`));
-      expect(summary.processed).toBe(20);
-    });
+      expect(summary.processed).toBe(features.length);
+    }, 60_000);
 
     it("goes on locating and planning the next batch while a batch is written", async () => {
       const features = villages(6);
@@ -1642,30 +1685,27 @@ describe("run", () => {
           return postgres.write(batch);
         },
       };
-      const summary = await run(runOptions(), depsFor(slow, fakeNominatim(features)));
+      const summary = await run(runOptions(), depsFor(slow, fakeLocator(features)));
       expect(summary).toMatchObject({ stopped: false, processed: 6 });
       expect(writes).toBe(3);
     });
   });
 
-  describe("ignored boundary entries", () => {
-    it("adds up each feature's ignored entries in the summary and prints them", async () => {
+  describe("features without a country boundary", () => {
+    it("counts them in the summary and prints the count", async () => {
       await seed(FIVE_VILLAGES);
-      const nominatim = fakeNominatim(FIVE_VILLAGES, {
-        ignored: { N1: ["country", "6"], N2: ["6", "country"], N4: ["country"] },
-      });
-      const summary = await run(runOptions(), depsFor(postgres, nominatim));
-      expect(summary.ignoredEntries).toEqual({ "6": 2, country: 3 });
-      const lines = formatSummary(summary).split("\n");
-      expect(lines.find(text => text.includes("admin_level"))).toMatch(/per admin_level: 6: 2$/);
-      expect(lines).toContain("Features without a country boundary: 3");
+      const locator = fakeLocator(FIVE_VILLAGES, { withoutCountry: ["N1", "N2", "N4"] });
+      const summary = await run(runOptions(), depsFor(postgres, locator));
+      expect(summary.ignoredEntries).toEqual({ country: 3 });
+      expect(formatSummary(summary).split("\n")).toContain(
+        "Features without a country boundary: 3",
+      );
     });
 
-    it("prints no such lines when there are none", async () => {
+    it("prints no such line when there are none", async () => {
       await seed(FIVE_VILLAGES);
-      const summary = await run(runOptions(), depsFor(postgres, fakeNominatim(FIVE_VILLAGES)));
+      const summary = await run(runOptions(), depsFor(postgres, fakeLocator(FIVE_VILLAGES)));
       expect(summary.ignoredEntries).toEqual({});
-      expect(formatSummary(summary)).not.toContain("admin_level");
       expect(formatSummary(summary)).not.toContain("country");
     });
   });
@@ -1686,75 +1726,21 @@ describe("a restart doesn't change output", () => {
   const A = village(1, "Lakeview");
   const B = village(2, "Lakeview");
   const FEATURES = [CANADA_RELATION, A, B];
-  const NOMINATIM_URL = "http://nominatim.test";
+  const AREA = "ST_GeomFromText('POLYGON((-3 0, 0 0, 0 3, -3 3, -3 0))', 4326)";
 
-  const json = (body: unknown) => ({ status: 200, text: async () => JSON.stringify(body) });
-
-  const fakeFetch = (log: string[], killOnB = false): Fetch => {
-    const placeOf = (lat: string | null) => (Number(lat) === A.point?.lat ? "A" : "B");
-    return async url => {
-      log.push(url);
-      const { pathname, searchParams } = new URL(url);
-      if (pathname === "/reverse") {
-        const place = placeOf(searchParams.get("lat"));
-        if (killOnB && place === "B") throw new Error("killed");
-        if (searchParams.get("zoom") === "3") {
-          const code = place === "A" ? "ca" : "us";
-          return json({
-            place_id: 9000,
-            category: "boundary",
-            type: "administrative",
-            address: { country_code: code },
-          });
-        }
-        return json({ place_id: place === "A" ? 101 : 102 });
-      }
-      if (pathname === "/details") {
-        const placeId = Number(searchParams.get("place_id"));
-        return json({
-          place_id: placeId,
-          country_code: "ca",
-          address: [
-            { class: "place", type: "village", rank_address: 16, isaddress: true },
-            {
-              class: "boundary",
-              type: "administrative",
-              osm_type: "R",
-              osm_id: placeId + 5000,
-              admin_level: 8,
-              rank_address: 16,
-              isaddress: true,
-            },
-            {
-              class: "boundary",
-              type: "administrative",
-              admin_level: 2,
-              rank_address: 4,
-              isaddress: true,
-            },
-          ],
-        });
-      }
-      if (pathname === "/status") {
-        return json({ status: 0, message: "OK", data_updated: NOMINATIM_SETUP_DATA_DATE });
-      }
-      if (pathname === "/lookup") {
-        const ids = (searchParams.get("osm_ids") ?? "").split(",");
-        return json(
-          ids.map(id => ({ osm_type: "relation", osm_id: Number(id.slice(1)), extratags: {} })),
-        );
-      }
-      return { status: 404, text: async () => "not found" };
-    };
+  const seedBoundaries = async (client: pg.Client) => {
+    await insertFeatures(client, FEATURES);
+    await client.query(
+      `INSERT INTO features (osm_type, osm_id, tags, geom)
+       VALUES ('R', 5000, '{"type": "boundary", "boundary": "administrative", "admin_level": "8", "name": "Lakeview County"}', ${AREA})`,
+    );
+    await client.query(
+      `CREATE TABLE country_osm_grid (country_code varchar(2), area double precision, geometry geometry);
+       INSERT INTO country_osm_grid VALUES ('ca', 9, ${AREA})`,
+    );
   };
 
-  const depsWith = (postgres: PostgresAdapter, fetch: Fetch): RunDeps => ({
-    nominatim: createNominatimAdapter({
-      nominatimUrl: NOMINATIM_URL,
-      findCountryBoundary: postgres.findCountryBoundary,
-      fetch,
-      retryDelaysMs: [],
-    }),
+  const depsWith = (postgres: PostgresAdapter): RunDeps => ({
     postgres,
     installedPackages: INSTALLED_PACKAGES,
     getTransliterate: () => libraryTransliterateFunction,
@@ -1763,25 +1749,36 @@ describe("a restart doesn't change output", () => {
 
   it("gives B the same tags with and without a restart after A's checkpoint", async () => {
     const options = runOptions({ targetLangs: undefined, batchSize: 1 });
+    vi.mocked(pipeline.planFeature).mockClear();
+    vi.mocked(pipeline.planFeature).mockImplementation(actualPlanFeature);
 
     const straight = await databases.create("straight");
-    await insertFeatures(straight.client, FEATURES);
+    await seedBoundaries(straight.client);
     const straightPostgres = postgresFor(straight);
-    const straightLog: string[] = [];
-    await run(options, depsWith(straightPostgres, fakeFetch(straightLog)));
+    const whole = await run(options, depsWith(straightPostgres));
+    expect(whole.ignoredEntries).toEqual({});
 
     const restarted = await databases.create("restarted");
-    await insertFeatures(restarted.client, FEATURES);
+    await seedBoundaries(restarted.client);
     const restartedPostgres = postgresFor(restarted);
-    const killedLog: string[] = [];
-    const error = await rejection(
-      run(options, depsWith(restartedPostgres, fakeFetch(killedLog, true))),
-    );
-    expect(error.message).toMatch(/^N2: .*killed/);
+    failPlanningOnce("N2");
+    const error = await rejection(run(options, depsWith(restartedPostgres)));
+    expect(error.message).toBe("N2: killed");
     expect(await readCheckpointRows(restarted.client)).toMatchObject([{ position: "N1" }]);
-    const restartLog: string[] = [];
-    const summary = await run(options, depsWith(restartedPostgres, fakeFetch(restartLog)));
+    const summary = await run(options, depsWith(restartedPostgres));
     expect(summary.resumed).toBe(true);
+
+    const located = vi
+      .mocked(pipeline.planFeature)
+      .mock.calls.filter(([feature]) => feature.osmId === 2)
+      .map(([, location]) => location);
+    expect(located).toHaveLength(3);
+    for (const location of located) {
+      expect(location).toEqual({
+        chain: [{ id: "R5000" }, { id: "R1428125", defaultLanguage: "en" }],
+        countryCode: "ca",
+      });
+    }
 
     const straightTags = await readAllTags(straight.client);
     const restartedTags = await readAllTags(restarted.client);
@@ -1790,9 +1787,6 @@ describe("a restart doesn't change output", () => {
     for (const tags of [straightTags, restartedTags]) {
       expect(tags.N2["name:lt:x-translit"]).toBeDefined();
       expect(tags.N2["name:lt:x-translit"]).not.toBe(tags.N2.name);
-    }
-    for (const url of [...straightLog, ...killedLog, ...restartLog]) {
-      expect(url).not.toContain("zoom=3");
     }
   });
 });

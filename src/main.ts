@@ -1,13 +1,16 @@
+import { availableParallelism } from "node:os";
 import { parseArgs } from "node:util";
 import { type Language, transliterate as libraryTransliterate } from "transliterate-any-to-any";
-import { createNominatimAdapter, type Located, type NominatimAdapter } from "./adapter/nominatim";
+import type { Located } from "./adapter/boundaries";
 import { readInstalledPackages } from "./adapter/installed-packages";
 import {
   type CheckpointFlags,
   createPostgresAdapter,
   type FeaturePosition,
+  type FeatureRow,
   type PostgresAdapter,
   type RunLock,
+  type RunLocator,
 } from "./adapter/postgres";
 import {
   createTransliterationPool,
@@ -52,7 +55,6 @@ export {
 
 export type CliOptions = {
   dbUrl: string;
-  nominatimUrl: string;
   includePoi: boolean;
   targetLangs?: Language[];
   batchSize: number;
@@ -62,20 +64,21 @@ export type CliOptions = {
 export type ParsedArgs = { help: true } | { help: false; options: CliOptions };
 
 export const DEFAULT_BATCH_SIZE = 500;
-export const DEFAULT_CONCURRENCY = 2;
+export const DEFAULT_CONCURRENCY = 4;
 
-export const USAGE = `Usage: osm-transliterator --db-url <connection-string> --nominatim-url <url> [options]
+export const USAGE = `Usage: osm-transliterator --db-url <connection-string> [options]
        ${EXPORT_USAGE_LINE}
 
 Fills in missing names of OpenStreetMap features in a PostgreSQL database, under
 name:<lang>:x-translit (name:sr-Latn:x-translit for Serbian), so they stay apart from
-human ones. The export command writes them into a copy of the .osm.pbf file; see
-osm-transliterator export --help.
+human ones. The region of each feature comes from the administrative boundaries in the
+same table, and its country also from a country_osm_grid table loaded into the same
+database (see the README, Setup). The export command writes the names into a copy of
+the .osm.pbf file; see osm-transliterator export --help.
 
 Flags:
   --db-url <connection-string>   PostgreSQL connection string (required); leave the
                                  password out and give it in ~/.pgpass or PGPASSWORD
-  --nominatim-url <url>          Base URL of the self-hosted Nominatim instance (required)
   --include-poi                  Also process POI classes (default: off)
   --target-langs <list>          Comma-separated subset of the 52 languages, e.g. fr,de,sr
                                  (default: all 52)
@@ -94,8 +97,8 @@ Exit codes:
   0    finished, or --help
   1    stopped by an error that needs a fix before rerunning
   2    invalid flags, or flags that differ from the saved checkpoint
-  3    Nominatim or the database could not be reached, or another session kept
-       features locked; rerun later to resume
+  3    the database could not be reached, or another session kept features
+       locked; rerun later to resume
   130  stopped by Ctrl+C (SIGINT) after saving the position; rerun to resume
   143  the same, for SIGTERM
 `;
@@ -135,22 +138,6 @@ const parsePositiveInteger = (flag: string, value: string | undefined, fallback:
   return number;
 };
 
-const checkNominatimUrl = (value: string): string => {
-  const trimmed = value.trim();
-  let url: URL | undefined;
-  try {
-    url = new URL(trimmed);
-  } catch {
-    url = undefined;
-  }
-  if (url?.protocol !== "http:" && url?.protocol !== "https:") {
-    throw new Error(
-      `--nominatim-url must be an http:// or https:// URL, e.g. http://localhost:8080, got "${value}"`,
-    );
-  }
-  return trimmed;
-};
-
 export const parseFlags = (args: readonly string[]): ParsedArgs => {
   if (endOfFlags(args).includes("--help")) return { help: true };
   const { values, tokens } = parseArgs({
@@ -160,7 +147,6 @@ export const parseFlags = (args: readonly string[]): ParsedArgs => {
     tokens: true,
     options: {
       "db-url": { type: "string" },
-      "nominatim-url": { type: "string" },
       "include-poi": { type: "boolean", default: false },
       "target-langs": { type: "string" },
       "batch-size": { type: "string" },
@@ -172,7 +158,6 @@ export const parseFlags = (args: readonly string[]): ParsedArgs => {
   const targetLangsFlag = values["target-langs"];
   const options: CliOptions = {
     dbUrl: requireValue("db-url", values["db-url"]),
-    nominatimUrl: requireValue("nominatim-url", values["nominatim-url"]),
     includePoi: values["include-poi"],
     batchSize: parsePositiveInteger("batch-size", values["batch-size"], DEFAULT_BATCH_SIZE),
     concurrency: parsePositiveInteger("concurrency", values.concurrency, DEFAULT_CONCURRENCY),
@@ -181,7 +166,6 @@ export const parseFlags = (args: readonly string[]): ParsedArgs => {
     const targetLangs = normalizeTargetLangs(targetLangsFlag);
     if (targetLangs) options.targetLangs = targetLangs;
   }
-  options.nominatimUrl = checkNominatimUrl(options.nominatimUrl);
   return { help: false, options };
 };
 
@@ -191,7 +175,6 @@ export type RunOptions = Pick<
 >;
 
 export type RunDeps = {
-  nominatim: Pick<NominatimAdapter, "locate" | "readDataDate" | "findDefaultLanguages">;
   postgres: Pick<
     PostgresAdapter,
     | "readFeatures"
@@ -202,7 +185,7 @@ export type RunDeps = {
     | "saveCheckpoint"
     | "deleteCheckpoint"
     | "readImportInfo"
-    | "findDefaultLanguageBoundary"
+    | "openLocator"
     | "lockRun"
   >;
   installedPackages: readonly string[];
@@ -211,9 +194,15 @@ export type RunDeps = {
   stopSignal?: AbortSignal;
   progress?: (line: string) => void;
   now?: () => number;
+  cores?: number;
 };
 
-export type RunInputs = { dataDate: string; featuresTable: number; packages: string[] };
+export type RunInputs = {
+  dataDate: string;
+  featuresTable: number;
+  countryGrid: number | null;
+  packages: string[];
+};
 
 export type RunSkips = {
   wholeFeature: number;
@@ -240,11 +229,20 @@ export type ProgressState = {
   elapsedMs: number;
   heldUpShare?: number;
   concurrency?: number;
+  cores?: number;
 };
 
 export const PROGRESS_INTERVAL_MS = 30_000;
 
-export const NOMINATIM_LOOKUPS_IN_FLIGHT = 8;
+export const LOCATE_BATCH_SIZE = 1000;
+
+const BATCHES_LOCATED_AHEAD = 1;
+
+const INVALID_BOUNDARIES_LISTED = 20;
+
+export const NO_COUNTRY_GRID_WARNING =
+  "This database has no country_osm_grid table, so a feature outside every complete country " +
+  "boundary in features gets no country (README, Setup step 3).";
 
 export const HELD_UP_HINT_PERCENT = 10;
 
@@ -297,10 +295,7 @@ const flagMismatchError = (
 
 const SETUP_STEP_2 = "README, Setup step 2";
 
-const readDataInputs = async ({
-  nominatim,
-  postgres,
-}: RunDeps): Promise<Omit<RunInputs, "packages">> => {
+const readDataInputs = async ({ postgres }: RunDeps): Promise<Omit<RunInputs, "packages">> => {
   const info = await postgres.readImportInfo();
   if (info.featuresTable === undefined) {
     throw new Error(`This database has no features table: import it first (${SETUP_STEP_2}).`);
@@ -308,7 +303,7 @@ const readDataInputs = async ({
   if (!info.hasOsm2pgsqlProperties) {
     throw new Error(
       "This database has no osm2pgsql_properties table, so the date of the data in features " +
-        `cannot be compared with Nominatim's: import features with osm2pgsql 1.9 or later (${SETUP_STEP_2}).`,
+        `cannot be recorded: import features with osm2pgsql 1.9 or later (${SETUP_STEP_2}).`,
     );
   }
   const featuresDate = info.dataDate === undefined ? undefined : normalizeDate(info.dataDate);
@@ -318,42 +313,11 @@ const readDataInputs = async ({
         `re-import features with osm2pgsql 1.9 or later (${SETUP_STEP_2}).`,
     );
   }
-  const nominatimText = await nominatim.readDataDate();
-  const nominatimDate = normalizeDate(nominatimText);
-  if (nominatimDate === undefined) {
-    throw new Error(
-      `Nominatim's /status gives a data_updated that is not a time with a time zone: ${JSON.stringify(nominatimText)}`,
-    );
-  }
-  if (nominatimDate !== featuresDate) {
-    throw new Error(
-      "features and Nominatim hold data of different dates: they were not imported from the same " +
-        ".pbf file, or Nominatim was updated after its import.\n" +
-        `  features (osm2pgsql_properties current_timestamp): ${featuresDate}\n` +
-        `  Nominatim (/status data_updated):                  ${nominatimDate}\n` +
-        "Import both from the same file, and keep Nominatim frozen (no replication updates) " +
-        "until the run has finished.",
-    );
-  }
-  return { dataDate: featuresDate, featuresTable: info.featuresTable };
-};
-
-const checkNominatimStyle = async ({ nominatim, postgres, warn }: RunDeps): Promise<void> => {
-  const boundary = await postgres.findDefaultLanguageBoundary();
-  if (boundary === undefined) return;
-  const found = await nominatim.findDefaultLanguages([boundary.id]);
-  const described = `${boundary.id}, which has default_language=${boundary.defaultLanguage} in features`;
-  if (!found.has(boundary.id)) {
-    warn(`Could not check Nominatim's import style: its /lookup does not know ${described}.`);
-    return;
-  }
-  const value = found.get(boundary.id);
-  if (typeof value === "string" && value.trim() !== "") return;
-  throw new Error(
-    `Nominatim was not imported with the extratags style: its /lookup gives no default_language for ${described}. ` +
-      "Without it no region language is ever found. Re-import Nominatim with the extratags style " +
-      "(README, Setup step 3).",
-  );
+  return {
+    dataDate: featuresDate,
+    featuresTable: info.featuresTable,
+    countryGrid: info.countryGrid ?? null,
+  };
 };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -374,7 +338,16 @@ const dataChanges = (
   }
   if (saved.dataDate !== current.dataDate) {
     changes.push(
-      `data date of features and Nominatim: was ${describeSaved(saved.dataDate)}, now ${current.dataDate}`,
+      `data date of features: was ${describeSaved(saved.dataDate)}, now ${current.dataDate}`,
+    );
+  }
+  if (saved.countryGrid !== current.countryGrid) {
+    changes.push(
+      saved.countryGrid === null
+        ? "country_osm_grid: there was none, now there is one"
+        : current.countryGrid === null
+          ? "country_osm_grid: there was one, now there is none"
+          : "country_osm_grid is not the same table any more: it was loaded again",
     );
   }
   return changes;
@@ -474,15 +447,7 @@ const addCounts = (a: RunCounts, b: RunCounts): RunCounts => ({
   ignoredEntries: addRecords(a.ignoredEntries, b.ignoredEntries),
 });
 
-const EARLIER_VERSION_CHANGE =
-  "the checkpoint was saved by an earlier osm-transliterator, which did not record its inputs and counts";
-
-const PLAIN_KEYS_CHANGE =
-  "the checkpoint was saved by an earlier osm-transliterator run without --prefixed, which wrote " +
-  "plain name:<lang> keys; this version writes only name:<lang>:x-translit";
-
-const inputChanges = (saved: unknown, current: RunInputs): string[] => {
-  if (!isRecord(saved)) return [EARLIER_VERSION_CHANGE];
+const inputChanges = (saved: Record<string, unknown>, current: RunInputs): string[] => {
   const savedPackages = Array.isArray(saved.packages) ? saved.packages.map(String) : [];
   return [...dataChanges(saved, current), ...packageChanges(savedPackages, current.packages)];
 };
@@ -494,6 +459,13 @@ const RESTART_ADVICE =
 
 const inputsChangedError = (context: string, changes: string[]): Error =>
   new Error(`${context}:\n${changes.map(change => `  ${change}\n`).join("")}${RESTART_ADVICE}`);
+
+const unreadableCheckpointError = ({ osmType, osmId }: FeaturePosition): Error =>
+  new Error(
+    `The saved checkpoint in ${CHECKPOINT_TABLE} (at ${osmType}${osmId}) has inputs or counts that cannot be read, ` +
+      "so the run cannot resume from it. Delete the checkpoint row " +
+      `(DELETE FROM ${CHECKPOINT_TABLE};) and run again on a fresh import of features.`,
+  );
 
 const confirmDataUnchanged = async (deps: RunDeps, inputs: RunInputs): Promise<void> => {
   const changes = dataChanges(inputs, await readDataInputs(deps));
@@ -508,7 +480,48 @@ const confirmDataUnchanged = async (deps: RunDeps, inputs: RunInputs): Promise<v
 const featureError = ({ osmType, osmId }: Feature, error: unknown): Error =>
   new Error(`${osmType}${osmId}: ${errorMessage(error)}`, { cause: error });
 
-const NOT_LOCATED: Located = { location: { chain: [] }, ignoredEntries: [] };
+const NOT_LOCATED: Located = { location: { chain: [] }, withoutCountry: false };
+
+async function* inBatches<T>(source: AsyncIterable<T>, size: number): AsyncGenerator<T[]> {
+  let batch: T[] = [];
+  for await (const item of source) {
+    batch.push(item);
+    if (batch.length === size) {
+      yield batch;
+      batch = [];
+    }
+  }
+  if (batch.length > 0) yield batch;
+}
+
+const hasPoint = (row: FeatureRow): row is FeatureRow & { lat: number; lon: number } =>
+  row.lat !== null && row.lon !== null;
+
+const locateRows = async (
+  locator: Pick<RunLocator, "locate">,
+  rows: readonly FeatureRow[],
+): Promise<Located[]> => {
+  const points = rows.filter(hasPoint).map(({ lat, lon }) => ({ lat, lon }));
+  const found = points.length === 0 ? [] : await locator.locate(points);
+  if (found.length !== points.length) {
+    throw new Error(`the locator gave ${found.length} locations for ${points.length} points`);
+  }
+  let next = 0;
+  return rows.map(row => (hasPoint(row) ? found[next++] : NOT_LOCATED));
+};
+
+const describeRows = (rows: readonly FeatureRow[]): string => {
+  const first = rows[0];
+  const last = rows[rows.length - 1];
+  const name = (row: FeatureRow) => `${row.osmType}${row.osmId}`;
+  return rows.length === 1 ? name(first) : `${name(first)} to ${name(last)}`;
+};
+
+const describeInvalid = (ids: readonly string[]): string => {
+  const listed = ids.slice(0, INVALID_BOUNDARIES_LISTED).join(", ");
+  const more = ids.length - INVALID_BOUNDARIES_LISTED;
+  return more > 0 ? `${listed} and ${more} more` : listed;
+};
 
 type BatchCounts = { processed: number; wholeFeature: number; ignored: Map<string, number> };
 
@@ -574,6 +587,7 @@ export const formatProgress = ({
   elapsedMs,
   heldUpShare,
   concurrency,
+  cores,
 }: ProgressState): string => {
   const parts: string[] = [];
   if (total === undefined) {
@@ -595,7 +609,11 @@ export const formatProgress = ({
   const line = `Progress: ${parts.join(", ")}`;
   const percent = Math.round((heldUpShare ?? 0) * 100);
   if (percent < HELD_UP_HINT_PERCENT || concurrency === undefined) return line;
-  return `${line} (transliteration held it up ${percent}% of the time: try --concurrency ${concurrency + 1})`;
+  const held = `${line} (transliteration held it up ${percent}% of the time`;
+  if (cores !== undefined && concurrency + 1 > cores) {
+    return `${held}; this machine has no core free for another worker)`;
+  }
+  return `${held}: try --concurrency ${concurrency + 1})`;
 };
 
 export const run = async (options: RunOptions, deps: RunDeps): Promise<RunSummary> => {
@@ -614,30 +632,26 @@ const runLocked = async (
   deps: RunDeps,
   lock: Pick<Extract<RunLock, { acquired: true }>, "holdFeatures" | "confirm">,
 ): Promise<RunSummary> => {
-  const { nominatim, postgres, stopSignal } = deps;
-  const progress = deps.progress ?? (() => undefined);
-  const now = deps.now ?? Date.now;
+  const { postgres } = deps;
   const flags = checkpointFlagsOf(options);
   const inputs: RunInputs = {
     ...(await readDataInputs(deps)),
     packages: [...deps.installedPackages],
   };
   await lock.holdFeatures();
-  await checkNominatimStyle(deps);
   await postgres.createCheckpointTable();
   const checkpoint = await postgres.readCheckpoint();
-  if (checkpoint && checkpoint.flags.prefixed !== false && !sameFlags(checkpoint.flags, flags)) {
+  if (checkpoint && !sameFlags(checkpoint.flags, flags)) {
     throw flagMismatchError(checkpoint.position, checkpoint.flags, flags);
   }
   let saved = NO_COUNTS;
   if (checkpoint) {
     const savedCounts = readSavedCounts(checkpoint.counts);
-    const changes =
-      savedCounts === undefined
-        ? [EARLIER_VERSION_CHANGE]
-        : inputChanges(checkpoint.inputs, inputs);
-    if (checkpoint.flags.prefixed === false) changes.push(PLAIN_KEYS_CHANGE);
-    if (savedCounts === undefined || changes.length > 0) {
+    if (savedCounts === undefined || !isRecord(checkpoint.inputs)) {
+      throw unreadableCheckpointError(checkpoint.position);
+    }
+    const changes = inputChanges(checkpoint.inputs, inputs);
+    if (changes.length > 0) {
       const { osmType, osmId } = checkpoint.position;
       throw inputsChangedError(
         `The saved checkpoint in ${CHECKPOINT_TABLE} (at ${osmType}${osmId}) was made with different inputs`,
@@ -645,6 +659,37 @@ const runLocked = async (
       );
     }
     saved = savedCounts;
+  }
+  const locator = await postgres.openLocator();
+  try {
+    return await runLocated(options, deps, lock, { checkpoint, saved, flags, inputs, locator });
+  } finally {
+    await locator.close().catch(() => undefined);
+  }
+};
+
+type RunStart = {
+  checkpoint: Awaited<ReturnType<RunDeps["postgres"]["readCheckpoint"]>>;
+  saved: RunCounts;
+  flags: CheckpointFlags;
+  inputs: RunInputs;
+  locator: RunLocator;
+};
+
+const runLocated = async (
+  options: RunOptions,
+  deps: RunDeps,
+  lock: Pick<Extract<RunLock, { acquired: true }>, "confirm">,
+  { checkpoint, saved, flags, inputs, locator }: RunStart,
+): Promise<RunSummary> => {
+  const { postgres, stopSignal } = deps;
+  const progress = deps.progress ?? (() => undefined);
+  const now = deps.now ?? Date.now;
+  if (inputs.countryGrid === null) deps.warn(NO_COUNTRY_GRID_WARNING);
+  if (locator.invalid.length > 0) {
+    deps.warn(
+      `Boundaries left out of the region lookup, as their shape in features is invalid: ${describeInvalid(locator.invalid)}`,
+    );
   }
   const heldUp = trackHeldUp(now, options.concurrency);
   const engine = createTransliterationEngine({
@@ -684,6 +729,9 @@ const runLocked = async (
   };
   let committing: Promise<void> | undefined;
   let commitFailure: { error: unknown } | undefined;
+  const throwCommitFailure = (): void => {
+    if (commitFailure) throw commitFailure.error;
+  };
   const finishCommit = async (): Promise<void> => {
     const current = committing;
     committing = undefined;
@@ -722,62 +770,78 @@ const runLocked = async (
   let unsaved: FeaturePosition | undefined;
   let stopped = false;
   const located = lookAhead(
-    postgres.readFeatures({ includePoi: options.includePoi, after: checkpoint?.position }),
-    NOMINATIM_LOOKUPS_IN_FLIGHT,
-    (row, signal) =>
-      row.lat === null || row.lon === null
-        ? Promise.resolve(NOT_LOCATED)
-        : nominatim.locate(row.lat, row.lon, signal),
+    inBatches(
+      postgres.readFeatures({ includePoi: options.includePoi, after: checkpoint?.position }),
+      LOCATE_BATCH_SIZE,
+    ),
+    BATCHES_LOCATED_AHEAD + 1,
+    rows => locateRows(locator, rows),
     stopSignal,
   );
   try {
-    for await (const { item: row, result } of located) {
-      if (commitFailure) throw commitFailure.error;
+    features: for await (const { item: rows, result } of located) {
+      throwCommitFailure();
       if (stopSignal?.aborted) {
         stopped = true;
         break;
       }
-      const feature: Feature = { osmType: row.osmType, osmId: row.osmId, tags: row.tags };
-      let plan: PipelineResult;
-      let ignoredEntries: readonly string[];
+      let locations: Located[];
       try {
-        const found = await result;
-        plan = planFeature(feature, found.location, pipelineOptions);
-        ignoredEntries = found.ignoredEntries;
+        locations = await result;
       } catch (error) {
         if (stopSignal?.aborted && error === stopSignal.reason) {
           stopped = true;
           break;
         }
-        throw featureError(feature, error);
+        throw new Error(`Finding the boundaries of ${describeRows(rows)}: ${errorMessage(error)}`, {
+          cause: error,
+        });
       }
-      engine.addFeature(plan);
-      batch.processed++;
-      if (plan.noPrimarySource) batch.wholeFeature++;
-      for (const key of ignoredEntries) batch.ignored.set(key, (batch.ignored.get(key) ?? 0) + 1);
-      processed++;
-      unsaved = { osmType: feature.osmType, osmId: feature.osmId };
-      if (processed % options.batchSize === 0) {
-        await startCommit(unsaved);
-        unsaved = undefined;
-      }
-      const time = now();
-      if (time >= nextReportAt) {
-        const heldMs = heldUp.heldMs(time);
-        const sinceLastReport = time - lastReport.at;
-        progress(
-          formatProgress({
-            done: saved.processed + processed,
-            total: inScope,
-            counting: inScope === undefined && !countFailed,
-            processedThisRun: processed,
-            elapsedMs: time - startedAt,
-            heldUpShare: sinceLastReport > 0 ? (heldMs - lastReport.heldMs) / sinceLastReport : 0,
-            concurrency: options.concurrency,
-          }),
-        );
-        lastReport = { at: time, heldMs };
-        nextReportAt = time + PROGRESS_INTERVAL_MS;
+      for (const [index, row] of rows.entries()) {
+        throwCommitFailure();
+        if (stopSignal?.aborted) {
+          stopped = true;
+          break features;
+        }
+        const feature: Feature = { osmType: row.osmType, osmId: row.osmId, tags: row.tags };
+        const found = locations[index];
+        let plan: PipelineResult;
+        try {
+          plan = planFeature(feature, found.location, pipelineOptions);
+        } catch (error) {
+          throw featureError(feature, error);
+        }
+        engine.addFeature(plan);
+        batch.processed++;
+        if (plan.noPrimarySource) batch.wholeFeature++;
+        if (found.withoutCountry) {
+          batch.ignored.set("country", (batch.ignored.get("country") ?? 0) + 1);
+        }
+        processed++;
+        unsaved = { osmType: feature.osmType, osmId: feature.osmId };
+        if (processed % options.batchSize === 0) {
+          await startCommit(unsaved);
+          unsaved = undefined;
+        }
+        const time = now();
+        if (time >= nextReportAt) {
+          const heldMs = heldUp.heldMs(time);
+          const sinceLastReport = time - lastReport.at;
+          progress(
+            formatProgress({
+              done: saved.processed + processed,
+              total: inScope,
+              counting: inScope === undefined && !countFailed,
+              processedThisRun: processed,
+              elapsedMs: time - startedAt,
+              heldUpShare: sinceLastReport > 0 ? (heldMs - lastReport.heldMs) / sinceLastReport : 0,
+              concurrency: options.concurrency,
+              cores: deps.cores ?? availableParallelism(),
+            }),
+          );
+          lastReport = { at: time, heldMs };
+          nextReportAt = time + PROGRESS_INTERVAL_MS;
+        }
       }
     }
     await finishCommit();
@@ -799,17 +863,6 @@ const runLocked = async (
     resumed: checkpoint !== undefined,
     stopped,
   };
-};
-
-const levelRank = (key: string): [number, number] => {
-  const level = Number(key);
-  return Number.isFinite(level) ? [0, level] : [1, 0];
-};
-
-const compareLevels = (a: string, b: string): number => {
-  const [groupA, levelA] = levelRank(a);
-  const [groupB, levelB] = levelRank(b);
-  return groupA - groupB || levelA - levelB || a.localeCompare(b);
 };
 
 export const RESUMED_NOTE =
@@ -839,14 +892,7 @@ export const formatSummary = (summary: RunSummary): string => {
     lines.push("Failed transliterations per language pair:");
     for (const pair of pairs) lines.push(`  ${pair}: ${summary.transliterationErrorsByPair[pair]}`);
   }
-  const { country, ...levels } = summary.ignoredEntries;
-  const levelKeys = Object.keys(levels).sort(compareLevels);
-  if (levelKeys.length > 0) {
-    lines.push(
-      "Boundaries left out of the default_language lookup, as Nominatim gave them no OSM ID " +
-        `or no numeric admin_level, per admin_level: ${levelKeys.map(key => `${key}: ${levels[key]}`).join(", ")}`,
-    );
-  }
+  const { country } = summary.ignoredEntries;
   if (country !== undefined) lines.push(`Features without a country boundary: ${country}`);
   return `${lines.join("\n")}\n`;
 };
@@ -891,13 +937,7 @@ export const main = async (
     postgres = createPostgresAdapter({ dbUrl: options.dbUrl });
     postgres.pool.on("error", () => undefined);
     const warn = (line: string) => io.stderr(`${line}\n`);
-    const nominatim = createNominatimAdapter({
-      nominatimUrl: options.nominatimUrl,
-      findCountryBoundary: postgres.findCountryBoundary,
-      warn,
-    });
     const summary = await run(options, {
-      nominatim,
       postgres,
       installedPackages: readInstalledPackages(),
       getTransliterate: concurrency => {

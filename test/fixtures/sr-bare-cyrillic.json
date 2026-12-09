@@ -3,7 +3,7 @@
   "covers": "Sections 3.1 and 3.4 with a bare Cyrillic name:sr. Real node for Tran, a Bulgarian town: `name` Трън is Bulgarian, name:sr Трн (Cyrillic, fails validateLanguage('sr', …)) and name:sr-Latn Trn (Latin, passes). resolveLanguageVariant(feature, 'sr') → Trn, so Section 3.4 step 1 stops ('already done'). Real chain: Трън, Перник, then България R186382 default_language=bg (countryCode bg), so Tier 1 L = bg. Delete name:sr-Latn from a copy to get the case where only the Cyrillic name:sr is left and findSerbianVariant(feature) → { latin: 'Trn', cyrillic: 'Трн' }.",
   "provenance": {
     "status": "verified",
-    "detail": "Tags copied from node/30361231 on openstreetmap.org via Overpass; they drift as OSM is edited. Refresh with `node scripts/fetch-fixtures.mjs sr-bare-cyrillic`. location approximates what adapter/nominatim builds (Section 7.1): every administrative relation with a numeric admin_level that contains the feature's position (Overpass is_in), nearest first; countryCode from the admin_level 2 relation's ISO3166-1 tag.",
+    "detail": "Tags copied from node/30361231 on openstreetmap.org via Overpass; they drift as OSM is edited. Refresh with `node scripts/fetch-fixtures.mjs sr-bare-cyrillic`. location approximates what adapter/boundaries builds (Section 7.1): every administrative relation with a numeric admin_level that contains the feature's position (Overpass is_in), nearest first; countryCode from the admin_level 2 relation's ISO3166-1 tag.",
     "foundBy": "nwr[\"place\"~\"^(city|town)$\"][\"name:sr\"][\"name:sr-Latn\"][\"name:en\"](42.2,18.8,46.2,23.0);",
     "source": "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
     "queries": [

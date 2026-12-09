@@ -3,7 +3,7 @@
 A CLI and a library (TypeScript, Node.js) that fills in missing names on OpenStreetMap features, for every supported language, by transliterating from a name the feature already has. It writes them under `name:<lang>:x-translit` (`name:sr-Latn:x-translit` for Serbian), never under the plain `name:<lang>`, so they stay apart from human ones and never replace one (Section 2). The `export` command copies them into the `.osm.pbf` file, and there also under the plain key where the object has none (Section 8).
 
 - **Reads and writes** one PostgreSQL database imported with `osm2pgsql` (table `features`, Section 6). This is the user's local copy; the tool never modifies osm.org.
-- **Reads only** a separately self-hosted Nominatim (imported with the `extratags` style, Section 6), and only to resolve administrative-boundary hierarchies. It never writes to Nominatim's tables.
+- **Finds the administrative boundaries** around each feature in that same table, with PostGIS, and each feature's country also from a country grid, a table of country shapes loaded once into the database (Section 6). No geocoder runs beside it.
 - **Exports** the names, with its `export` command, into a copy of the `.osm.pbf` file that `features` was imported from, for tile builders and renderers (Section 8). The export only reads the database.
 
 **Transliteration library**: [`transliterate-any-to-any`](https://github.com/siffash/transliterate-any-to-any) (52 languages), latest version. The API used:

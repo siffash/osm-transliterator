@@ -12,6 +12,7 @@ import {
   type FeatureRow,
   GUARDED_COMMIT_SQL,
   HOLD_FEATURES_SQL,
+  LOCATOR_APPLICATION,
   type PostgresAdapter,
   WRITER_GUARD_SQLSTATE,
 } from "./postgres";
@@ -565,106 +566,123 @@ describe("adapter/postgres page query plan", () => {
   });
 });
 
-describe("adapter/postgres findCountryBoundary", () => {
+describe("adapter/postgres openLocator", () => {
   let db: TestDatabase;
-
-  const country = (
-    osmId: number,
-    tags: Record<string, string>,
-    wkt: string | null = SQUARE,
-    osmType: OsmType = "R",
-  ): Row => ({
-    osmType,
-    osmId,
-    tags: { type: "boundary", boundary: "administrative", admin_level: "2", ...tags },
-    wkt,
-  });
+  const others: pg.Client[] = [];
 
   beforeAll(async () => {
-    db = await createTestDatabase("country");
+    db = await createTestDatabase("locator");
   }, 60_000);
 
   beforeEach(async () => {
     await db.client.query("TRUNCATE features");
+    await insertRows(db.client, [
+      {
+        osmType: "R",
+        osmId: 61549,
+        tags: { boundary: "administrative", admin_level: "4", default_language: "fr" },
+        wkt: SQUARE,
+      },
+      {
+        osmType: "R",
+        osmId: 1428125,
+        tags: { boundary: "administrative", admin_level: "2", "ISO3166-1": "CA" },
+        wkt: null,
+      },
+    ]);
   });
 
-  it.each(["ca", "CA", "Ca", " ca "])(
-    "finds the relation by ISO3166-1:alpha2 for %j",
-    async code => {
-      await insertRows(db.client, [
-        country(1428125, { "ISO3166-1:alpha2": "CA", default_language: "en" }),
+  afterEach(async () => {
+    for (const client of others.splice(0)) await client.end().catch(() => undefined);
+  });
+
+  const applicationsOnline = async (): Promise<string[]> =>
+    (
+      await db.client.query<{ application_name: string }>(
+        `SELECT application_name FROM pg_stat_activity
+         WHERE datname = current_database() AND pid <> pg_backend_pid()
+         ORDER BY application_name`,
+      )
+    ).rows.map(row => row.application_name);
+
+  it("builds the index on a connection of its own, which it closes, while the run holds features", async () => {
+    const lock = await db.adapter.lockRun();
+    if (!lock.acquired) throw new Error("expected the lock");
+    try {
+      await lock.holdFeatures();
+      const locator = await db.adapter.openLocator();
+      expect(await applicationsOnline()).toContain(LOCATOR_APPLICATION);
+      expect(locator.invalid).toEqual([]);
+      expect(await locator.locate([{ lat: 45.45, lon: -73.55 }])).toEqual([
+        {
+          location: { chain: [{ id: "R61549", defaultLanguage: "fr" }] },
+          withoutCountry: true,
+        },
       ]);
-      expect(await db.adapter.findCountryBoundary(code)).toStrictEqual({
-        id: "R1428125",
-        defaultLanguage: "en",
-      });
-    },
-  );
-
-  it("finds the relation by ISO3166-1 alone", async () => {
-    await insertRows(db.client, [country(1428125, { "ISO3166-1": "CA", default_language: "en" })]);
-    expect(await db.adapter.findCountryBoundary("ca")).toStrictEqual({
-      id: "R1428125",
-      defaultLanguage: "en",
-    });
+      await locator.close();
+      expect(await applicationsOnline()).not.toContain(LOCATOR_APPLICATION);
+    } finally {
+      await lock.release();
+    }
   });
 
-  it("finds the relation with a NULL geom", async () => {
-    await insertRows(db.client, [
-      country(1428125, { "ISO3166-1:alpha2": "CA", default_language: "en" }, null),
-    ]);
-    expect(await db.adapter.findCountryBoundary("ca")).toStrictEqual({
-      id: "R1428125",
-      defaultLanguage: "en",
-    });
-  });
-
-  it("leaves defaultLanguage out when the tag is missing", async () => {
-    await insertRows(db.client, [country(1428125, { "ISO3166-1:alpha2": "CA" })]);
-    expect(await db.adapter.findCountryBoundary("ca")).toStrictEqual({ id: "R1428125" });
-  });
-
-  it("returns a blank default_language exactly as stored", async () => {
-    await insertRows(db.client, [
-      country(1428125, { "ISO3166-1:alpha2": "CA", default_language: "  " }),
-    ]);
-    expect(await db.adapter.findCountryBoundary("ca")).toStrictEqual({
-      id: "R1428125",
-      defaultLanguage: "  ",
-    });
-  });
-
-  it.each([
-    ["higher ID first", [9000, 1428125]],
-    ["lower ID first", [1428125, 9000]],
-  ])("returns the lower ID of two matches (%s)", async (_label, ids) => {
-    await insertRows(
-      db.client,
-      ids.map(id => country(id, { "ISO3166-1:alpha2": "CA", default_language: `l${id}` })),
+  it("finds the country boundary through country_osm_grid", async () => {
+    await db.client.query(
+      `CREATE TABLE country_osm_grid (country_code varchar(2), area double precision, geometry geometry);
+       INSERT INTO country_osm_grid VALUES ('ca', 1, ST_GeomFromText('${SQUARE}', 4326))`,
     );
-    expect(await db.adapter.findCountryBoundary("ca")).toStrictEqual({
-      id: "R9000",
-      defaultLanguage: "l9000",
-    });
+    try {
+      const locator = await db.adapter.openLocator();
+      try {
+        expect(await locator.locate([{ lat: 45.45, lon: -73.55 }])).toEqual([
+          {
+            location: {
+              chain: [{ id: "R61549", defaultLanguage: "fr" }, { id: "R1428125" }],
+              countryCode: "ca",
+            },
+            withoutCountry: false,
+          },
+        ]);
+      } finally {
+        await locator.close();
+      }
+    } finally {
+      await db.client.query("DROP TABLE country_osm_grid");
+    }
   });
 
-  it.each<[string, Row]>([
-    ["another country's relation", country(1428125, { "ISO3166-1:alpha2": "FR" })],
-    ["a matching way", country(1428125, { "ISO3166-1:alpha2": "CA" }, SQUARE, "W")],
-    ["a matching node", country(1428125, { "ISO3166-1:alpha2": "CA" }, POINT, "N")],
-    ["admin_level=4", country(1428125, { "ISO3166-1:alpha2": "CA", admin_level: "4" })],
-    ["boundary=disputed", country(1428125, { "ISO3166-1:alpha2": "CA", boundary: "disputed" })],
-  ])("returns nothing for %s", async (_label, row) => {
-    await insertRows(db.client, [row]);
-    expect(await db.adapter.findCountryBoundary("ca")).toBeUndefined();
+  it("puts what failed in front of a build error, and leaves no connection open", async () => {
+    await db.client.query("ALTER TABLE features RENAME COLUMN tags TO other_tags");
+    try {
+      const error = await db.adapter.openLocator().then(
+        () => undefined,
+        (rejected: unknown) => rejected as Error,
+      );
+      expect(error?.message).toMatch(/^Building the boundary index: column "tags" does not exist/);
+      expect(await applicationsOnline()).not.toContain(LOCATOR_APPLICATION);
+    } finally {
+      await db.client.query("ALTER TABLE features RENAME COLUMN other_tags TO tags");
+    }
   });
 
-  it("returns nothing for a code no row has", async () => {
-    await insertRows(db.client, [
-      country(1428125, { "ISO3166-1:alpha2": "CA", default_language: "en" }),
-    ]);
-    expect(await db.adapter.findCountryBoundary("fr")).toBeUndefined();
-    expect(await db.adapter.findCountryBoundary("")).toBeUndefined();
+  it("names the sessions in its way when features stays locked past the lock timeout", async () => {
+    const adapter = createPostgresAdapter({ dbUrl: db.url, featuresLockTimeoutMs: 200 });
+    adapters.push(adapter);
+    const blocker = new pg.Client({ connectionString: db.url, application_name: "blocker" });
+    await blocker.connect();
+    others.push(blocker);
+    await blocker.query("BEGIN; LOCK TABLE features IN ACCESS EXCLUSIVE MODE");
+    const error = await adapter.openLocator().then(
+      () => undefined,
+      (rejected: unknown) => rejected as Error & { cause?: { code?: string } },
+    );
+    await blocker.query("ROLLBACK");
+    expect(error?.message).toMatch(
+      /^Could not read features within 200 ms to find the boundaries; it is locked by:\n {2}pid \d+ \(user \S+, application blocker, AccessExclusiveLock\): /,
+    );
+    expect(error?.message).toMatch(/\nRerun the same command later; it resumes\.$/);
+    expect(error?.cause?.code).toBe("55P03");
+    expect(await applicationsOnline()).not.toContain(LOCATOR_APPLICATION);
   });
 });
 
@@ -724,68 +742,36 @@ describe("adapter/postgres readImportInfo", () => {
     });
   });
 
+  it("reads the OID of country_osm_grid, which a reload changes", async () => {
+    const create = `CREATE TABLE country_osm_grid (country_code varchar(2), area double precision, geometry geometry)`;
+    const gridOid = async (): Promise<number> =>
+      Number(
+        (await db.client.query<{ oid: string }>(`SELECT 'country_osm_grid'::regclass::oid AS oid`))
+          .rows[0].oid,
+      );
+    await db.client.query(create);
+    try {
+      const before = await db.adapter.readImportInfo();
+      expect(before).toStrictEqual({
+        featuresTable: await featuresOid(),
+        countryGrid: await gridOid(),
+        hasOsm2pgsqlProperties: true,
+        dataDate: "2026-12-04T21:19:52Z",
+      });
+      await db.client.query("DROP TABLE country_osm_grid");
+      await db.client.query(create);
+      expect((await db.adapter.readImportInfo()).countryGrid).not.toBe(before.countryGrid);
+    } finally {
+      await db.client.query("DROP TABLE country_osm_grid");
+    }
+  });
+
   it("leaves featuresTable out when there is no features table", async () => {
     await db.client.query("DROP TABLE features");
     expect(await db.adapter.readImportInfo()).toStrictEqual({
       hasOsm2pgsqlProperties: true,
       dataDate: "2026-12-04T21:19:52Z",
     });
-  });
-});
-
-describe("adapter/postgres findDefaultLanguageBoundary", () => {
-  let db: TestDatabase;
-
-  const boundary = (
-    osmId: number,
-    tags: Record<string, string>,
-    wkt: string | null = SQUARE,
-    osmType: OsmType = "R",
-  ): Row => ({
-    osmType,
-    osmId,
-    tags: { type: "boundary", boundary: "administrative", admin_level: "4", name: "Q", ...tags },
-    wkt,
-  });
-
-  beforeAll(async () => {
-    db = await createTestDatabase("default_language_boundary");
-  }, 60_000);
-
-  beforeEach(async () => {
-    await db.client.query("TRUNCATE features");
-  });
-
-  it("returns the named administrative relation with the lowest ID that has a geometry", async () => {
-    await insertRows(db.client, [
-      boundary(9000, { default_language: "de" }),
-      boundary(61549, { default_language: "fr" }),
-      boundary(5, { default_language: "en" }, null),
-    ]);
-    expect(await db.adapter.findDefaultLanguageBoundary()).toStrictEqual({
-      id: "R9000",
-      defaultLanguage: "de",
-    });
-  });
-
-  it.each<[string, Row]>([
-    ["a relation without default_language", boundary(1, {})],
-    ["a blank default_language", boundary(1, { default_language: " " })],
-    [
-      "an unnamed relation",
-      {
-        osmType: "R",
-        osmId: 1,
-        tags: { boundary: "administrative", admin_level: "4", default_language: "fr" },
-        wkt: SQUARE,
-      },
-    ],
-    ["a way", boundary(1, { default_language: "fr" }, SQUARE, "W")],
-    ["boundary=disputed", boundary(1, { default_language: "fr", boundary: "disputed" })],
-    ["a NULL geom", boundary(1, { default_language: "fr" }, null)],
-  ])("finds nothing in %s", async (_label, row) => {
-    await insertRows(db.client, [row]);
-    expect(await db.adapter.findDefaultLanguageBoundary()).toBeUndefined();
   });
 });
 
@@ -1292,7 +1278,6 @@ describe("adapter/postgres holding features during a run", () => {
         return rows;
       })();
       expect(await Promise.race([read, timeout])).toEqual(["N1"]);
-      expect(await Promise.race([db.adapter.findCountryBoundary("xx"), timeout])).toBeUndefined();
       const error = await rejectionOf(db.adapter.write(batch("Lakeview")));
       expect(error.message).toContain(
         `\n  pid ${otherPid} (user ${process.env.USER}, AccessExclusiveLock, waiting): TRUNCATE features\n`,
@@ -1318,7 +1303,8 @@ describe("adapter/postgres holding features during a run", () => {
     await lock.release();
     await otherWrite;
     expect((await rejectionOf(db.adapter.write(batch("Third")))).message).toMatch(notHeld);
-    expect((await rejectionOf(db.adapter.findCountryBoundary("xx"))).message).toMatch(notHeld);
+    const read = db.adapter.readFeatures({ includePoi: false });
+    expect((await rejectionOf(read.next())).message).toMatch(notHeld);
     expect((await tagsOfN1())["name:de:x-translit"]).toBeUndefined();
   });
 

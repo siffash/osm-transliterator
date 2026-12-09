@@ -10,7 +10,7 @@ import {
   type WriteBatch,
 } from "../core/transliteration-engine";
 import type { FeatureRow, PostgresAdapter } from "./postgres";
-import { NOMINATIM_SETUP_DATA_DATE, SETUP_DATA_DATE } from "../../test/throwaway-db";
+import { SETUP_DATA_DATE } from "../../test/throwaway-db";
 import { run, type RunDeps } from "../main";
 import {
   createTransliterationPool,
@@ -283,7 +283,12 @@ describe("the pool behind the engine", () => {
           hasOsm2pgsqlProperties: true,
           dataDate: SETUP_DATA_DATE,
         }),
-        findDefaultLanguageBoundary: async () => undefined,
+        openLocator: async () => ({
+          invalid: [],
+          locate: async points =>
+            points.map(() => ({ location: { chain: [] }, withoutCountry: false })),
+          close: async () => undefined,
+        }),
         lockRun: async () => ({
           acquired: true,
           holdFeatures: async () => undefined,
@@ -299,11 +304,6 @@ describe("the pool behind the engine", () => {
           concurrency: 2,
         },
         {
-          nominatim: {
-            locate: async () => ({ location: { chain: [] }, ignoredEntries: [] }),
-            readDataDate: async () => NOMINATIM_SETUP_DATA_DATE,
-            findDefaultLanguages: async () => new Map(),
-          },
           postgres,
           installedPackages: [],
           getTransliterate: () => transliterate,

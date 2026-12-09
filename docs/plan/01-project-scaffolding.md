@@ -17,14 +17,14 @@ Spec: [6 Architecture](../spec/06-architecture.md), [7 Modules](../spec/07-modul
   - `"exports"` pointing at `dist/index.mjs`, with types `dist/index.d.mts`;
   - `"files": ["dist", "import"]`, so the package ships `dist/` (even if it is git-ignored) and `import/features.lua` (Task 9). Task 18 checks it.
 - [ ] `vitest.config.ts` (defaults otherwise), with one convention from the start:
-  - Tests that need a real service (PostgreSQL, `osm2pgsql`, Nominatim), or the built files in `dist/` (Task 15's two "(process)" tests, Task 17's pool tests), are named `*.integration.test.ts`.
+  - Tests that need a real service (PostgreSQL, `osm2pgsql`, `osmium`), or the built files in `dist/` (Task 15's two "(process)" tests, Task 17's pool tests), are named `*.integration.test.ts`.
   - They are excluded from the default `npx vitest run`, which stays fast and needs no database or build.
   - They run through their own script, which builds first, so they always run against fresh files: e.g. `"test:integration": "tsdown && vitest run <your options for selecting them>"`, or a `pretest:integration` script that runs `tsdown`.
-  - They get their PostgreSQL connection from the standard `PG*` environment variables (Task 9) and the Nominatim base URL from `NOMINATIM_URL` (Task 11).
+  - They get their PostgreSQL connection from the standard `PG*` environment variables (Task 9).
 - [ ] Folder structure (Section 7):
   - `src/index.ts` (`planFeature`, Task 8, and the library exports);
   - `src/core/{name-variants,boundary-index,country-languages,language-resolver,gap-analyzer,transliteration-engine,normalize}.ts`;
-  - `src/adapter/postgres.ts`, `src/adapter/nominatim.ts`;
+  - `src/adapter/postgres.ts`, `src/adapter/boundaries.ts`;
   - `src/main.ts` (flag parsing, `run`, `main`, `formatSummary`; Tasks 14–15; this is what tests import);
   - `src/cli.ts` (the entry file: only the `#!` line, an import of `main` and a call to it; Task 14).
     The pool files `src/adapter/transliteration-pool.ts` and `src/adapter/transliteration-worker.ts` come later, in Task 17. Put each `*.test.ts` next to its source file.

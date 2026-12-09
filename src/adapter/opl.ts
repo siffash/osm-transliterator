@@ -92,8 +92,7 @@ export const ADVICE =
 
 export const CHANGED_FEATURES_ADVICE =
   "features may have been changed since its import by something other than " +
-  "osm-transliterator, or by an earlier version of it that wrote plain name:<lang> keys; " +
-  "if so, re-import it and run osm-transliterator again.";
+  "osm-transliterator; if so, re-import it and run osm-transliterator again.";
 
 export class FileMismatchError extends Error {
   constructor(message: string, { featuresChanged = false }: { featuresChanged?: boolean } = {}) {

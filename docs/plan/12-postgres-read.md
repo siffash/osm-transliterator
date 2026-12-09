@@ -9,12 +9,11 @@ Spec: [3 Algorithm](../spec/03-algorithm.md), [4 Feature scope](../spec/04-featu
 - [ ] Each row's point (Section 7, `adapter/postgres`): exactly the spec's expression (the `ST_IsValid` guard and the antimeridian branch), written inline in the query. `geom` is stored in 4326 (Task 9), so `lat`/`lon` are `ST_Y`/`ST_X` of that point, with no `ST_Transform`.
   - Return `osmType`, `osmId`, `tags`, `lat` and `lon` per row. `osmId` is a JavaScript `number` (`pg` returns `bigint` as a string, so convert); `lat`/`lon` are numbers or null (Section 7.1).
   - `lat` and `lon` can be null (a NULL `geom`, a NULL point, or a broken shape), and that must never fail the read or drop the feature (Section 7). The NULL-`geom` and broken-shape tests below prove this.
-  - Create no SQL function, view or index for this: the tool creates nothing in the database except the checkpoint table and its primary-key index (Section 7).
+  - Create no SQL function, view or index for this: the tool creates nothing lasting in the database except the checkpoint table and its primary-key index (Section 7; the boundary index of Task 11 is temporary).
   - `ST_IsValid` prints a NOTICE for each broken shape; that is harmless.
 - [ ] Read in one fixed order (type, then ID; Section 3) and in pages. Use keyset pagination: each page is its own short query, `WHERE (osm_type, osm_id) > ($1, $2) AND <scope> ORDER BY osm_type, osm_id LIMIT <page size>`, where `($1, $2)` is the last row of the previous page, or the saved checkpoint position (resuming means starting right after it).
   - Don't use a server-side cursor (Section 7).
   - Leave `$1` untyped (node-postgres sends it that way by default) or cast it to `char(1)`, never to `text` (Section 7). The `EXPLAIN` test below catches this.
-- [ ] `findCountryBoundary(countryCode)` (Section 7, `adapter/postgres`; used by Task 11's country step): exactly the spec's query, with `$1` the code trimmed and upper-cased. It returns `{ id: 'R' + osm_id, defaultLanguage? }` (`osm_id` converted to a number first, `defaultLanguage` left out when the tag is missing) or nothing. It needs no cache of its own: Task 11 caches its outcomes per country code.
 - [ ] Create the `pg` connection pool from `--db-url` (this module owns it; Task 13's write side uses the same pool) and offer a `close()` that ends it. `main` calls it when the run ends (Task 15).
 - [ ] Connect through `connectionConfig(dbUrl)` (Section 5, `--db-url`), the pool and every session of the run alike. Unit tests: the connection string's fields come out as `pg` reads them, its password included; with no password there and `PGPASSWORD` set, no lookup is added; otherwise the lookup returns the matching line of the password file (`PGPASSFILE` pointing at a temporary file with mode 0600), and rejects with the message naming `PGPASSWORD` and `~/.pgpass` when no line matches, when there is no file, or when `PGPASSWORD` is set to an empty string (the file is then not read). `installed-packages` leaves out `pg-connection-string` and `pgpass`.
 - [ ] Tests (the integration ones run against a throwaway database set up from `test/setup.sql`, with rows inserted directly by SQL):
@@ -35,11 +34,3 @@ Spec: [3 Algorithm](../spec/03-algorithm.md), [4 Feature scope](../spec/04-featu
     - A valid polygon that crosses ±180° unsplit, `ST_GeomFromText('POLYGON((179 -16, -179 -16, -179 -18, 179 -18, 179 -16))', 4326)` → `lat` between -18 and -16, and `abs(lon)` at least 179 and at most 180. First assert that the plain `ST_PointOnSurface` of this polygon lies far away (`abs(lon)` below 179, e.g. `0 -17`).
     - The same rectangle split correctly at ±180° into a two-part multipolygon, `MULTIPOLYGON(((179 -16, 180 -16, 180 -18, 179 -18, 179 -16)), ((-180 -16, -179 -16, -179 -18, -180 -18, -180 -16)))` → the same bounds.
     - A polygon across 0° longitude (e.g. 1°W to 1°E) → the same point as the plain `ST_PointOnSurface`.
-  - [ ] `findCountryBoundary`:
-    - a relation with `boundary=administrative`, `admin_level=2`, `ISO3166-1:alpha2=CA` and `default_language=en` → `{ id: 'R<its id>', defaultLanguage: 'en' }` for `ca`, `CA` and `Ca`;
-    - the same matched through `ISO3166-1=CA` alone;
-    - found with a NULL `geom` too;
-    - without `default_language` → no `defaultLanguage` field; with a blank one → returned exactly as stored;
-    - two matching relations → the lower ID, whatever the insertion order;
-    - nothing for a code no row has. Nothing for a matching way or node, for `admin_level=4`, and for `boundary=disputed`.
-- [ ] By hand, on the Task 10 database (`psql -d <your-db-name>`): run the `findCountryBoundary` query with `$1` = `'CA'` and note the result for Task 18 (Canada's relation is `R1428125`; its `geom` may be NULL). If no row comes back, every Canadian feature will count under `country`.

@@ -1,11 +1,5 @@
 import { type Language, transliterate } from "transliterate-any-to-any";
-import {
-  type CountryBoundary,
-  createNominatimAdapter,
-  type Fetch,
-  type FindCountryBoundary,
-  NominatimUnavailableError,
-} from "./adapter/nominatim";
+import { createBoundaryLocator, type LocatorClient } from "./adapter/boundaries";
 import { type BoundaryChainItem, findChainDefaultLanguage } from "./core/boundary-index";
 import {
   analyzeGaps,
@@ -24,18 +18,16 @@ import { createTransliterationEngine } from "./core/transliteration-engine";
 
 export type {
   BoundaryChainItem,
-  CountryBoundary,
   DirectWrite,
   Feature,
-  Fetch,
-  FindCountryBoundary,
   Fill,
   Language,
+  LocatorClient,
   OsmType,
   PipelineOptions,
 };
 
-export { NominatimUnavailableError, SUPPORTED_LANGUAGES };
+export { SUPPORTED_LANGUAGES };
 
 export type FeatureLocation = { chain: BoundaryChainItem[]; countryCode?: string };
 
@@ -152,29 +144,17 @@ export const transliterateFeature = async (
   return { ...features[0], skipped, warnings };
 };
 
-export type LocatorOptions = {
-  nominatimUrl: string;
-  findCountryBoundary?: FindCountryBoundary;
-  fetch?: Fetch;
-  warn?: (line: string) => void;
-  retryDelaysMs?: readonly number[];
-};
+export type LocatorOptions = { client: LocatorClient };
 
-export type Locate = (lat: number, lon: number, signal?: AbortSignal) => Promise<FeatureLocation>;
+export type Locate = (lat: number, lon: number) => Promise<FeatureLocation>;
 
-export const createLocator = ({
-  nominatimUrl,
-  findCountryBoundary = async () => undefined,
-  fetch,
-  warn,
-  retryDelaysMs,
-}: LocatorOptions): Locate => {
-  const adapter = createNominatimAdapter({
-    nominatimUrl,
-    findCountryBoundary,
-    fetch,
-    warn,
-    retryDelaysMs,
-  });
-  return async (lat, lon, signal) => (await adapter.locate(lat, lon, signal)).location;
+export const createLocator = ({ client }: LocatorOptions): Locate => {
+  const locator = createBoundaryLocator(client);
+  return async (lat, lon) => {
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+      throw new RangeError(`lat and lon must be finite numbers, got ${lat} and ${lon}`);
+    }
+    const [found] = await locator.locate([{ lat, lon }]);
+    return found.location;
+  };
 };

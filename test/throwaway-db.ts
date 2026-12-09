@@ -6,8 +6,6 @@ const SETUP_SQL = readFileSync(fileURLToPath(new URL("./setup.sql", import.meta.
 
 export const SETUP_DATA_DATE = "2026-12-04T21:19:52Z";
 
-export const NOMINATIM_SETUP_DATA_DATE = "2026-12-04T21:19:52+00:00";
-
 export type OsmType = "N" | "W" | "R";
 
 export type SeedFeature = {
@@ -69,7 +67,7 @@ export const insertFeatures = async (client: pg.Client, features: SeedFeature[])
 
 export const resetDatabase = async (client: pg.Client) => {
   await client.query(
-    "DROP TABLE IF EXISTS features, osm2pgsql_properties, osm_transliterator_checkpoint",
+    "DROP TABLE IF EXISTS features, osm2pgsql_properties, osm_transliterator_checkpoint, country_osm_grid",
   );
   await client.query(SETUP_SQL);
 };

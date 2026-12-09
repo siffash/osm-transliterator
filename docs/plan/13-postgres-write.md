@@ -10,7 +10,7 @@ Spec: [3 Algorithm](../spec/03-algorithm.md), [3.3 Fill missing languages](../sp
   - Throw if a batch lists the same feature twice, writing nothing (Section 3.3).
   - If the database rejects the statement, rethrow its error with `Writing names to <n> features: ` put in front (Section 3, "What the error says").
   - No key logic here: the function writes exactly the keys it is given (Task 6 decides every key).
-  - Writes go to the `osm2pgsql` database from Task 10, never to the Nominatim instance.
+  - Writes go to the `osm2pgsql` database from Task 10, never to `country_osm_grid`.
 - [ ] Define `osm_transliterator_checkpoint` (Section 3) with exactly this statement. It is the table's one and only definition, deliberately not part of `test/setup.sql` (Task 9), so that tests can start from a database without it:
 
 ```sql
@@ -19,19 +19,16 @@ CREATE TABLE IF NOT EXISTS osm_transliterator_checkpoint (
     osm_type   char(1)     NOT NULL,
     osm_id     bigint      NOT NULL,
     flags      jsonb       NOT NULL,
-    inputs     jsonb,
-    counts     jsonb,
+    inputs     jsonb       NOT NULL,
+    counts     jsonb       NOT NULL,
     updated_at timestamptz NOT NULL DEFAULT now()
 );
-ALTER TABLE osm_transliterator_checkpoint
-  ADD COLUMN IF NOT EXISTS inputs jsonb,
-  ADD COLUMN IF NOT EXISTS counts jsonb;
 ```
 
 - The `id` column makes the database itself enforce "one row only".
-- Provide functions to: create the table if missing (this statement; its `ALTER TABLE` adds `inputs` and `counts` to a table made before those columns existed, and is sent only when one of them is missing); read the current row (`osmId` as a number, as in Task 12); overwrite it with a new position and the current run's flags, inputs and counts (Section 3, "Checkpointing"); delete it.
+- Provide functions to: create the table if missing (this statement); read the current row (`osmId` as a number, as in Task 12); overwrite it with a new position and the current run's flags, inputs and counts (Section 3, "Checkpointing"); delete it.
 - Overwrite with `INSERT … ON CONFLICT (id) DO UPDATE`, setting `updated_at = now()`, so the old row is replaced: never merged, never duplicated.
-- `flags` is a JSON object `{ includePoi, targetLangs }` in canonical form (a `prefixed` field, which earlier versions stored, is dropped on save). `targetLangs` is the normalized, sorted list (Task 14), or `null` when the flag wasn't given or named all 52 languages (both mean "all 52", Section 5). Compare parsed values, not text.
+- `flags` is a JSON object `{ includePoi, targetLangs }` in canonical form: any other field is dropped on save. `targetLangs` is the normalized, sorted list (Task 14), or `null` when the flag wasn't given or named all 52 languages (both mean "all 52", Section 5). Compare parsed values, not text.
 - Don't store `--batch-size` or `--concurrency` (Section 3).
 - [ ] Integration tests (a test that needs the checkpoint table calls the create function first; `test/setup.sql` doesn't make it):
   - [ ] Write a batch whose entries hold several `name:<lang>:x-translit` keys (one value with quotes, a backslash and braces), read the rows back: those keys are set correctly and nothing else on the rows changed.
@@ -43,8 +40,8 @@ ALTER TABLE osm_transliterator_checkpoint
   - [ ] A batch where one target row already has the key → that row is untouched, and the rest of the batch still succeeds.
   - [ ] A write the database rejects (e.g. a value containing a NUL character, which PostgreSQL doesn't accept in text) → an error that starts with `Writing names to <n> features: `; nothing from the batch is written.
   - [ ] Write a checkpoint row and read it back: position, flags, inputs and counts round-trip correctly (`osmId` comes back as a number).
-  - [ ] A table made by the statement without `inputs` and `counts`, holding a row: the create function adds both columns, and the row reads back with both null. A table that has `inputs` only gets `counts`.
+  - [ ] Calling the create function on an existing table does not wait for a session that holds a lock on it.
   - [ ] Overwrite an existing checkpoint row: the old position and flags are fully replaced, not merged, and the table still holds exactly one row.
   - [ ] Delete the checkpoint row: a later read finds nothing.
   - [ ] On a database without the table (run `DROP TABLE IF EXISTS osm_transliterator_checkpoint` first, in case an earlier test made it), the create function can be called twice without error, and the table then has exactly the statement's columns: names, types and nullability, as `information_schema.columns` reports them.
-  - [ ] The database itself refuses a second row: inserting a row with `id = 2` fails.
+  - [ ] The database itself refuses a second row: inserting a row with `id = 2` fails. It also refuses a row without `inputs` or without `counts`.

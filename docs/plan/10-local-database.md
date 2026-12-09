@@ -2,20 +2,20 @@
 
 Spec: [3 Algorithm](../spec/03-algorithm.md), [6 Architecture](../spec/06-architecture.md)
 
-- [ ] Download one extract, Geofabrik's `quebec-latest.osm.pbf`, and use this same file for both imports below (`osm2pgsql` and Nominatim), so that they cover exactly the same region.
+- [ ] Download one extract, Geofabrik's `quebec-latest.osm.pbf`.
 - [ ] Create the database (`createdb <your-db-name>`) and enable PostGIS in it (`CREATE EXTENSION IF NOT EXISTS postgis;`) _before_ importing. This needs the same rights as in Task 9 (a superuser, or skip the statement if `template1` already has PostGIS).
 - [ ] Import: `osm2pgsql -O flex -S import/features.lua --slim --drop -d <your-db-name> quebec-latest.osm.pbf`. This produces the single `features` table, with only its id index.
   - `--slim` keeps osm2pgsql's working data in temporary database tables instead of RAM. `--cache <MB>` sets its node cache: a bit more than the `.pbf` file's size, or about 75% of RAM if that is smaller.
   - `--drop` deletes the temporary tables when the import ends (the tool never applies change files).
 - [ ] For every later import into the same database (a fresh extract, a changed `import/features.lua`): first delete the checkpoint with `DROP TABLE IF EXISTS osm_transliterator_checkpoint;` (the tool recreates the table when it needs it; Section 3).
-- [ ] Separately, stand up a self-hosted Nominatim instance from the same `quebec-latest.osm.pbf`, built with the `extratags` import style (Section 6). Before writing any code against it, confirm that `default_language` survives: `/lookup?osm_ids=R<Quebec's relation ID>&extratags=1&format=jsonv2`. Keep the instance frozen: don't set up Nominatim's replication updates, and don't re-import it while a run of the tool is unfinished, resumes included (Section 3, "Frozen inputs").
-- [ ] Confirm that Montreal and its containing boundaries are present in both places: as rows in `features`, and in Nominatim (a `/reverse` call at Montreal's coordinates returns a result).
+- [ ] Load Nominatim's country grid into the same database (Section 6): `python3 -m pip download --no-deps nominatim-db==5.3.3`, then `unzip -p nominatim_db-5.3.3-py3-none-any.whl nominatim_db/resources/country_osm_grid.sql.gz | gunzip | psql -d <your-db-name>`. Check that `country_osm_grid` has 11,811 rows. Don't drop or reload it while a run of the tool is unfinished, resumes included (Section 3, "Frozen inputs").
+- [ ] Confirm that Montreal and its containing boundaries are present as rows in `features`, Quebec's relation with a polygon and `default_language=fr`, and Canada's relation (`R1428125`) with `ISO3166-1:alpha2=CA` (its `geom` NULL on this extract).
 - [ ] Record the exact versions in a new file, `docs/tested-with.md` (Section 6), one line per tool:
   - Node.js: `node --version`;
   - `osm2pgsql --version`;
   - PostgreSQL: `psql -d <your-db-name> -c 'select version();'`;
   - PostGIS and GEOS: `psql -d <your-db-name> -c 'select postgis_full_version();'`;
-  - Nominatim: the `software_version` field of `<nominatim-url>/status?format=json`, together with its import style (`extratags`).
+  - the country grid: the `nominatim-db` version it came from, and the data date in the file's header (`-- Simplified OSM country grid (data as of …)`).
     Update the file whenever one of them changes.
 - [ ] Schema smoke test (an integration test, since it needs `osm2pgsql`):
   - Save a tiny `.osm` file as `test/fixtures/tiny.osm`: a few tagged objects (a node, a way, a small relation).

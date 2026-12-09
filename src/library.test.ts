@@ -1,14 +1,13 @@
+import type pg from "pg";
 import * as library from "transliterate-any-to-any";
 import { beforeEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import {
   createLocator,
-  type CountryBoundary,
   type Feature,
   type FeatureLocation,
-  type Fetch,
   type Fill,
   type Language,
-  NominatimUnavailableError,
+  type LocatorClient,
   planFeature,
   SUPPORTED_LANGUAGES,
   transliterateFeature,
@@ -281,139 +280,17 @@ describe("transliterateFeatures", () => {
 });
 
 describe("createLocator", () => {
-  const BASE_URL = "http://nominatim.test/";
-  const reply = (body: unknown) => ({ status: 200, text: async () => JSON.stringify(body) });
-
-  const fakeNominatim = (countryCode = "ca") => {
-    const urls: string[] = [];
-    const fetch: Fetch = async url => {
-      urls.push(url);
-      const { pathname, searchParams } = new URL(url);
-      if (pathname === "/reverse") {
-        return searchParams.get("lat") === "0"
-          ? reply({ error: "Unable to geocode" })
-          : reply({ place_id: 7, category: "place", type: "town" });
-      }
-      if (pathname === "/details") {
-        return reply({
-          place_id: 7,
-          country_code: countryCode,
-          address: [
-            { class: "place", type: "town", isaddress: true },
-            {
-              class: "boundary",
-              type: "administrative",
-              admin_level: 4,
-              osm_type: "R",
-              osm_id: 61549,
-              isaddress: true,
-            },
-            {
-              class: "boundary",
-              type: "administrative",
-              admin_level: 6,
-              osm_type: "R",
-              osm_id: 8000,
-              isaddress: true,
-            },
-            { class: "place", type: "country", admin_level: 2, isaddress: true },
-          ],
-        });
-      }
-      if (pathname === "/lookup") {
-        return reply(
-          (searchParams.get("osm_ids") ?? "").split(",").map(id => ({
-            osm_type: "relation",
-            osm_id: Number(id.slice(1)),
-            extratags: id === "R61549" ? { default_language: "fr" } : {},
-          })),
-        );
-      }
-      return { status: 404, text: async () => "not found" };
-    };
-    return { fetch, urls };
-  };
-
-  it("builds the chain nearest first, with each boundary's default_language, and the country code", async () => {
-    const { fetch, urls } = fakeNominatim();
-    const locate = createLocator({ nominatimUrl: BASE_URL, fetch });
-    expect(await locate(45.78, -74.0)).toEqual({
-      chain: [{ id: "R8000" }, { id: "R61549", defaultLanguage: "fr" }],
-      countryCode: "ca",
-    });
-    expect(urls.map(url => new URL(url).pathname)).toEqual(["/reverse", "/details", "/lookup"]);
+  it("takes one pg connection as its client", () => {
+    expectTypeOf<pg.Client>().toExtend<LocatorClient>();
   });
 
-  it("puts the country boundary last when findCountryBoundary finds it", async () => {
-    const { fetch } = fakeNominatim();
-    const found: CountryBoundary = { id: "R1428125", defaultLanguage: "en" };
-    const findCountryBoundary = vi.fn(async () => found);
-    const locate = createLocator({ nominatimUrl: BASE_URL, fetch, findCountryBoundary });
-    const location = await locate(45.78, -74.0);
-    await locate(45.79, -74.0);
-    expect(location.chain.map(item => item.id)).toEqual(["R8000", "R61549", "R1428125"]);
-    expect(location.chain[2]).toEqual(found);
-    expect(findCountryBoundary).toHaveBeenCalledTimes(1);
-    expect(findCountryBoundary).toHaveBeenCalledWith("ca");
-  });
-
-  it("gives an empty chain where Nominatim has no data, and plans from the feature's own tags", async () => {
-    const locate = createLocator({ nominatimUrl: BASE_URL, fetch: fakeNominatim().fetch });
-    const location = await locate(0, 0);
-    expect(location).toEqual({ chain: [] });
-    expect(planFeature(SAINT_JEROME, location).noPrimarySource).toBe(false);
-  });
-
-  it("feeds transliterateFeature directly", async () => {
-    const locate = createLocator({ nominatimUrl: BASE_URL, fetch: fakeNominatim().fetch });
-    const result = await transliterateFeature(SAINT_JEROME, await locate(45.78, -74.0), {
-      targetLangs: ["fr"],
-    });
-    expect(result.added).toEqual({ "name:fr:x-translit": "Saint-Jérôme" });
-  });
-
-  it("stops at once when its signal is aborted", async () => {
-    const locate = createLocator({ nominatimUrl: BASE_URL, fetch: fakeNominatim().fetch });
-    const controller = new AbortController();
-    controller.abort(new Error("stopped"));
-    await expect(locate(45.78, -74.0, controller.signal)).rejects.toThrow("stopped");
-  });
-
-  it("fails at once with retryDelaysMs: [], without retrying", async () => {
-    const warnings: string[] = [];
-    let calls = 0;
-    const fetch: Fetch = async () => {
-      calls++;
-      return { status: 503, text: async () => "busy" };
-    };
-    const locate = createLocator({
-      nominatimUrl: BASE_URL,
-      fetch,
-      warn: line => warnings.push(line),
-      retryDelaysMs: [],
-    });
-    await expect(locate(45.78, -74.0)).rejects.toBeInstanceOf(NominatimUnavailableError);
-    expect(calls).toBe(1);
-    expect(warnings).toEqual([]);
-  });
-
-  it("rejects with NominatimUnavailableError once its retries are used up", async () => {
-    vi.useFakeTimers();
-    try {
-      const warnings: string[] = [];
-      const fetch: Fetch = async () => ({ status: 503, text: async () => "busy" });
-      const locate = createLocator({
-        nominatimUrl: BASE_URL,
-        fetch,
-        warn: line => warnings.push(line),
-      });
-      const located = locate(45.78, -74.0);
-      const settled = expect(located).rejects.toBeInstanceOf(NominatimUnavailableError);
-      await vi.runAllTimersAsync();
-      await settled;
-      expect(warnings).toHaveLength(10);
-    } finally {
-      vi.useRealTimers();
-    }
+  it.each([
+    [Number.NaN, 0],
+    [0, Number.POSITIVE_INFINITY],
+  ])("rejects the coordinates %s, %s before asking the database anything", async (lat, lon) => {
+    const query = vi.fn(async () => ({ rows: [] }));
+    const locate = createLocator({ client: { query } });
+    await expect(locate(lat, lon)).rejects.toBeInstanceOf(RangeError);
+    expect(query).not.toHaveBeenCalled();
   });
 });

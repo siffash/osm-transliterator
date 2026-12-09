@@ -405,13 +405,13 @@ describe("adapter/postgres checkpoint", () => {
         column_name: "inputs",
         data_type: "jsonb",
         character_maximum_length: null,
-        is_nullable: "YES",
+        is_nullable: "NO",
       },
       {
         column_name: "counts",
         data_type: "jsonb",
         character_maximum_length: null,
-        is_nullable: "YES",
+        is_nullable: "NO",
       },
       {
         column_name: "updated_at",
@@ -427,44 +427,7 @@ describe("adapter/postgres checkpoint", () => {
     expect(await db.adapter.readCheckpoint()).toBeUndefined();
   });
 
-  it("adds the inputs and counts columns to a table made by an earlier version, which read as null", async () => {
-    await db.client.query(
-      `CREATE TABLE osm_transliterator_checkpoint (
-         id         smallint    PRIMARY KEY DEFAULT 1 CHECK (id = 1),
-         osm_type   char(1)     NOT NULL,
-         osm_id     bigint      NOT NULL,
-         flags      jsonb       NOT NULL,
-         updated_at timestamptz NOT NULL DEFAULT now()
-       );
-       INSERT INTO osm_transliterator_checkpoint (osm_type, osm_id, flags)
-       VALUES ('N', 3, '{"includePoi": true, "targetLangs": ["de", "fr"]}')`,
-    );
-    await db.adapter.createCheckpointTable();
-    expect(await db.adapter.readCheckpoint()).toStrictEqual({
-      position: { osmType: "N", osmId: 3 },
-      flags,
-      inputs: null,
-      counts: null,
-    });
-  });
-
-  it("adds the counts column to a table that has only the inputs column", async () => {
-    await db.client.query(
-      `CREATE TABLE osm_transliterator_checkpoint (
-         id         smallint    PRIMARY KEY DEFAULT 1 CHECK (id = 1),
-         osm_type   char(1)     NOT NULL,
-         osm_id     bigint      NOT NULL,
-         flags      jsonb       NOT NULL,
-         inputs     jsonb,
-         updated_at timestamptz NOT NULL DEFAULT now()
-       )`,
-    );
-    await db.adapter.createCheckpointTable();
-    await db.adapter.saveCheckpoint({ osmType: "N", osmId: 3 }, flags, inputs, counts);
-    expect((await db.adapter.readCheckpoint())?.counts).toStrictEqual(counts);
-  });
-
-  it("leaves a table that already has the inputs and counts columns alone: no ALTER, so no owner's rights or lock needed", async () => {
+  it("leaves an existing table alone, without waiting for a session that reads it", async () => {
     await db.adapter.createCheckpointTable();
     const reader = new pg.Client({ database: db.name });
     await reader.connect();
@@ -511,7 +474,7 @@ describe("adapter/postgres checkpoint", () => {
 
   it("stores the flags in canonical form, without any other field", async () => {
     await db.adapter.createCheckpointTable();
-    const extra = { ...flags, prefixed: true, batchSize: 500, concurrency: 8 };
+    const extra = { ...flags, batchSize: 500, concurrency: 8 };
     await db.adapter.saveCheckpoint({ osmType: "N", osmId: 1 }, extra, inputs, counts);
     const { rows } = await db.client.query(`SELECT flags FROM osm_transliterator_checkpoint`);
     expect(rows[0].flags).toStrictEqual(flags);
@@ -550,13 +513,26 @@ describe("adapter/postgres checkpoint", () => {
     expect(await rowCount()).toBe(0);
   });
 
+  it("refuses a row without inputs or counts", async () => {
+    await db.adapter.createCheckpointTable();
+    for (const onlyOne of ["inputs", "counts"]) {
+      await expect(
+        db.client.query(
+          `INSERT INTO osm_transliterator_checkpoint (osm_type, osm_id, flags, ${onlyOne})
+           VALUES ('N', 1, '{}', '{}')`,
+        ),
+      ).rejects.toMatchObject({ code: "23502" });
+    }
+    expect(await rowCount()).toBe(0);
+  });
+
   it("is refused a second row by the database itself", async () => {
     await db.adapter.createCheckpointTable();
     await db.adapter.saveCheckpoint({ osmType: "R", osmId: 5 }, flags, inputs, counts);
     await expect(
       db.client.query(
-        `INSERT INTO osm_transliterator_checkpoint (id, osm_type, osm_id, flags)
-         VALUES (2, 'N', 1, '{}')`,
+        `INSERT INTO osm_transliterator_checkpoint (id, osm_type, osm_id, flags, inputs, counts)
+         VALUES (2, 'N', 1, '{}', '{}', '{}')`,
       ),
     ).rejects.toMatchObject({ code: "23514" });
     expect(await rowCount()).toBe(1);

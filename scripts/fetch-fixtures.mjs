@@ -173,7 +173,7 @@ for (const [index, name] of names.entries()) {
         detail: [
           spec.deriveDetail,
           `Tags copied from ${type}/${id} on openstreetmap.org via Overpass; they drift as OSM is edited. Refresh with \`node scripts/fetch-fixtures.mjs ${name}\`.`,
-          "location approximates what adapter/nominatim builds (Section 7.1): every administrative relation with a numeric admin_level that contains the feature's position (Overpass is_in), nearest first; countryCode from the admin_level 2 relation's ISO3166-1 tag.",
+          "location approximates what adapter/boundaries builds (Section 7.1): every administrative relation with a numeric admin_level that contains the feature's position (Overpass is_in), nearest first; countryCode from the admin_level 2 relation's ISO3166-1 tag.",
         ]
           .filter(Boolean)
           .join(" "),

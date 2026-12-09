@@ -1,6 +1,5 @@
 import os from "node:os";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { NominatimUnavailableError } from "./adapter/nominatim";
 import { TransliteratorUnavailableError } from "./core/transliteration-engine";
 import { SUPPORTED_LANGUAGES } from "./core/language-resolver";
 import {
@@ -26,16 +25,10 @@ import {
   UsageError,
 } from "./main";
 
-const REQUIRED = [
-  "--db-url",
-  "postgres://localhost/osm",
-  "--nominatim-url",
-  "http://localhost:8080",
-];
+const REQUIRED = ["--db-url", "postgres://localhost/osm"];
 
 const ALL_FLAGS = [
   "--db-url",
-  "--nominatim-url",
   "--include-poi",
   "--target-langs",
   "--batch-size",
@@ -151,13 +144,13 @@ describe("--target-langs", () => {
 });
 
 describe("--batch-size and --concurrency", () => {
-  it("default to 500 and 2, whatever the number of cores", () => {
+  it("default to 500 and 4, whatever the number of cores", () => {
     vi.spyOn(os, "availableParallelism").mockReturnValue(64);
     const options = optionsOf();
     expect(DEFAULT_BATCH_SIZE).toBe(500);
-    expect(DEFAULT_CONCURRENCY).toBe(2);
+    expect(DEFAULT_CONCURRENCY).toBe(4);
     expect(options.batchSize).toBe(500);
-    expect(options.concurrency).toBe(2);
+    expect(options.concurrency).toBe(4);
     expect(optionsOf("--concurrency", "8").concurrency).toBe(8);
   });
 
@@ -191,7 +184,6 @@ describe("other flags", () => {
       ),
     ).toEqual({
       dbUrl: "postgres://localhost/osm",
-      nominatimUrl: "http://localhost:8080",
       includePoi: true,
       targetLangs: ["sr"],
       batchSize: 20,
@@ -201,12 +193,6 @@ describe("other flags", () => {
 
   it("defaults --include-poi to off", () => {
     expect(optionsOf().includePoi).toBe(false);
-  });
-
-  it("no longer knows --prefixed: marker keys are always written", () => {
-    expect(parseError([...REQUIRED, "--prefixed"])).toMatch(/--prefixed/);
-    expect(USAGE).not.toContain("--prefixed");
-    expect(USAGE).toContain("name:<lang>:x-translit");
   });
 });
 
@@ -230,34 +216,8 @@ describe("startup errors", () => {
       [...REQUIRED, "--target-langs", "fr,,de"],
       "has an empty item",
     ],
-    ["no --db-url", ["--nominatim-url", "http://localhost:8080"], "--db-url"],
-    ["no --nominatim-url", ["--db-url", "postgres://localhost/osm"], "--nominatim-url"],
-    [
-      "a --nominatim-url without a scheme",
-      ["--db-url", "postgres://localhost/osm", "--nominatim-url", "localhost:8080"],
-      '--nominatim-url must be an http:// or https:// URL, e.g. http://localhost:8080, got "localhost:8080"',
-    ],
-    [
-      "a --nominatim-url that is not a URL",
-      ["--db-url", "postgres://localhost/osm", "--nominatim-url", "y"],
-      "--nominatim-url must be an http:// or https:// URL",
-    ],
-    [
-      "a --nominatim-url with another scheme",
-      ["--db-url", "postgres://localhost/osm", "--nominatim-url", "ftp://localhost"],
-      "--nominatim-url must be an http:// or https:// URL",
-    ],
-    [
-      "a bad --batch-size before a bad --nominatim-url",
-      ["--db-url", "x", "--nominatim-url", "y", "--batch-size", "0"],
-      "--batch-size must be a whole number",
-    ],
-    [
-      "a bad --target-langs before a bad --nominatim-url",
-      ["--db-url", "x", "--nominatim-url", "y", "--target-langs", "fr,,de"],
-      "has an empty item",
-    ],
-    ["a blank --db-url", ["--db-url=", "--nominatim-url", "http://localhost:8080"], "--db-url"],
+    ["no --db-url", ["--include-poi"], "--db-url"],
+    ["a blank --db-url", ["--db-url="], "--db-url"],
     [
       "a repeated --target-langs",
       [...REQUIRED, "--target-langs", "fr", "--target-langs", "de"],
@@ -268,16 +228,7 @@ describe("startup errors", () => {
       [...REQUIRED, "--target-langs=fr", "--target-langs", "fr"],
       "--target-langs is given more than once",
     ],
-    [
-      "a repeated --db-url",
-      ["--db-url", "a", "--db-url=b", "--nominatim-url", "c"],
-      "--db-url is given more than once",
-    ],
-    [
-      "a repeated --nominatim-url",
-      [...REQUIRED, "--nominatim-url", "http://localhost:8081"],
-      "--nominatim-url is given more than once",
-    ],
+    ["a repeated --db-url", ["--db-url", "a", "--db-url=b"], "--db-url is given more than once"],
     [
       "a repeated --batch-size",
       [...REQUIRED, "--batch-size", "10", "--batch-size=20"],
@@ -315,23 +266,8 @@ describe("startup errors", () => {
   });
 });
 
-describe("--nominatim-url", () => {
-  it.each(["http://localhost:8080", "https://example.org/nominatim/", "HTTP://127.0.0.1:8080"])(
-    "accepts %s as it is given",
-    url => {
-      const parsed = parseFlags(["--db-url", "postgres://localhost/osm", "--nominatim-url", url]);
-      expect(parsed.help ? undefined : parsed.options.nominatimUrl).toBe(url);
-    },
-  );
-
-  it("is trimmed, so the run uses the value that was checked", () => {
-    const parsed = parseFlags(["--db-url", "x", "--nominatim-url", "  http://localhost:8080 "]);
-    expect(parsed).toMatchObject({ options: { nominatimUrl: "http://localhost:8080" } });
-  });
-});
-
 describe("--help", () => {
-  it("prints the usage of all eight flags to stdout and exits 0", async () => {
+  it("prints the usage of all seven flags to stdout and exits 0", async () => {
     expect(await runMain(["--help"])).toEqual({ stdout: USAGE, stderr: "", exitCodes: [0] });
     for (const flag of ALL_FLAGS) expect(USAGE).toContain(flag);
   });
@@ -357,8 +293,6 @@ describe("a valid command line", () => {
     const result = await runMain([
       "--db-url",
       "postgresql://127.0.0.1:1/osm",
-      "--nominatim-url",
-      "http://127.0.0.1:1",
       "--target-langs",
       "fr,de",
     ]);
@@ -376,7 +310,7 @@ describe("exitCodeFor", () => {
   const wrapped = (cause: unknown) =>
     new Error("N1: outer", { cause: new Error("middle", { cause }) });
 
-  it("has 0 for a clean finish, 1 for a failure, 2 for usage, 3 for an unreachable service", () => {
+  it("has 0 for a clean finish, 1 for a failure, 2 for usage, 3 for an unreachable database", () => {
     expect(EXIT_CODES).toEqual({ ok: 0, failed: 1, usage: 2, unavailable: 3 });
   });
 
@@ -388,11 +322,6 @@ describe("exitCodeFor", () => {
   });
 
   it.each<[string, unknown]>([
-    ["a NominatimUnavailableError", new NominatimUnavailableError("gave up")],
-    [
-      "a NominatimUnavailableError under a feature error",
-      wrapped(new NominatimUnavailableError("x")),
-    ],
     ["ECONNREFUSED", withCode("connect ECONNREFUSED 127.0.0.1:5432", "ECONNREFUSED")],
     [
       "ECONNREFUSED inside an AggregateError",
@@ -401,7 +330,7 @@ describe("exitCodeFor", () => {
     ["ECONNRESET under a failed write", wrapped(withCode("read ECONNRESET", "ECONNRESET"))],
     ["ETIMEDOUT", withCode("connect ETIMEDOUT", "ETIMEDOUT")],
     ["EAI_AGAIN", withCode("getaddrinfo EAI_AGAIN db", "EAI_AGAIN")],
-    ["ENOTFOUND", withCode("getaddrinfo ENOTFOUND nominatim", "ENOTFOUND")],
+    ["ENOTFOUND", withCode("getaddrinfo ENOTFOUND db", "ENOTFOUND")],
     [
       "a refused Unix socket (ENOENT on connect)",
       Object.assign(withCode("connect ENOENT /tmp/.s.PGSQL.5432", "ENOENT"), {
@@ -425,7 +354,7 @@ describe("exitCodeFor", () => {
 
   it.each<[string, unknown]>([
     ["a plain error", new Error("boom")],
-    ["a Nominatim HTTP 400", wrapped(new Error("Nominatim GET x: HTTP 400: bad"))],
+    ["a failed boundary lookup", wrapped(new Error("Building the boundary index: syntax error"))],
     ["a failed worker", new TransliteratorUnavailableError("A transliteration worker failed")],
     [
       "ENOENT outside a connection",
@@ -500,26 +429,11 @@ describe("formatSummary", () => {
     expect(formatSummary(summaryOf())).not.toContain("per language pair");
   });
 
-  it("prints the left-out boundaries, levels in order then unknown, and then the features without a country boundary", () => {
-    const text = formatSummary(
-      summaryOf({ ignoredEntries: { country: 3, unknown: 1, "10": 4, "6": 2 } }),
-    );
-    expect(text.split("\n").slice(-3)).toEqual([
-      "Boundaries left out of the default_language lookup, as Nominatim gave them no OSM ID " +
-        "or no numeric admin_level, per admin_level: 6: 2, 10: 4, unknown: 1",
-      "Features without a country boundary: 3",
-      "",
-    ]);
-  });
-
-  it("prints each of those two lines only when it has something to count", () => {
-    const levelsOnly = formatSummary(summaryOf({ ignoredEntries: { "6": 2 } }));
-    expect(levelsOnly).toContain("per admin_level: 6: 2\n");
-    expect(levelsOnly).not.toContain("country boundary");
-    const countryOnly = formatSummary(summaryOf({ ignoredEntries: { country: 2 } }));
-    expect(countryOnly).toMatch(/\nFeatures without a country boundary: 2\n$/);
-    expect(countryOnly).not.toContain("admin_level");
-    expect(formatSummary(summaryOf())).not.toMatch(/admin_level|country boundary/);
+  it("ends with the features without a country boundary, only when there are any", () => {
+    const text = formatSummary(summaryOf({ ignoredEntries: { country: 3 } }));
+    expect(text).toMatch(/\nFeatures without a country boundary: 3\n$/);
+    expect(text).not.toMatch(/admin_level/);
+    expect(formatSummary(summaryOf())).not.toContain("country boundary");
   });
 
   it("puts the resume note at the top of a resumed run only", () => {
@@ -635,6 +549,18 @@ describe("formatProgress's hint", () => {
     );
     expect(formatProgress({ ...state, heldUpShare: 0.094, concurrency: 2 })).toBe(line);
     expect(formatProgress({ ...state, heldUpShare: 0, concurrency: 2 })).toBe(line);
+  });
+
+  it("suggests no more workers than there are cores", () => {
+    expect(formatProgress({ ...state, heldUpShare: 0.65, concurrency: 7, cores: 8 })).toBe(
+      `${line} (transliteration held it up 65% of the time: try --concurrency 8)`,
+    );
+    expect(formatProgress({ ...state, heldUpShare: 0.65, concurrency: 8, cores: 8 })).toBe(
+      `${line} (transliteration held it up 65% of the time; this machine has no core free for another worker)`,
+    );
+    expect(formatProgress({ ...state, heldUpShare: 0.65, concurrency: 12, cores: 8 })).toBe(
+      `${line} (transliteration held it up 65% of the time; this machine has no core free for another worker)`,
+    );
   });
 
   it("gives no hint without a concurrency", () => {
@@ -763,15 +689,12 @@ describe("main with the real process", () => {
 
   it("listens for SIGINT and SIGTERM only while the run is going", async () => {
     const before = [process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")];
-    const result = await withProcess(
-      ["--db-url", "postgresql://127.0.0.1:1/osm", "--nominatim-url", "http://127.0.0.1:1"],
-      async () => {
-        const running = main();
-        expect(process.listenerCount("SIGINT")).toBe(before[0] + 1);
-        expect(process.listenerCount("SIGTERM")).toBe(before[1] + 1);
-        await running;
-      },
-    );
+    const result = await withProcess(["--db-url", "postgresql://127.0.0.1:1/osm"], async () => {
+      const running = main();
+      expect(process.listenerCount("SIGINT")).toBe(before[0] + 1);
+      expect(process.listenerCount("SIGTERM")).toBe(before[1] + 1);
+      await running;
+    });
     expect(result.exitCode).toBe(3);
     expect([process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")]).toEqual(before);
   });

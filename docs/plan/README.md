@@ -25,7 +25,7 @@ Build order for the spec in `docs/spec/`. Each task is in its own file in this f
 
 - [Task 9. Write the `osm2pgsql` import config (Sections 6, 3.3)](09-osm2pgsql-import-config.md)
 - [Task 10. Set up a real local database](10-local-database.md)
-- [Task 11. `adapter/nominatim` (Section 7.1)](11-nominatim-adapter.md)
+- [Task 11. `adapter/boundaries` (Section 7.1)](11-boundary-locator.md)
 - [Task 12. `adapter/postgres` — read side (Sections 3, 4, 7)](12-postgres-read.md)
 - [Task 13. `adapter/postgres` — write side (Sections 3, 3.3)](13-postgres-write.md)
 - [Task 14. `cli` (`src/main.ts` and `src/cli.ts`) — flags (Section 5)](14-cli-flags.md)

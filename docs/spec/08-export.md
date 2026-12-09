@@ -1,6 +1,6 @@
 # 8. Export
 
-The names a run writes stay in `features`, a table no other tool knows. `osm-transliterator export` writes them into a copy of the `.osm.pbf` file that `features` was imported from, which tile builders and renderers take as input. It only reads the database, and needs no Nominatim.
+The names a run writes stay in `features`, a table no other tool knows. `osm-transliterator export` writes them into a copy of the `.osm.pbf` file that `features` was imported from, which tile builders and renderers take as input. It only reads the database.
 
 **Command** (Section 5 introduces it):
 
@@ -27,7 +27,7 @@ The names a run writes stay in `features`, a table no other tool knows. `osm-tra
 - have only keys that the row has too, each with the row's value: a run never replaces a value;
 - lack no key of the row other than a marker: a run writes nothing else.
 
-Anything else is a mismatch: `<type><id> differs between the input file and features: <reason>.`, the reason naming the key and both values. Each of these messages continues with advice to export from the file `osm2pgsql` imported, after the run, and to re-import and run again if `features` was changed by something else, or by an earlier version of the tool that wrote plain `name:<lang>` keys; the refusals of setup check 5, which only a wrong file can cause, give the first part of that advice alone. The export stops at the first mismatch.
+Anything else is a mismatch: `<type><id> differs between the input file and features: <reason>.`, the reason naming the key and both values. Each of these messages continues with advice to export from the file `osm2pgsql` imported, after the run, and to re-import and run again if `features` was changed by something else; the refusals of setup check 5, which only a wrong file can cause, give the first part of that advice alone. The export stops at the first mismatch.
 
 **Setup checks**, all before the output is complete:
 

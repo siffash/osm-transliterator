@@ -3,7 +3,7 @@ import { parseIntoClientConfig } from "pg-connection-string";
 import pgpass from "pgpass";
 import type { Feature, OsmType } from "../core/gap-analyzer";
 import type { Write, WriteBatch } from "../core/transliteration-engine";
-import type { CountryBoundary } from "./nominatim";
+import { createBoundaryLocator, type Point, type Located } from "./boundaries";
 
 export type FeaturePosition = { osmType: OsmType; osmId: number };
 
@@ -28,18 +28,23 @@ export type CheckpointFlags = {
 
 export type Checkpoint = {
   position: FeaturePosition;
-  flags: CheckpointFlags & { prefixed?: unknown };
+  flags: CheckpointFlags;
   inputs: unknown;
   counts: unknown;
 };
 
 export type ImportInfo = {
   featuresTable?: number;
+  countryGrid?: number;
   hasOsm2pgsqlProperties: boolean;
   dataDate?: string;
 };
 
-export type DefaultLanguageBoundary = { id: string; defaultLanguage: string };
+export type RunLocator = {
+  invalid: string[];
+  locate: (points: readonly Point[]) => Promise<Located[]>;
+  close: () => Promise<void>;
+};
 
 export type ExportLock =
   { acquired: true; release: () => Promise<void> } | { acquired: false; holderPid?: number };
@@ -64,7 +69,6 @@ export type PostgresAdapter = {
   pool: pg.Pool;
   readFeatures: (options: ReadFeaturesOptions) => AsyncGenerator<FeatureRow>;
   countFeatures: (options: CountFeaturesOptions) => Promise<number>;
-  findCountryBoundary: (countryCode: string) => Promise<CountryBoundary | undefined>;
   write: Write;
   createCheckpointTable: () => Promise<void>;
   readCheckpoint: () => Promise<Checkpoint | undefined>;
@@ -76,7 +80,7 @@ export type PostgresAdapter = {
   ) => Promise<void>;
   deleteCheckpoint: () => Promise<void>;
   readImportInfo: () => Promise<ImportInfo>;
-  findDefaultLanguageBoundary: () => Promise<DefaultLanguageBoundary | undefined>;
+  openLocator: () => Promise<RunLocator>;
   lockRun: () => Promise<RunLock>;
   lockExport: () => Promise<ExportLock>;
   openExportSnapshot: () => Promise<ExportSnapshot>;
@@ -121,34 +125,15 @@ const POINT_EXPRESSION = `CASE WHEN ST_IsValid(geom) THEN
              END
            END`;
 
-const FIND_COUNTRY_BOUNDARY_SQL = `SELECT osm_id, tags->>'default_language' AS default_language
-FROM features
-WHERE osm_type = 'R'
-  AND tags->>'boundary' = 'administrative'
-  AND btrim(tags->>'admin_level') = '2'
-  AND (upper(btrim(tags->>'ISO3166-1:alpha2')) = $1 OR upper(btrim(tags->>'ISO3166-1')) = $1)
-ORDER BY osm_id
-LIMIT 1`;
-
 const CREATE_CHECKPOINT_TABLE_SQL = `CREATE TABLE IF NOT EXISTS osm_transliterator_checkpoint (
     id         smallint    PRIMARY KEY DEFAULT 1 CHECK (id = 1),
     osm_type   char(1)     NOT NULL,
     osm_id     bigint      NOT NULL,
     flags      jsonb       NOT NULL,
-    inputs     jsonb,
-    counts     jsonb,
+    inputs     jsonb       NOT NULL,
+    counts     jsonb       NOT NULL,
     updated_at timestamptz NOT NULL DEFAULT now()
 );`;
-
-const HAS_ADDED_COLUMNS_SQL = `SELECT count(*) = 2 AS present
-FROM pg_attribute
-WHERE attrelid = to_regclass('osm_transliterator_checkpoint')
-  AND attname IN ('inputs', 'counts')
-  AND NOT attisdropped`;
-
-const ADD_COLUMNS_SQL = `ALTER TABLE osm_transliterator_checkpoint
-  ADD COLUMN IF NOT EXISTS inputs jsonb,
-  ADD COLUMN IF NOT EXISTS counts jsonb`;
 
 const READ_CHECKPOINT_SQL = `SELECT osm_type, osm_id, flags, inputs, counts FROM osm_transliterator_checkpoint WHERE id = 1`;
 
@@ -165,19 +150,10 @@ ON CONFLICT (id) DO UPDATE
 const DELETE_CHECKPOINT_SQL = `DELETE FROM osm_transliterator_checkpoint`;
 
 const READ_TABLES_SQL = `SELECT to_regclass('features')::oid AS features_table,
+       to_regclass('country_osm_grid')::oid AS country_grid,
        to_regclass('osm2pgsql_properties') IS NOT NULL AS has_properties`;
 
 const READ_DATA_DATE_SQL = `SELECT value FROM osm2pgsql_properties WHERE property = 'current_timestamp'`;
-
-const FIND_DEFAULT_LANGUAGE_BOUNDARY_SQL = `SELECT osm_id, tags->>'default_language' AS default_language
-FROM features
-WHERE osm_type = 'R'
-  AND tags->>'boundary' = 'administrative'
-  AND tags ? 'name'
-  AND btrim(tags->>'default_language') <> ''
-  AND geom IS NOT NULL
-ORDER BY osm_id
-LIMIT 1`;
 
 export const RUN_LOCK_KEY = 0x6f736d747472616en;
 
@@ -273,6 +249,8 @@ WHERE name IN ('idle_session_timeout', 'idle_in_transaction_session_timeout', 't
 const BACKEND_PID_SQL = `SELECT pg_backend_pid() AS pid`;
 
 export const LOCK_APPLICATION = "osm-transliterator run lock";
+
+export const LOCATOR_APPLICATION = "osm-transliterator locator";
 
 const NOT_HELD_MESSAGE =
   "features is no longer held by this run, so the run may neither read nor write it any more";
@@ -619,17 +597,6 @@ export const createPostgresAdapter = ({
     }
   };
 
-  const findCountryBoundary = async (countryCode: string): Promise<CountryBoundary | undefined> => {
-    const { rows } = await queryFeatures<{ osm_id: string; default_language: string | null }>({
-      text: FIND_COUNTRY_BOUNDARY_SQL,
-      values: [countryCode.trim().toUpperCase()],
-    });
-    if (rows.length === 0) return undefined;
-    const { osm_id, default_language } = rows[0];
-    const id = `R${Number(osm_id)}`;
-    return default_language === null ? { id } : { id, defaultLanguage: default_language };
-  };
-
   const writeError = (batch: WriteBatch, error: unknown): Error => {
     if (error instanceof FeaturesHoldError) return error;
     const message = error instanceof Error ? error.message : String(error);
@@ -669,8 +636,6 @@ export const createPostgresAdapter = ({
 
   const createCheckpointTable = async (): Promise<void> => {
     await pool.query(CREATE_CHECKPOINT_TABLE_SQL);
-    const { rows } = await pool.query<{ present: boolean }>(HAS_ADDED_COLUMNS_SQL);
-    if (!rows[0].present) await pool.query(ADD_COLUMNS_SQL);
   };
 
   const readCheckpoint = async (): Promise<Checkpoint | undefined> => {
@@ -708,11 +673,13 @@ export const createPostgresAdapter = ({
   const readImportInfoWith = async (client: pg.Client | pg.Pool): Promise<ImportInfo> => {
     const { rows } = await client.query<{
       features_table: string | null;
+      country_grid: string | null;
       has_properties: boolean;
     }>(READ_TABLES_SQL);
-    const { features_table, has_properties } = rows[0];
+    const { features_table, country_grid, has_properties } = rows[0];
     const info: ImportInfo = { hasOsm2pgsqlProperties: has_properties };
     if (features_table !== null) info.featuresTable = Number(features_table);
+    if (country_grid !== null) info.countryGrid = Number(country_grid);
     if (has_properties) {
       const dates = await client.query<{ value: string | null }>(READ_DATA_DATE_SQL);
       const value = dates.rows[0]?.value;
@@ -723,12 +690,34 @@ export const createPostgresAdapter = ({
 
   const readImportInfo = (): Promise<ImportInfo> => readImportInfoWith(pool);
 
-  const findDefaultLanguageBoundary = async (): Promise<DefaultLanguageBoundary | undefined> => {
-    const { rows } = await queryFeatures<{ osm_id: string; default_language: string }>({
-      text: FIND_DEFAULT_LANGUAGE_BOUNDARY_SQL,
-    });
-    if (rows.length === 0) return undefined;
-    return { id: `R${Number(rows[0].osm_id)}`, defaultLanguage: rows[0].default_language };
+  const locatorError = async (client: pg.Client, error: unknown): Promise<Error> => {
+    if (codeOf(error) === "55P03") {
+      const sessions = await otherSessions(client, FEATURES_LOCKERS_SQL).catch(() => []);
+      return new FeaturesHoldError(
+        `Could not read features within ${describeTimeout(featuresLockTimeoutMs)} to find the boundaries; it is locked by:\n` +
+          (describeSessions(sessions) || "  (no session holds it any more)\n") +
+          "Rerun the same command later; it resumes.",
+        { cause: error },
+      );
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    return new Error(`Building the boundary index: ${message}`, { cause: error });
+  };
+
+  const openLocator = async (): Promise<RunLocator> => {
+    const client = newClient(LOCATOR_APPLICATION);
+    try {
+      await openSession(client);
+      await client.query(`SET lock_timeout = ${featuresLockTimeoutMs}`);
+      const locator = createBoundaryLocator(client);
+      const { invalid } = await locator.prepare().catch(async (error: unknown) => {
+        throw await locatorError(client, error);
+      });
+      return { invalid, locate: locator.locate, close: () => endClient(client) };
+    } catch (error) {
+      await endClient(client).catch(() => undefined);
+      throw error;
+    }
   };
 
   const findLockHolder = async (client: pg.Client): Promise<number | undefined> => {
@@ -885,14 +874,13 @@ export const createPostgresAdapter = ({
     pool,
     readFeatures,
     countFeatures,
-    findCountryBoundary,
     write,
     createCheckpointTable,
     readCheckpoint,
     saveCheckpoint,
     deleteCheckpoint,
     readImportInfo,
-    findDefaultLanguageBoundary,
+    openLocator,
     lockRun,
     lockExport,
     openExportSnapshot,

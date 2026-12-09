@@ -10,7 +10,7 @@ Example: a town (`place=town`) whose only name tag is `name=Saint-Jérôme`, in 
 | --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | How do I install it?              | `npm install -g osm-transliterator` (Node.js 22.18 or later); see Install.                                                                                                                                                   |
 | What does it read and write?      | The `features` table, built by `osm2pgsql` with this package's `import/features.lua`: it adds keys inside the `tags` jsonb column. It also keeps its progress in a second table it creates, `osm_transliterator_checkpoint`. |
-| What else does it need?           | A self-hosted Nominatim, imported from the same `.pbf` file with the `extratags` style. It is only read, to find the administrative boundaries around each feature. The export also needs `osmium` (osmium-tool).            |
+| What else does it need?           | A table of country shapes, loaded once into the same database, so that every feature gets its country (see Setup). The boundaries around each feature come from `features` itself. The export also needs `osmium`.           |
 | How do I use the names?           | `osm-transliterator export` writes them into a copy of the `.osm.pbf` file, for Planetiler, tilemaker, an osm2pgsql rendering import or any other tool that reads OSM files; see Using the results.                          |
 | Does it overwrite existing names? | No. Every generated name goes under `name:<lang>:x-translit` (`name:sr-Latn:x-translit` for Serbian), a key of its own, and only where that key is missing. Human tags, `name:sr` included, are never changed.               |
 | Is it safe to stop?               | Yes, at any moment (Ctrl+C, kill, crash). Ctrl+C saves the position and prints the summary. Rerun the same command to resume from the last saved position.                                                                   |
@@ -18,14 +18,13 @@ Example: a town (`place=town`) whose only name tag is `name=Saint-Jérôme`, in 
 
 ## Requirements
 
-| Tool       | Minimum / tested                                                               |
-| ---------- | ------------------------------------------------------------------------------ |
-| Node.js    | `>=22.18`; tested with v24.14.0                                                |
-| PostgreSQL | tested with 19.0                                                               |
-| PostGIS    | tested with 3.7.0 (GEOS 3.15.1)                                                |
-| osm2pgsql  | flex output, 1.9 or later; tested with 2.3.1                                   |
-| Nominatim  | tested with 5.3.3 (`mediagis/nominatim:5.3.3` Docker image), style `extratags` |
-| osmium     | only for `export`; osmium-tool, tested with 1.19.1                             |
+| Tool       | Minimum / tested                                   |
+| ---------- | -------------------------------------------------- |
+| Node.js    | `>=22.18`; tested with v24.14.0                    |
+| PostgreSQL | tested with 19.0                                   |
+| PostGIS    | tested with 3.7.0 (GEOS 3.15.1)                    |
+| osm2pgsql  | flex output, 1.9 or later; tested with 2.3.1       |
+| osmium     | only for `export`; osmium-tool, tested with 1.19.1 |
 
 Exact tested versions are kept in [`docs/tested-with.md`](https://github.com/siffash/osm-transliterator/blob/main/docs/tested-with.md).
 
@@ -83,7 +82,7 @@ Use `node dist/cli.mjs` in place of `osm-transliterator`; the import config is `
 
 ## Setup
 
-The tool needs two things built from **the same** `.pbf` extract: a PostgreSQL table for the features, and a Nominatim instance for the boundaries around them. The examples use the database name `osm` and the file `region-latest.osm.pbf` (for example a [Geofabrik](https://download.geofabrik.de/) extract); use your own names.
+The tool needs a PostgreSQL table built from your `.pbf` extract, and a small table of country shapes beside it. The examples use the database name `osm` and the file `region-latest.osm.pbf` (for example a [Geofabrik](https://download.geofabrik.de/) extract); use your own names.
 
 ### 1. Create the database and enable PostGIS
 
@@ -103,7 +102,7 @@ osm2pgsql -O flex -S "$(npm root -g)/osm-transliterator/import/features.lua" --s
 - `-S` is the import config from the global install. After a folder install, give `node_modules/osm-transliterator/import/features.lua` in that folder; in a source checkout, `import/features.lua`.
 - `--slim` keeps working data in the database instead of RAM. Add `--cache <MB>` to size the node cache (a bit more than the `.pbf` size, or about 75% of RAM if that is smaller).
 - `--drop` removes the working tables at the end. The tool never applies change files.
-- Result: the table `features (osm_type char(1), osm_id bigint, tags jsonb, geom geometry(Geometry, 4326))` with one index, on `(osm_type, osm_id)`. It holds every tagged node and way, and every `multipolygon`, `boundary` and `waterway` relation; the tool itself picks the features in scope (see What it writes). Rows whose geometry could not be built are kept, with `geom` NULL. osm2pgsql also writes its own small `osm2pgsql_properties` table. The tool reads its `current_timestamp` (the time of the newest object in the file) to check that Nominatim was imported from the same file, so keep the table.
+- Result: the table `features (osm_type char(1), osm_id bigint, tags jsonb, geom geometry(Geometry, 4326))` with one index, on `(osm_type, osm_id)`. It holds every tagged node and way, and every `multipolygon`, `boundary` and `waterway` relation; the tool itself picks the features in scope (see What it writes). Rows whose geometry could not be built are kept, with `geom` NULL. osm2pgsql also writes its own small `osm2pgsql_properties` table. The tool records its `current_timestamp` (the time of the newest object in the file) with its saved position, to notice an update of `features` before a resume, so keep the table.
 - Do not use your own import config: the tool depends on this exact table shape, on the 4326 projection, and on no row being dropped for bad geometry.
 
 Check it:
@@ -112,51 +111,30 @@ Check it:
 psql -d osm -c 'SELECT count(*) FROM features;'
 ```
 
-### 3. Run Nominatim from the same file
+### 3. Load the country grid
 
-Nominatim must be imported with the `extratags` style, which keeps each boundary's `default_language` tag. With any other style no region language would ever be found, so the tool checks the style before it starts (see Checks the tool makes).
-
-- **Docker** (`mediagis/nominatim`): the image defaults to the `full` style, so set `IMPORT_STYLE=extratags`.
-- **Native install**: `extratags` is already Nominatim's default (`NOMINATIM_IMPORT_STYLE` in the project's `.env`); leave it.
-
-Keep it frozen: no replication updates, and no re-import from another file, while a run (or one of its resumes) is unfinished. The tool stops when Nominatim's data date changes.
-
-With Docker (put the `.pbf` file in `/path/to/osm-data`; the first start imports it, which takes a while):
+The tool finds the administrative boundaries around each feature in `features` itself, and the feature's country from the country boundary that contains it. A regional extract (a province, a state, part of a country) holds the country's relation but not its whole shape, so there no feature would get a country: no country language when no boundary has a `default_language`, and no `default_language` of the country itself. Nominatim's country grid fills the gap: a simplified shape of every country, made from OpenStreetMap data by the Nominatim project (licence ODbL, data of 2024-06-10). Load it once into the same database; it holds 11,811 rows and takes a few seconds:
 
 ```sh
-docker run -d --name nominatim \
-  --shm-size=1g \
-  -e PBF_PATH=/osm-data/region-latest.osm.pbf \
-  -e IMPORT_STYLE=extratags \
-  -e FREEZE=true \
-  -v /path/to/osm-data:/osm-data:ro \
-  -v nominatim-data:/var/lib/postgresql/16/main \
-  -p 8080:8080 \
-  mediagis/nominatim:5.3.3
+python3 -m pip download --no-deps nominatim-db==5.3.3
+unzip -p nominatim_db-5.3.3-py3-none-any.whl nominatim_db/resources/country_osm_grid.sql.gz | gunzip | psql -d osm
 ```
 
-Follow the import with `docker logs -f nominatim`. Later starts: `docker start nominatim`.
+- `pip download` only fetches Nominatim's Python package (a 15 MB file, nearly all of it this grid); nothing is installed, and the file can be deleted afterwards.
+- The SQL file creates the table `country_osm_grid` and its index, so load it only once. To load it again, `DROP TABLE country_osm_grid;` first.
+- Without the table a run still works: it says so on stderr when it starts, and the summary counts the features left without a country. On an extract that holds whole countries (a country, a continent, the planet), the grid only matters near the edges.
+- The run copies the table when it starts, and records its identity with the saved position: don't drop or reload it while a run (or one of its resumes) is unfinished.
 
-### 4. Check the setup
+Check it:
 
 ```sh
-curl -s 'http://localhost:8080/status?format=json'
+psql -d osm -c 'SELECT count(*) FROM country_osm_grid;'
 ```
-
-Expect `"status":0` and `"message":"OK"`. Right after a start Nominatim may refuse connections for a short while; retry.
-
-Check that `default_language` survived the import, using a boundary relation in your extract that has the tag (Quebec is `R61549`):
-
-```sh
-curl -s 'http://localhost:8080/lookup?osm_ids=R61549&extratags=1&format=jsonv2' | grep -o '"default_language": *"[^"]*"'
-```
-
-Expect `"default_language": "fr"`. Nominatim writes a space after the colon inside `extratags`, so a pattern without ` *` matches nothing.
 
 ## Run
 
 ```sh
-osm-transliterator --db-url postgresql://localhost/osm --nominatim-url http://localhost:8080
+osm-transliterator --db-url postgresql://localhost/osm
 ```
 
 After a folder install, use `npx osm-transliterator` from that folder in place of `osm-transliterator`; in a source checkout, `node dist/cli.mjs`.
@@ -178,19 +156,17 @@ A password in `--db-url` still works, and comes first, then `PGPASSWORD`, then t
 | Flag                    | Meaning                                                                                      | Default  |
 | ----------------------- | -------------------------------------------------------------------------------------------- | -------- |
 | `--db-url <connection>` | PostgreSQL connection string, best without the password (see Database password)              | required |
-| `--nominatim-url <url>` | Base URL of your Nominatim                                                                   | required |
 | `--include-poi`         | Also process `amenity`, `shop`, `tourism`, `office`, `craft`, `healthcare` features          | off      |
 | `--target-langs <list>` | Only fill these languages, comma-separated base codes, e.g. `fr,de,sr`                       | all 52   |
 | `--batch-size <n>`      | Features per batch: written together in one statement, position saved after each batch       | 500      |
-| `--concurrency <n>`     | Worker threads for transliteration; `1` means none. Database writes are always one at a time | 2        |
+| `--concurrency <n>`     | Worker threads for transliteration; `1` means none. Database writes are always one at a time | 4        |
 | `--help`                | Print usage and exit 0                                                                       |          |
 
 Rules:
 
 - `--target-langs` is trimmed, lower-cased, de-duplicated and sorted (`" FR,de ,fr"` is accepted as `de,fr`). An empty list, an empty item (`fr,,de`), an unknown code, or a code with a suffix (`sr-Cyrl`) is an error.
 - `--batch-size` and `--concurrency` must be whole numbers of at least 1.
-- `--concurrency` defaults to 2, not to the number of cores. Each worker holds its own copy of the transliteration dictionaries: a run on Quebec used about 1 GB of memory at 2 and 2 GB at 8. Above 2 or 3 workers, Nominatim limits the speed, so more workers only cost memory; the progress lines say when more workers would help (see Progress). `1` is much slower (about a third of the speed on Quebec), because transliteration then holds up the Nominatim lookups.
-- `--nominatim-url` must start with `http://` or `https://`.
+- `--concurrency` defaults to 4, not to the number of cores. Each worker holds its own copy of the transliteration dictionaries, about 0.2 GB. Transliteration sets the pace, so more workers help as long as a core is free for each: on a machine with fewer than 5 cores, or little free memory, give a lower number. On Quebec, on an 8-core laptop, over the first 3 minutes: `1`: 265 features/second, 0.6 GB; `2`: 471, 0.9 GB; `3`: 564, 1.1 GB; `4`: 704, 1.3 GB; `8`: 805, 2.0 GB.
 - Unknown flags and positional arguments are errors.
 - All flag errors happen before the database is touched.
 
@@ -199,7 +175,7 @@ Rules:
 Only a few languages, without worker threads:
 
 ```sh
-osm-transliterator --db-url postgresql://localhost/osm --nominatim-url http://localhost:8080 --target-langs en,de,ru,ka,sr --concurrency 1
+osm-transliterator --db-url postgresql://localhost/osm --target-langs en,de,ru,ka,sr --concurrency 1
 ```
 
 zsh (the macOS default shell) does not split an unquoted variable into words, so `osm-transliterator $FLAGS` passes all flags as one argument and fails with `Unknown option`. Write the flags out, or use a zsh array.
@@ -207,21 +183,21 @@ zsh (the macOS default shell) does not split an unquoted variable into words, so
 ### Output and exit codes
 
 - **stdout**: only the summary, at the end or after a stop by Ctrl+C or SIGTERM (or the usage, for `--help`).
-- **stderr**: a progress line every 30 seconds (see Progress); errors; each Nominatim retry, and the request that answers after one; transliteration errors as they happen: the first 10 per language pair, then one line saying that further failures of that pair are only counted; and, on Ctrl+C or SIGTERM, a line saying that the run is stopping.
+- **stderr**: at the start, a warning when the database has no `country_osm_grid` (Setup, step 3) and one naming the boundaries left out because their shape in `features` is invalid; a progress line every 30 seconds (see Progress); errors; transliteration errors as they happen: the first 10 per language pair, then one line saying that further failures of that pair are only counted; and, on Ctrl+C or SIGTERM, a line saying that the run is stopping.
 
 | Exit code | Meaning                                                                                                                                                                 | What to do                                           |
 | --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
 | 0         | Clean finish, or `--help`                                                                                                                                               | Nothing                                              |
 | 1         | A failure that a plain rerun would most likely hit again (see "A failure stops the run" and "Checks the tool makes" below)                                              | Fix the cause, then rerun the same command to resume |
 | 2         | Invalid flags, or flags that differ from the saved position. No names were written                                                                                      | Correct the command                                  |
-| 3         | Nominatim still failing after 5 minutes of retries, the database refused or lost the connection, or `features` stayed locked by another session for 5 minutes           | Rerun the same command later; it resumes             |
+| 3         | The database refused or lost the connection, or `features` stayed locked by another session for 5 minutes                                                               | Rerun the same command later; it resumes             |
 | 130, 143  | Stopped by Ctrl+C (SIGINT) or SIGTERM: the position is saved and the summary printed. A second Ctrl+C stops at once, without a summary, keeping the position saved last | Rerun the same command to resume                     |
 
-After exit 3, stderr has a second line: `This looks temporary: rerun the same command later; it continues from the last saved position, if there is one.` A wrong host or port in `--db-url` or `--nominatim-url` also gives exit 3, so a script that reruns on 3 should give up after a few tries:
+After exit 3, stderr has a second line: `This looks temporary: rerun the same command later; it continues from the last saved position, if there is one.` A wrong host or port in `--db-url` also gives exit 3, so a script that reruns on 3 should give up after a few tries:
 
 ```sh
 for attempt in 1 2 3 4 5 6; do
-  osm-transliterator --db-url postgresql://localhost/osm --nominatim-url http://localhost:8080
+  osm-transliterator --db-url postgresql://localhost/osm
   code=$?
   [ "$code" -eq 3 ] || break
   [ "$attempt" -lt 6 ] && sleep 300
@@ -250,8 +226,7 @@ Features without a country boundary: 2
 - Each total counts rows actually changed, not values attempted.
 - A name is skipped when its source text doesn't pass the library's check for its own language (`validateLanguage`), when the transliteration gives back nothing, or when it fails. A feature with no usable source name gets no names at all. A later run fills in what was skipped once the cause is gone.
 - `Failed transliterations per language pair:` follows the skips only when there are any.
-- `Boundaries left out of the default_language lookup …` appears only when it has something to count: the administrative boundaries that Nominatim gave without an OSM ID or a numeric `admin_level`, so their `default_language` could not be read, counted per `admin_level` (`unknown` when there is none).
-- `Features without a country boundary` appears only when it has something to count: Nominatim gave no country code, or `features` holds no country relation for it. It is large on a database without the country relation, which is normal for a hand-made test database.
+- `Features without a country boundary` appears only when it has something to count: no country boundary in `features` contains the feature, and none has the code that `country_osm_grid` gives for its place (or the grid gives none, or there is no grid). It is large without the grid on a regional extract, and on a hand-made test database without country relations.
 - `Features processed` counts the in-scope features done.
 - The counts are saved with the position, so after a resume they cover the whole run, and the first line is `Resumed run: the counts below include the work saved before the resume.` One exception: names written after the last saved position by a run that stopped without saving it (a crash, a kill, a failure, a second Ctrl+C) are usually left out.
 - After a stop by Ctrl+C or SIGTERM, the first line is `Stopped before the end: the counts below cover the work up to the saved position. Rerun the same command to resume.`
@@ -266,8 +241,8 @@ Progress: 1,500,000 of 12,000,000 features (12.5%), 250 features/second, about 1
 
 - The first number counts the features done, those before a resume included; the second, the features in scope. The rate is this run's average, and the time left is worked out from it.
 - The features in scope are counted in the background when the run starts (about 12 seconds on Quebec). Until then the line reads `Progress: 600 features done (still counting the features in scope), 20 features/second`. If the count fails, a line says so, and the next lines give no total and no time left.
-- No line comes while one feature takes longer, such as while Nominatim is retried (each retry has a line of its own).
-- When transliteration held the run up for at least 10% of the time since the line before, the line ends with a hint: `(transliteration held it up 39% of the time: try --concurrency 3)`. Another worker helps only if a core is free for it; check the features/second after the change. No hint means Nominatim or the database sets the pace, and more workers would only cost memory.
+- No line comes while the run waits, such as for a write or for the boundaries of the next 1,000 features.
+- When transliteration held the run up for at least 10% of the time since the line before, the line ends with a hint: `(transliteration held it up 39% of the time: try --concurrency 3)`. The hint never suggests more workers than the machine has cores (it then says that no core is free), but other programs may use them too, so check the features/second after the change. No hint means the database sets the pace, and more workers would only cost memory.
 
 The tool also saves its position after each batch of `--batch-size` features in a one-row table:
 
@@ -275,12 +250,12 @@ The tool also saves its position after each batch of `--batch-size` features in 
 psql -d osm -c 'SELECT osm_type, osm_id, flags, updated_at FROM osm_transliterator_checkpoint;'
 ```
 
-Features are processed in a fixed order: nodes (`N`), then relations (`R`), then ways (`W`), by `osm_id` within each type. `updated_at` changing means the run is moving. Every in-scope feature that has a geometry costs one Nominatim `/reverse` call (boundary details are cached). Up to 8 calls are made at once, for the next features in order, and each batch is transliterated and written while the next one is being located. For scale: Quebec (12.5 million rows imported, 680,891 features in scope) took about 25 minutes with `--concurrency 2`, at about 470 features/second.
+Features are processed in a fixed order: nodes (`N`), then relations (`R`), then ways (`W`), by `osm_id` within each type. `updated_at` changing means the run is moving. Before the first feature, the run copies the administrative boundaries of `features` into an index of its own (see Checks the tool makes). It then finds the boundaries around 1,000 features at a time in one query, the next 1,000 while it works on the current ones, and each batch is transliterated and written while the next one is being planned. For scale: Quebec (12.5 million rows imported, 680,891 features in scope) took about 20 minutes with `--concurrency 2`, at about 560 features/second and 0.9 GB of memory, on an 8-core laptop.
 
 ## Stopping, resuming, restarting
 
 - **Stop**: Ctrl+C or kill, at any moment. No data is lost: the position is saved only after every write it covers has finished.
-  - The first Ctrl+C (SIGINT), or a plain `kill` (SIGTERM), stops the run cleanly: the feature in progress is finished (or, while it waits for Nominatim, dropped, to be done again on resume), the position is saved, the summary is printed, and the exit code is 130 (143 for SIGTERM). Waiting for a write or a check to finish can take a moment.
+  - The first Ctrl+C (SIGINT), or a plain `kill` (SIGTERM), stops the run cleanly: the feature in progress is finished, the position is saved, the summary is printed, and the exit code is 130 (143 for SIGTERM). Waiting for a write or a check to finish can take a moment.
   - A second Ctrl+C stops at once, keeping the position saved last, without a summary. So do `kill -9` and a crash.
 - **Resume**: run the same command again with the same `--include-poi` and `--target-langs`, on the same inputs (see Checks the tool makes). `--batch-size` and `--concurrency` may differ.
 - **Different flags while a position is saved**: refused with exit 2 and a message naming both flag sets. Either rerun with the saved flags, or delete the position to start over:
@@ -291,8 +266,7 @@ psql -d osm -c 'DELETE FROM osm_transliterator_checkpoint;'
 
 - **Different inputs while a position is saved**: refused with exit 1 and a message naming what changed (see Checks the tool makes).
 - **Clean finish**: the saved row is deleted (the table stays, empty).
-- **Nominatim hiccups are retried**: when a request can't connect, times out (60 seconds) or gets HTTP 429 or 5xx, the tool waits and tries again, 10 times: 1, 2, 4, 8, 15, 30 seconds, then 1 minute four times. That is about 5 minutes of waiting, plus the requests' own time (up to about 16 minutes when every try times out). Each retry is a line on stderr, ending in `; retry 3 of 10 in 4 s`. If Nominatim answers, the run goes on; if not, it stops with exit 3.
-- **A failure stops the run**: a Nominatim error that a retry can't fix (another HTTP error, a malformed reply, a certificate error on `https`, a port that Node's `fetch` refuses to use, such as 6000), Nominatim still failing after its retries, a failed database write, a lost database connection (not retried), a crashed worker. Nothing is skipped. An error while handling one feature starts with that feature's type and ID (e.g. `N13308608377: Nominatim GET … request failed: fetch failed (cause: ECONNREFUSED; connect ECONNREFUSED ::1:8080; connect ECONNREFUSED 127.0.0.1:8080) (still failing after 10 retries over 5 min 1 s)`); a failed write starts with `Writing names to <n> features:`. Fix the cause if there is one, then rerun the same command to resume. The exit code says which kind of failure it was (see Output and exit codes).
+- **A failure stops the run**: a failed database write, a lost database connection (not retried), a failed boundary query, a crashed worker. Nothing is skipped. An error while planning one feature starts with that feature's type and ID (e.g. `N13308608377: …`); a failed copy of the boundaries starts with `Building the boundary index:`; a failed boundary query starts with `Finding the boundaries of N1 to N1000:`, naming the first and last feature it was for; a failed write starts with `Writing names to <n> features:`. Fix the cause if there is one, then rerun the same command to resume. The exit code says which kind of failure it was (see Output and exit codes).
 - **A transliteration library error never stops the run**: that one name in that one language is skipped, counted, and reported on stderr.
 
 ### Checks the tool makes
@@ -300,24 +274,24 @@ psql -d osm -c 'DELETE FROM osm_transliterator_checkpoint;'
 Names already written are never replaced, so a run made with the wrong inputs could only be undone by a fresh import. The tool therefore checks its inputs, and stops with exit 1 before it writes anything when one is wrong:
 
 - **One run per database.** Each run holds a PostgreSQL advisory lock on its database until it ends. A second run on the same database stops at once, naming the PostgreSQL backend pid of the run that holds the lock. An export (see Using the results) holds the same lock in shared mode, so a run can't start while an export goes either, and an export can't start while a run goes. If the connection holding the lock is lost, the run stops at its next write or checkpoint, with exit 3; if its second connection (below) is lost, at its next write.
-- **No other writer to `features`.** Once the same-extract check below has passed, the run holds `features` in `SHARE` mode until it ends, on two connections of its own (both shown as application `osm-transliterator run lock` in `pg_stat_activity`). Reading `features` stays possible, but any other session's `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `COPY` or `DROP` on it has to wait. The run's own writes go through whichever connection holds `features`, each committed at once. Before that commit, the other connection already asks for `features`, so it takes the lock over ahead of any session that asked later: `features` is never free while the run goes on. Before every commit the run also looks for a session waiting to write; if there is one, it undoes its own unfinished write and stops with exit 1, naming that session's pid, user, application and query. The run also refuses to start while another session has an unfinished write to `features`. It reads `features` through the connection that holds it, so a session waiting to `DROP` or `TRUNCATE` it cannot make the run hang.
-- **Same extract.** At the start, `osm2pgsql_properties.current_timestamp` in the database must equal `data_updated` from Nominatim's `/status`. Nominatim takes that date from its own osm2pgsql import, so the two match only when both were imported from the same file and Nominatim has not been updated since. A database without `osm2pgsql_properties` (osm2pgsql older than 1.9, or a table made by hand) is refused.
-- **Nominatim's import style.** At the start, the tool takes the administrative boundary relation with the lowest ID that has a name, a geometry and a `default_language` in `features`, and asks Nominatim's `/lookup` for it. If Nominatim gives no `default_language` for it, Nominatim was not imported with the `extratags` style, and the run stops. If Nominatim does not know that relation at all, the tool only prints a warning on stderr and goes on. If no boundary in `features` has a `default_language`, there is nothing to check.
-- **Nothing changes during the run.** The data date is checked again before every checkpoint is saved, and before the checkpoint is deleted at the end, together with the identity of the `features` table, which a re-import or a restore changes. When either changed, the run stops and the checkpoint stays at its last position.
-- **Nothing changes between resumes.** The checkpoint row also stores, in its `inputs` column, the data date, the identity of the `features` table, and the name and version of every installed package that can change the names written (this package and its transliteration libraries, recursively; not `pg`, `pg-connection-string` or `pgpass`, which only connect to the database). A resume is refused when any of them differs, with a message naming each change. A row saved by an earlier version of the tool, which stored no inputs and no counts, is refused too, and so is one saved by an earlier version's run without `--prefixed`, which wrote plain `name:<lang>` keys (that flag is gone: every name now goes under its `:x-translit` key).
+- **An osm2pgsql import.** `features` must exist, and so must `osm2pgsql_properties` with its `current_timestamp` row (osm2pgsql 1.9 and later write it). A database without them (an older osm2pgsql, or a table made by hand) is refused.
+- **No other writer to `features`.** Once the check above has passed, the run holds `features` in `SHARE` mode until it ends, on two connections of its own (both shown as application `osm-transliterator run lock` in `pg_stat_activity`). Reading `features` stays possible, but any other session's `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `COPY` or `DROP` on it has to wait. The run's own writes go through whichever connection holds `features`, each committed at once. Before that commit, the other connection already asks for `features`, so it takes the lock over ahead of any session that asked later: `features` is never free while the run goes on. Before every commit the run also looks for a session waiting to write; if there is one, it undoes its own unfinished write and stops with exit 1, naming that session's pid, user, application and query. The run also refuses to start while another session has an unfinished write to `features`. It reads `features` through the connection that holds it, so a session waiting to `DROP` or `TRUNCATE` it cannot make the run hang.
+- **One picture of the boundaries.** Once it holds `features`, the run opens a third connection (application `osm-transliterator locator`), which copies the administrative boundaries of `features` and the `country_osm_grid` table into temporary tables with an index (about 10 seconds on Quebec). Every feature's boundaries come from that copy, so the run sees the same boundaries from start to end. This copy does not go through the connection that holds `features`: when a session is waiting to `DROP` or `TRUNCATE` `features` at that moment, it waits behind that session, and after 5 minutes the run stops with exit 3, naming it. A boundary whose shape in `features` is invalid is left out, with a warning on stderr naming it (the first 20, then how many more).
+- **Nothing changes during the run.** The data date is checked again before every checkpoint is saved, and before the checkpoint is deleted at the end, together with the identity of the `features` and `country_osm_grid` tables, which a re-import, a restore or a reload changes. When one of them changed, the run stops and the checkpoint stays at its last position.
+- **Nothing changes between resumes.** The checkpoint row also stores, in its `inputs` column, the data date, the identity of the `features` and `country_osm_grid` tables (or that there is no grid), and the name and version of every installed package that can change the names written (this package and its transliteration libraries, recursively; not `pg`, `pg-connection-string` or `pgpass`, which only connect to the database). A resume is refused when any of them differs, with a message naming each change. A row whose inputs or counts cannot be read is refused too, with a message that says to delete it and run again on a fresh import.
 
 Either put back what changed and rerun the same command to resume, or start over: delete the checkpoint row (`DELETE FROM osm_transliterator_checkpoint;`) and run again on a fresh import of `features`.
 
 Side effects of these locks:
 
-- On its two own connections the run turns off `idle_session_timeout`, `idle_in_transaction_session_timeout` and `transaction_timeout` (those the server has), so that a server-wide setting cannot end the run's locks while it waits for Nominatim.
+- On its three own connections the run turns off `idle_session_timeout`, `idle_in_transaction_session_timeout` and `transaction_timeout` (those the server has), so that a server-wide setting cannot end the run's locks, or its copy of the boundaries, while it waits.
 - Every connection of the run waits at most 5 minutes for any lock; then the run stops with exit 3, so it never hangs on a lock.
 - Autovacuum skips `features` while a run is going (it does not wait for locks), and catches up after the run. A manual `VACUUM` or `ANALYZE` of `features`, and an anti-wraparound autovacuum, wait for the run instead, and can make the run wait for them in turn: after 5 minutes of waiting for `features`, the run stops with exit 3, naming the sessions in its way.
 - Between a stopped run and its resume nothing is held: other sessions can write to `features` then, and the resume reads it as it finds it (the checks above still catch a re-import).
 
 What is still up to you:
 
-- To regenerate names after changing inputs (a new extract, a new library version), start from a fresh import: names already written, the tool's own included, are never replaced.
+- To regenerate names after changing inputs (a new extract, a new library version, a country grid loaded later), start from a fresh import: names already written, the tool's own included, are never replaced.
 
 ## What it writes
 
@@ -327,7 +301,7 @@ What is still up to you:
 - **Copy-back.** The source language itself gets the source text as `name:<source>:x-translit`, when it has no valid name of its own (for example when the source was the bare `name`). Not for `sr`, which has its own rule.
 - **Other languages.** A missing language with a non-Latin script is transliterated from an existing tag in the same script when the feature has one (e.g. `name:uk` from `name:ru`), otherwise from the source. Latin-script languages always come from the source: most keep a Latin name unchanged, while `az`, `lt`, `lv`, `sq` and `sr` re-spell it by its pronunciation in the source language.
 - **Serbian.** The output is Latin script, under `name:sr-Latn:x-translit`. A Cyrillic `name:sr*` tag (or a Cyrillic `name`, where the region's languages include Serbian) is converted to Latin; the Cyrillic tag stays as it is. Where a Latin `name:sr*` tag already exists, nothing is done. Otherwise the Serbian name is filled like the other Latin-script languages.
-- **Never written**: `not:name*`, `old_name*`, any column of `features` other than `tags`, any table other than `features` and `osm_transliterator_checkpoint`, anything in Nominatim. The export writes nothing to the database; it writes only its output file.
+- **Never written**: `not:name*`, `old_name*`, any column of `features` other than `tags`, any table other than `features` and `osm_transliterator_checkpoint` (`country_osm_grid` is only read). The run's copy of the boundaries is in temporary tables of its own connection, which go away with it. The export writes nothing to the database; it writes only its output file.
 
 Full rules: [`docs/spec/`](https://github.com/siffash/osm-transliterator/blob/main/docs/spec/README.md), sections 3 to 3.5.
 
@@ -341,7 +315,7 @@ osm-transliterator export --db-url postgresql://localhost/osm --input region-lat
 
 Then give `region-named.osm.pbf` to your tile builder or renderer in place of the original: Planetiler, tilemaker, an OpenMapTiles build, or an osm2pgsql import with your own rendering style. A style that reads `name:<lang>` picks up the new names with no change.
 
-The export needs `osmium` on `PATH` (Homebrew: `brew install osmium-tool`; Debian and Ubuntu: `apt install osmium-tool`). It doesn't need Nominatim. The database user only needs to read `features`, `osm2pgsql_properties` and `osm_transliterator_checkpoint`.
+The export needs `osmium` on `PATH` (Homebrew: `brew install osmium-tool`; Debian and Ubuntu: `apt install osmium-tool`). The database user only needs to read `features`, `osm2pgsql_properties` and `osm_transliterator_checkpoint`.
 
 **Never upload the output to openstreetmap.org.** Its names are generated, which OpenStreetMap's rules on imports and automated edits do not allow.
 
@@ -371,7 +345,7 @@ WHERE tags ? 'place';
 
 Checks before the file is written (exit 1 when one fails):
 
-- **The right file.** The newest object in the input must have the time of `osm2pgsql_properties.current_timestamp`. Every feature in `features` that has a `name:*` key must be in the file, with the same tags apart from the `:x-translit` names a run added. The file must be sorted by type and ID, as osm2pgsql needs it to be. Otherwise the export stops, naming the first feature that differs. So does a database filled by an earlier version of the tool without `--prefixed`, which wrote plain `name:<lang>` keys: re-import it and run again.
+- **The right file.** The newest object in the input must have the time of `osm2pgsql_properties.current_timestamp`. Every feature in `features` that has a `name:*` key must be in the file, with the same tags apart from the `:x-translit` names a run added. The file must be sorted by type and ID, as osm2pgsql needs it to be. Otherwise the export stops, naming the first feature that differs.
 - **No run going or unfinished.** While a checkpoint row exists, the export stops: finish the run first. The export holds the run lock (see Checks the tool makes) in shared mode: it can't start while a run goes, and a run can't start while an export goes. Several exports may go at once.
 - **One picture of the table.** The export reads `features` in one read-only transaction (application `osm-transliterator export` in `pg_stat_activity`), so other sessions' writes during the export don't reach the file.
 - **No half-written file.** The export writes `<output>.tmp` and renames it to `<output>` only after every check has passed. It removes `<output>.tmp` after a failure or a stop. It never overwrites an existing `<output>`, nor a `<output>.tmp` left behind by an export that was killed (exit 2 for both).
@@ -408,11 +382,11 @@ Transliteration is done by [`transliterate-any-to-any`](https://github.com/siffa
 
 ## Library API
 
-The package also works as a library, with no database and no worker threads. It does for your features what a run does:
+The package also works as a library, with no worker threads. It does for your features what a run does:
 
-- `createLocator({ nominatimUrl })` finds where a feature is: its boundary chain and country code, read from Nominatim as a run reads them.
+- `createLocator({ client })` finds where a feature is: its boundary chain and country code, read from a database of Setup as a run reads them. It is the only part that needs a database.
 - `transliterateFeatures(list, options?)` works out which names are missing, transliterates them, and gives back each feature's tags with the new names added. `transliterateFeature(feature, location, options?)` does the same for one feature.
-- `planFeature(feature, location, options?)` only works out which names are missing, with no network and no transliteration, for code that transliterates or writes the names itself.
+- `planFeature(feature, location, options?)` only works out which names are missing, with no database and no transliteration, for code that transliterates or writes the names itself.
 
 ```sh
 npm install osm-transliterator
@@ -421,15 +395,19 @@ npm install osm-transliterator
 The examples are ES modules with top-level `await` (for example `.mts` files).
 
 ```ts
+import pg from "pg";
 import { createLocator, transliterateFeature } from "osm-transliterator";
 
-const locate = createLocator({ nominatimUrl: "http://localhost:8080" });
+const client = new pg.Client({ connectionString: "postgresql://localhost/osm" });
+await client.connect();
+const locate = createLocator({ client });
 const feature = { osmType: "N" as const, osmId: 1, tags: { place: "town", name: "Saint-Jérôme" } };
 const location = await locate(45.7804, -74.0036);
 const { tags, added, noPrimarySource } = await transliterateFeature(feature, location);
+await client.end();
 ```
 
-With the Quebec Nominatim of Setup, `location` is `{ chain: [{ id: "R7698652" }, { id: "R7698648" }, { id: "R8098885" }, { id: "R61549", defaultLanguage: "fr" }], countryCode: "ca" }`: Quebec's `default_language=fr` makes `name` French. Then `noPrimarySource === false`, `added` holds 52 `:x-translit` keys, among them `"name:fr:x-translit": "Saint-Jérôme"`, `"name:ru:x-translit": "Сен-Жером"` and `"name:sr-Latn:x-translit": "Sen Žerom"`, and `tags` is the feature's own tags plus `added`.
+`pg` is the PostgreSQL client for Node.js (`npm install pg`). With a Quebec database of Setup, `location` is `{ chain: [{ id: "R7698652" }, { id: "R7698648" }, { id: "R8098885" }, { id: "R61549", defaultLanguage: "fr" }, { id: "R1428125", defaultLanguage: "en" }], countryCode: "ca" }`: the town, its regional county, its region, Quebec and Canada. Quebec's `default_language=fr` makes `name` French. Then `noPrimarySource === false`, `added` holds 52 `:x-translit` keys, among them `"name:fr:x-translit": "Saint-Jérôme"`, `"name:ru:x-translit": "Сен-Жером"` and `"name:sr-Latn:x-translit": "Sen Žerom"`, and `tags` is the feature's own tags plus `added`.
 
 To fill many features, locate them, then pass them to `transliterateFeatures` a few hundred at a time (`myFeatures` stands for your own list of features with their coordinates):
 
@@ -441,44 +419,24 @@ for (const { feature, lat, lon } of myFeatures) {
 const { features, skipped, warnings } = await transliterateFeatures(located);
 ```
 
-`features[i]` belongs to `located[i]`. One call asks for each language pair once, for every feature in the list, so a list of 500 is about 7 times as fast as 500 calls of `transliterateFeature` (about 380 against 55 features a second on a laptop, one thread). A feature without coordinates gets `{ chain: [] }` as its location.
+`features[i]` belongs to `located[i]`. One call asks for each language pair once, for every feature in the list, so a list of 500 is about 7 times as fast as 500 calls of `transliterateFeature` (about 380 against 55 features a second on a laptop, one thread). A feature without coordinates gets `{ chain: [] }` as its location. A point inside an area feature, such as PostGIS's `ST_PointOnSurface`, serves as its coordinates.
 
 `planFeature`, `transliterateFeature` and `transliterateFeatures` do **not** check scope (see What it writes): they handle any feature they are given. Pass only the features you want filled.
 
 ### `createLocator(options)`
 
-It returns `locate(lat, lon, signal?)`, which resolves to the feature's location, `{ chain, countryCode? }` (below).
+It returns `locate(lat, lon)`, which resolves to the feature's location, `{ chain, countryCode? }` (below).
 
-- `nominatimUrl` (required): the base URL of your Nominatim, imported with the `extratags` style (Setup, step 3); with another style no boundary has a `default_language`. Use your own Nominatim, as for a run: each feature costs a `/reverse` request, and the public `nominatim.openstreetmap.org` allows at most one request per second.
-- `findCountryBoundary` (optional): `async (countryCode) => ({ id, defaultLanguage? })`, or `undefined` when there is none. Nominatim gives the country without its OSM ID, so a run finds the country's boundary relation in the database. Without this option the chain has no country item, and only the country code is used. The result then differs from a run's only for a feature that no nearer boundary gives a `default_language`, in a country whose relation has one. With the database of Setup:
+- `client` (required): one open connection to a database of Setup, such as a `pg.Client`. Any object whose `query(text, values)` resolves to `{ rows }` on a single session works; the package itself does not depend on `pg`.
 
-  ```ts
-  import pg from "pg";
+The first `locate` builds the boundary index, as a run does at its start (see Checks the tool makes): it copies the administrative boundaries of `features` and the `country_osm_grid` table into temporary tables of that connection, with an index, leaving out the boundaries whose shape is invalid, and takes about 10 seconds on Quebec. Every later call is one quick query (about a millisecond). So:
 
-  const pool = new pg.Pool({ connectionString: "postgresql://localhost/osm" });
-  const findCountryBoundary = async (countryCode: string) => {
-    const { rows } = await pool.query(
-      `SELECT osm_id, tags->>'default_language' AS default_language FROM features
-       WHERE osm_type = 'R' AND tags->>'boundary' = 'administrative' AND btrim(tags->>'admin_level') = '2'
-         AND (upper(btrim(tags->>'ISO3166-1:alpha2')) = $1 OR upper(btrim(tags->>'ISO3166-1')) = $1)
-       ORDER BY osm_id LIMIT 1`,
-      [countryCode.toUpperCase()],
-    );
-    if (rows.length === 0) return undefined;
-    const id = `R${rows[0].osm_id}`;
-    return rows[0].default_language === null
-      ? { id }
-      : { id, defaultLanguage: rows[0].default_language };
-  };
-  ```
+- Make one locator per connection and reuse it. A second locator on the same connection builds the index again.
+- Give it one connection, not a `pg.Pool`: temporary tables are seen only by the connection that made them. When a pool hands the queries to different connections, the call fails with an error that says so.
+- The index is what the tables held when it was built; later changes to `features` don't reach it. Make a new locator to see them.
+- Calls may overlap; the connection answers them one at a time.
 
-- `warn` (optional): `(line) => void`, called with a line for each retry (below), and with one when a retried request is answered. Left out, retries are silent.
-- `retryDelaysMs` (optional): the waits before each retry, in milliseconds (below). `[]` means no retry: fail at once.
-- `fetch` (optional): a `fetch` to use instead of Node's own.
-
-Make one locator and reuse it: it remembers boundary details, `default_language` values and country boundaries, so only `/reverse` is asked for every feature.
-
-Nominatim hiccups are retried as in a run (see Stopping, resuming, restarting): a request that can't connect, times out or gets HTTP 429 or 5xx is tried again, by default 10 times over about 5 minutes (`retryDelaysMs` changes that). After that `locate` rejects with a `NominatimUnavailableError` (exported), which means "try again later". Any other failure rejects with a plain `Error`. When `signal` is aborted, `locate` stops at once and rejects with the signal's reason. A point where Nominatim has no data gives `{ chain: [] }`.
+A point outside every boundary and every country gives `{ chain: [] }`. Coordinates that are not finite numbers reject with a `RangeError`; a failed query rejects with the database's error.
 
 ### `transliterateFeatures(list, options?)` and `transliterateFeature(feature, location, options?)`
 
@@ -507,8 +465,8 @@ A name whose transliteration fails is skipped and counted, never a rejection; th
 
 `{ chain, countryCode? }`, which `locate` builds. To build one yourself:
 
-- `chain`: the administrative boundaries containing the feature, **nearest first**, the country last. `id` is the OSM type letter and ID, like `R61549`; `defaultLanguage` is the boundary's raw `default_language` tag, when it has one.
-- `countryCode`: the lower-case ISO 3166-1 alpha-2 code, used when no boundary has a `default_language`.
+- `chain`: the administrative boundaries containing the feature, **nearest first** (the highest `admin_level` first), the country last. `id` is the OSM type letter and ID, like `R61549`; `defaultLanguage` is the boundary's raw `default_language` tag, when it has one.
+- `countryCode`: the lower-case ISO 3166-1 alpha-2 code of the feature's country, used when no boundary has a `default_language`.
 - `{ chain: [] }` means "location unknown": the feature's own tags decide alone.
 
 ### `planFeature(feature, location, options?)`
@@ -532,15 +490,15 @@ npm ls transliterate-any-to-any
 ### Exports
 
 - Functions: `createLocator`, `transliterateFeatures`, `transliterateFeature`, `planFeature`.
-- Values: `SUPPORTED_LANGUAGES` (the 52 codes, in the order of Supported languages) and the `NominatimUnavailableError` class.
-- Types: `Feature`, `OsmType`, `FeatureLocation`, `BoundaryChainItem`, `PipelineOptions`, `Language`, `LocatedFeature`, `FeaturesTransliteration`, `FeatureNames`, `FeatureTransliteration`, `SkippedNames`, `PipelineResult`, `Fill`, `DirectWrite`, `LocatorOptions`, `Locate`, `FindCountryBoundary`, `CountryBoundary`, `Fetch`.
+- Values: `SUPPORTED_LANGUAGES` (the 52 codes, in the order of Supported languages).
+- Types: `Feature`, `OsmType`, `FeatureLocation`, `BoundaryChainItem`, `PipelineOptions`, `Language`, `LocatedFeature`, `FeaturesTransliteration`, `FeatureNames`, `FeatureTransliteration`, `SkippedNames`, `PipelineResult`, `Fill`, `DirectWrite`, `LocatorOptions`, `LocatorClient`, `Locate`.
 
 The database, export and worker-pool code is internal; the CLI is its only consumer.
 
 ## Notes for AI agents
 
 - Never point the tool at a database whose current state you need to keep. Copy it first (`createdb -T osm osm_copy`, with no other session connected to `osm`), or use a fresh import.
-- Decide what to do after a run from its exit code: 0 done, 1 fix something first, 2 fix the command, 3 rerun later (it resumes). Lines on stderr ending in `retry <n> of 10 in <wait>` are not errors; the run is waiting for Nominatim.
+- Decide what to do after a run from its exit code: 0 done, 1 fix something first, 2 fix the command, 3 rerun later (it resumes).
 - A run on a real extract takes a long time. To check that things work, run it in the background, watch the progress lines on stderr (or `osm_transliterator_checkpoint`), then stop it with SIGINT or SIGTERM: it saves its position and prints the summary. Stopping is safe.
 - To check that a run kept existing values, snapshot a random 1% of the rows before it:
 
@@ -563,7 +521,6 @@ The first: every value is still there. The second: every key added is a `:x-tran
 - To use the names outside the database, run `osm-transliterator export` after a run has finished with exit 0. The export only reads the database.
 - After a run, `osm_transliterator_checkpoint` still exists. Check `SELECT count(*) FROM osm_transliterator_checkpoint;`, which is `0` after a clean finish; don't test whether the table exists.
 - In zsh, write out every flag; don't store several flags in one variable.
-- To read Nominatim JSON with `grep`, allow a space after the colon (`'"key": *"[^"]*"'`), or use `jq`.
 - Homebrew's `postgresql@N` is keg-only: put `$(brew --prefix)/opt/postgresql@N/bin` on `PATH` (`/opt/homebrew/...` on Apple Silicon, `/usr/local/...` on Intel) before using `psql`, `createdb` or `pg_ctl`.
 - Don't do a real run with npx alone, outside a folder install: npx may switch to a newer version before a resume, which the tool then refuses (exit 1). Use an installed copy (see Install).
 - npm 11 replaces any UUID in its output with `***`. So when npm's global folder has a UUID in its path (for example a per-session temporary folder set as npm's `prefix`), `$(npm root -g)` gives a broken path. Check it with `ls` before passing it to osm2pgsql.
@@ -571,25 +528,24 @@ The first: every value is still there. The second: every key added is a `:x-tran
 
 ## Development
 
-| Command                                                        | What it does                                                                     |
-| -------------------------------------------------------------- | -------------------------------------------------------------------------------- |
-| `npm run build`                                                | Build `dist/` with tsdown (`index.mjs`, `cli.mjs`, `transliteration-worker.mjs`) |
-| `npm run typecheck`                                            | Type-check with `tsc`                                                            |
-| `npm run lint`                                                 | ESLint, no warnings allowed                                                      |
-| `npm run format:check`                                         | Prettier check                                                                   |
-| `npm run test:run`                                             | Unit tests, once (`npm test` starts watch mode)                                  |
-| `NOMINATIM_URL=http://localhost:8080 npm run test:integration` | Build, then integration tests                                                    |
+| Command                    | What it does                                                                     |
+| -------------------------- | -------------------------------------------------------------------------------- |
+| `npm run build`            | Build `dist/` with tsdown (`index.mjs`, `cli.mjs`, `transliteration-worker.mjs`) |
+| `npm run typecheck`        | Type-check with `tsc`                                                            |
+| `npm run lint`             | ESLint, no warnings allowed                                                      |
+| `npm run format:check`     | Prettier check                                                                   |
+| `npm run test:run`         | Unit tests, once (`npm test` starts watch mode)                                  |
+| `npm run test:integration` | Build, then integration tests                                                    |
 
 Integration tests need:
 
 - a local PostgreSQL with PostGIS that the current OS user reaches without a password, as a superuser (the tests create their own temporary databases, enable PostGIS in them, and drop them);
-- `osm2pgsql` and `osmium` on `PATH`;
-- `NOMINATIM_URL` pointing at a Nominatim built from a Quebec extract (the tests use Quebec places). Without it, two test files fail with `Set NOMINATIM_URL to the Task 10 Nominatim instance`.
+- `osm2pgsql` and `osmium` on `PATH`.
 
 Layout:
 
 - `src/core/`: the pure algorithm.
-- `src/adapter/`: PostgreSQL, Nominatim, the worker pool, osmium and the OPL and PBF formats.
+- `src/adapter/`: PostgreSQL and the boundary lookup in it, the worker pool, osmium and the OPL and PBF formats.
 - `src/main.ts`, `src/cli.ts`, `src/cli-common.ts`: the CLI; `src/export.ts`: its export command.
 - `import/features.lua`: the osm2pgsql config.
 - `test/`: fixtures and the test schema (`test/setup.sql`).
