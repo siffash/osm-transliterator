@@ -7,7 +7,9 @@ tables.features = osm2pgsql.define_table{
         { column = 'tags', type = 'jsonb' },
         { column = 'geom', type = 'geometry', projection = 4326 },
     },
-    indexes = {}
+    indexes = {
+        { column = 'geom', method = 'gist' }
+    },
 }
 
 local function is_kept(tags)

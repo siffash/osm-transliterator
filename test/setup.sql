@@ -7,6 +7,7 @@ CREATE TABLE features (
     geom     geometry(Geometry, 4326)
 );
 CREATE INDEX ON features USING btree (osm_type, osm_id);
+CREATE INDEX ON features USING gist (geom);
 
 CREATE TABLE osm2pgsql_properties (
     property text NOT NULL PRIMARY KEY,

@@ -14,7 +14,9 @@ tables.features = osm2pgsql.define_table{
         { column = 'tags', type = 'jsonb' },
         { column = 'geom', type = 'geometry', projection = 4326 },
     },
-    indexes = {}
+    indexes = {
+        { column = 'geom', method = 'gist' }
+    },
 }
 
 local function is_kept(tags)
@@ -83,7 +85,7 @@ What it does, and what must stay true if it is ever edited:
 - `ids = { type = 'any', … }` makes `osm2pgsql` fill both `osm_id` and `osm_type`, for nodes, ways and relations alike.
 - `projection = 4326` is required, not a style choice (Section 6). Task 10's smoke test guards this.
 - `create_index = 'always'` forces the `(osm_type, osm_id)` index even under the `--slim --drop` import (Task 10).
-- `indexes = {}` switches off the GIST index on `geom` that `osm2pgsql` would otherwise add (Section 6). The id index is still built, so `features` has exactly one index, the same as `test/setup.sql` (Task 10's smoke test checks both).
+- The GiST index on `geom` supports spatial queries against `features` (Section 6). Task 10 checks both indexes against `test/setup.sql`.
 - Only objects with a `name` or a `name:*` key, or with `boundary=administrative`, are imported; every other object is skipped. That keeps every row a run reads (its scope needs a `name` or `name:*` key, Section 4), every boundary the boundary index copies (Section 7.1, named or not), and every row the export compares (those with a `name:*` key, Section 8). It leaves out the bulk of an extract (unnamed buildings, roads, address points and the like), which no part of the tool reads.
 - Nodes become points. Ways become lines, unless they are closed and `is_area` says they are an area: those become polygons. `is_area` honours an explicit `area=yes` or `area=no` first. Otherwise the tag rules decide: roads, railways, rivers, barriers, runways, running tracks, city walls, piers and the like stay lines, and everything else is an area, a closed `natural=coastline` (an island) and a closed `boundary=administrative` way included. Unlike osm2pgsql's example configs, which list the _area_ keys, this config lists the _linear_ keys and values, because every other in-scope class (Section 4) is drawn as an area. When unsure whether a value is linear, storing an area as a line is the smaller error (Section 6).
 - Relations are kept only for `type=boundary`, `type=multipolygon` and `type=waterway`; anything else is skipped.
@@ -100,6 +102,7 @@ CREATE TABLE features (
     geom     geometry(Geometry, 4326)
 );
 CREATE INDEX ON features USING btree (osm_type, osm_id);
+CREATE INDEX ON features USING gist (geom);
 ```
 
 - It gives the tests the same `features` table the Lua config builds, without `osm2pgsql`. Task 10's smoke test catches any difference.

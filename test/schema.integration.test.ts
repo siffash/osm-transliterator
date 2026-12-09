@@ -207,10 +207,13 @@ describe("features table: osm2pgsql import vs test/setup.sql", () => {
     expect(await geometryColumnsOf(setup)).toEqual(expected);
   });
 
-  it("has exactly the one (osm_type, osm_id) btree index in both", async () => {
-    const onlyIdIndex = [{ method: "btree", columns: ["osm_type", "osm_id"] }];
-    expect(await indexesOf(imported)).toEqual(onlyIdIndex);
-    expect(await indexesOf(setup)).toEqual(onlyIdIndex);
+  it("has the ID btree and geometry GiST indexes in both", async () => {
+    const expected = [
+      { method: "btree", columns: ["osm_type", "osm_id"] },
+      { method: "gist", columns: ["geom"] },
+    ];
+    expect(await indexesOf(imported)).toEqual(expected);
+    expect(await indexesOf(setup)).toEqual(expected);
   });
 
   it("has no trigger left on features", async () => {

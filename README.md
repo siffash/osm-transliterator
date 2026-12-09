@@ -56,6 +56,12 @@ Use this exact import config, which ships in the package; the tool depends on th
 psql -d osm -c 'SELECT count(*) FROM features;'
 ```
 
+The import creates a GiST index on `features.geom` for tile bounding-box queries. If you imported with an older config that omitted this index, add it once to the existing database:
+
+```sh
+psql -d osm -c 'CREATE INDEX CONCURRENTLY ON features USING gist (geom);'
+```
+
 ### 3. Load the country grid
 
 ```sh
