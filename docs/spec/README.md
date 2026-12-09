@@ -1,6 +1,6 @@
 # osm-transliterator — Spec
 
-Implementation spec, one file per section; this file holds the Terms and the index. "Plan" = `docs/plan/` (one file per task, index in `docs/plan/README.md`). Section, step and item numbers are stable: the plan cites them.
+Implementation spec, one file per section, followed by the user reference (Sections 9 and 10, which the README links to); this file holds the Terms and the index. "Plan" = `docs/plan/` (one file per task, index in `docs/plan/README.md`). Section, step and item numbers are stable: the plan cites them.
 
 ## Terms
 
@@ -31,3 +31,5 @@ Implementation spec, one file per section; this file holds the Terms and the ind
 - [7. Module Breakdown](07-modules.md)
 - [7.1 Interfaces between modules](07.1-interfaces.md)
 - [8. Export](08-export.md)
+- [9. Operations reference](09-operations.md)
+- [10. Library API](10-library-api.md)
