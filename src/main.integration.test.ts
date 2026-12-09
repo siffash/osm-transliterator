@@ -184,7 +184,7 @@ const runOptions = (extra: Partial<RunOptions> = {}): RunOptions => ({
 
 const parsedOptions = (...args: string[]): RunOptions => {
   const parsed = parseFlags(["--db-url", "unused", ...args]);
-  if (parsed.help) throw new Error("unexpected --help");
+  if (parsed.help || parsed.version) throw new Error("unexpected --help or --version");
   return parsed.options;
 };
 

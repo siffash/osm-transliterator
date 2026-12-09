@@ -1,5 +1,6 @@
 import os from "node:os";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { readInstalledPackages } from "./adapter/installed-packages";
 import { TransliteratorUnavailableError } from "./core/transliteration-engine";
 import { SUPPORTED_LANGUAGES } from "./core/language-resolver";
 import {
@@ -11,10 +12,12 @@ import {
   exitCodeForSignal,
   formatProgress,
   formatSummary,
+  formatVersion,
   HELD_UP_HINT_PERCENT,
   main,
   type MainIo,
   normalizeTargetLangs,
+  OWN_PACKAGE,
   parseFlags,
   RESUMED_NOTE,
   type RunSummary,
@@ -34,11 +37,12 @@ const ALL_FLAGS = [
   "--batch-size",
   "--concurrency",
   "--help",
+  "--version",
 ];
 
 const optionsOf = (...extra: string[]): CliOptions => {
   const parsed = parseFlags([...REQUIRED, ...extra]);
-  if (parsed.help) throw new Error("unexpected --help");
+  if (parsed.help || parsed.version) throw new Error("unexpected --help or --version");
   return parsed.options;
 };
 
@@ -285,6 +289,71 @@ describe("--help", () => {
   ])("works next to %s, without the required flags", async (_, args) => {
     expect(parseFlags(args)).toEqual({ help: true });
     expect(await runMain(args)).toEqual({ stdout: USAGE, stderr: "", exitCodes: [0] });
+  });
+});
+
+describe("--version", () => {
+  const installed = readInstalledPackages();
+  const own = installed.find(item => item.startsWith(`${OWN_PACKAGE}@`));
+
+  it("prints this package's version first, then the packages a resume compares, and exits 0", async () => {
+    const result = await runMain(["--version"]);
+    expect(result).toEqual({ stdout: formatVersion(installed), stderr: "", exitCodes: [0] });
+    expect(result.stdout.split("\n")[0]).toBe(
+      `osm-transliterator ${own?.slice(OWN_PACKAGE.length + 1)}`,
+    );
+    expect(result.stdout).toMatch(/^ {2}transliterate-any-to-any \d+\.\d+\.\d+$/m);
+    expect(result.stdout).not.toMatch(/^ {2}pg /m);
+  });
+
+  it.each([
+    ["an unknown flag", ["--verbose", "--version"]],
+    ["an invalid value", ["--batch-size", "0", "--version"]],
+    ["a stray positional argument", ["extra", "--version"]],
+    ["the required flags", [...REQUIRED, "--version"]],
+  ])("works next to %s, without the required flags", async (_, args) => {
+    expect(parseFlags(args)).toEqual({ help: false, version: true });
+    const result = await runMain(args);
+    expect(result.stdout).toMatch(/^osm-transliterator \S+\n/);
+    expect(result.stderr).toBe("");
+    expect(result.exitCodes).toEqual([0]);
+  });
+
+  it("gives way to --help", () => {
+    expect(parseFlags(["--version", "--help"])).toEqual({ help: true });
+  });
+
+  it("is a stray argument after --", () => {
+    expect(() => parseFlags([...REQUIRED, "--", "--version"])).toThrow(
+      "Unexpected argument '--version'",
+    );
+  });
+
+  it("is not a flag of the subcommands", async () => {
+    expect((await runMain(["export", "--version"])).exitCodes).toEqual([2]);
+    expect((await runMain(["load-country-grid", "--version"])).exitCodes).toEqual([2]);
+  });
+});
+
+describe("formatVersion", () => {
+  it("lists every other package once, its versions joined, sorted by name", () => {
+    expect(
+      formatVersion(["osm-transliterator@2.0.0", "b@1.0.0", "@scope/a@3.1.0", "b@1.1.0"]),
+    ).toBe(
+      "osm-transliterator 2.0.0\n" +
+        "Packages that can change the names written: a run records them, and its resume\n" +
+        "refuses to go on if any of them changed:\n" +
+        "  @scope/a 3.1.0\n" +
+        "  b 1.0.0 and 1.1.0\n",
+    );
+  });
+
+  it("prints one line when there is no other package", () => {
+    expect(formatVersion(["osm-transliterator@2.0.0"])).toBe("osm-transliterator 2.0.0\n");
+  });
+
+  it("fails without this package", () => {
+    expect(() => formatVersion(["b@1.0.0"])).toThrow("osm-transliterator is not among");
   });
 });
 

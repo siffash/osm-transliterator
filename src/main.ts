@@ -62,7 +62,10 @@ export type CliOptions = {
   concurrency: number;
 };
 
-export type ParsedArgs = { help: true } | { help: false; options: CliOptions };
+export type ParsedArgs =
+  | { help: true }
+  | { help: false; version: true }
+  | { help: false; version: false; options: CliOptions };
 
 export const DEFAULT_BATCH_SIZE = 500;
 export const DEFAULT_CONCURRENCY = 4;
@@ -91,13 +94,15 @@ Flags:
   --concurrency <n>              Worker threads for transliteration only; 1 = no worker
                                  threads (default: ${DEFAULT_CONCURRENCY})
   --help                         Print this usage and exit
+  --version                      Print the version of osm-transliterator and of the
+                                 packages a resume must find unchanged, and exit
 
 A progress line goes to stderr every 30 seconds. Ctrl+C (or SIGTERM) stops after the
 current feature, saves the position and prints the summary; a second Ctrl+C stops
 at once.
 
 Exit codes:
-  0    finished, or --help
+  0    finished, or --help or --version
   1    stopped by an error that needs a fix before rerunning
   2    invalid flags, or flags that differ from the saved checkpoint
   3    the database could not be reached, or another session kept features
@@ -142,7 +147,9 @@ const parsePositiveInteger = (flag: string, value: string | undefined, fallback:
 };
 
 export const parseFlags = (args: readonly string[]): ParsedArgs => {
-  if (endOfFlags(args).includes("--help")) return { help: true };
+  const flags = endOfFlags(args);
+  if (flags.includes("--help")) return { help: true };
+  if (flags.includes("--version")) return { help: false, version: true };
   const { values, tokens } = parseArgs({
     args: [...args],
     strict: true,
@@ -169,7 +176,7 @@ export const parseFlags = (args: readonly string[]): ParsedArgs => {
     const targetLangs = normalizeTargetLangs(targetLangsFlag);
     if (targetLangs) options.targetLangs = targetLangs;
   }
-  return { help: false, options };
+  return { help: false, version: false, options };
 };
 
 export type RunOptions = Pick<
@@ -381,6 +388,25 @@ const packageChanges = (saved: readonly string[], current: readonly string[]): s
       name =>
         `package ${name}: was ${describeVersions(before.get(name))}, now ${describeVersions(after.get(name))}`,
     );
+};
+
+export const OWN_PACKAGE = "osm-transliterator";
+
+export const formatVersion = (packages: readonly string[]): string => {
+  const byName = versionsByName(packages);
+  const own = byName.get(OWN_PACKAGE);
+  if (own === undefined) throw new Error(`${OWN_PACKAGE} is not among the installed packages`);
+  const others = [...byName.keys()]
+    .filter(name => name !== OWN_PACKAGE)
+    .sort()
+    .map(name => `  ${name} ${describeVersions(byName.get(name))}\n`);
+  return (
+    `${OWN_PACKAGE} ${describeVersions(own)}\n` +
+    (others.length === 0
+      ? ""
+      : "Packages that can change the names written: a run records them, and its resume\n" +
+        `refuses to go on if any of them changed:\n${others.join("")}`)
+  );
 };
 
 const SKIP_KEYS = ["wholeFeature", "validation", "emptyResult", "transliterationError"] as const;
@@ -918,20 +944,30 @@ export const main = async (
     await mainLoadCountryGrid(args.slice(1), io);
     return;
   }
-  let options: CliOptions;
+  let parsed: ParsedArgs;
   try {
-    const parsed = parseFlags(args);
-    if (parsed.help) {
-      io.stdout(USAGE);
-      io.setExitCode(EXIT_CODES.ok);
-      return;
-    }
-    options = parsed.options;
+    parsed = parseFlags(args);
   } catch (error) {
     io.stderr(`Error: ${errorMessage(error)}\nRun with --help to see the usage.\n`);
     io.setExitCode(EXIT_CODES.usage);
     return;
   }
+  if (parsed.help) {
+    io.stdout(USAGE);
+    io.setExitCode(EXIT_CODES.ok);
+    return;
+  }
+  if (parsed.version) {
+    try {
+      io.stdout(formatVersion(readInstalledPackages()));
+      io.setExitCode(EXIT_CODES.ok);
+    } catch (error) {
+      io.stderr(`Error: ${errorMessage(error)}\n`);
+      io.setExitCode(EXIT_CODES.failed);
+    }
+    return;
+  }
+  const { options } = parsed;
   let postgres: PostgresAdapter | undefined;
   let pool: TransliterationPool | undefined;
   const stopping = new AbortController();

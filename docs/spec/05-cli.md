@@ -10,6 +10,7 @@ One command, run with the flags below, and two subcommands, each given as the fi
 | `--batch-size <n>`                      | Features per batch: a batch's names are transliterated and written together, in one statement, and the position is saved after each batch (Sections 3 and 3.3) | 500      |
 | `--concurrency <n>`                     | Worker threads for transliteration only; database writes are always one at a time (Section 3.3). `1` = no worker threads                                       | 4        |
 | `--help`                                | Print a short usage of these flags, a line for each subcommand, and exit immediately, before any flag validation                                               | —        |
+| `--version`                             | Print the version of this package and of the packages a resume compares (below), and exit immediately, before any flag validation; `--help` wins over it       | —        |
 
 **`--db-url`**: a PostgreSQL connection string, read by `pg-connection-string` as `pg` reads it, for the run and both subcommands.
 
@@ -31,13 +32,19 @@ One command, run with the flags below, and two subcommands, each given as the fi
 - Transliteration sets the pace: finding the boundaries costs about 45 milliseconds per 1,000 features, half a minute for all of Quebec. More workers help while a core is free for each. Measured on Quebec on an 8-core machine that also ran PostgreSQL (the first 3 minutes of a run, in features/second and peak memory): `1`: 265, 0.6 GB; `2`: 471, 0.9 GB; `3`: 564, 1.1 GB; `4`: 704, 1.3 GB; `8`: 805, 2.0 GB. A whole run at `2` took 20 minutes (560 features/second on average).
 - The default is 4: about 1.5 times as fast as 2 for 0.4 GB more, and still within the cores and memory of an ordinary laptop. It does not follow the number of cores, because every worker costs memory, and the database and other programs need cores too. The progress lines say when transliteration holds the run up, and suggest one more worker while a core is left ("Progress" below).
 
+**`--version`**: a resume refuses changed installed packages (Section 3, "Checkpointing"), so the operator can see what a run will record before starting it, and compare it with what an unfinished run recorded.
+
+- stdout: `osm-transliterator <version>` on the first line, for scripts. Then, unless there are none, `Packages that can change the names written: a run records them, and its resume` / `refuses to go on if any of them changed:` and one line per other package of `adapter/installed-packages` (Section 7), indented by two spaces, as `<name> <version>` (a package installed in two versions gets both, as `1.0.0 and 1.1.0`), sorted by name.
+- Only the main command has it: after `export` or `load-country-grid` it is an unknown flag (exit 2). After `--` it is a stray argument, as `--help` is.
+- Failing to read the installed packages is exit 1.
+
 **Other validation, errors and exit codes.**
 
 - `--batch-size` and `--concurrency` must be whole numbers of at least 1. Anything else is a startup error that names the flag, before the database is touched.
 - Unknown flags and stray positional arguments are errors. `export` and `load-country-grid` count as subcommands only as the first argument; anywhere else they are stray arguments.
 - Error messages go to stderr.
 - Exit codes, so that a wrapper script can tell what to do next. Skips never change the exit code.
-  - **0**: a clean finish, or `--help`.
+  - **0**: a clean finish, `--help` or `--version`.
   - **1**: a failure that stops the run (Section 3) and needs a fix before a rerun, because a rerun would most likely stop at the same place: a failed database write, a failed boundary query, a failed worker pool, an error from `planFeature`, a failed setup check or changed inputs (Section 3, "Setup checks" and "Checkpointing": another run holding the lock, another session writing to `features`, no usable osm2pgsql import, inputs that differ from the saved checkpoint's or changed during the run), or anything else not listed under 3.
   - **2**: the command line is wrong: invalid flags, or a flag mismatch with the saved checkpoint. No names were written.
   - **3**: the database could not be reached: a lost or refused database connection (a system error such as `ECONNREFUSED`, `ECONNRESET`, `ETIMEDOUT`, `EAI_AGAIN` or `ENOTFOUND`, or `ENOENT` from `connect`, which is how a refused Unix socket fails; SQLSTATE class `08` except `08P01` (a protocol violation, which a rerun would hit again), `57P01`–`57P03`, `53300`, or `55P03` (`features` stayed locked by another session past the lock timeout, Section 3, setup checks 3 and 4); or `pg`'s own lost-connection and connection-timeout errors, anywhere in the error's cause chain). This includes losing any of the run's own three connections, which hold the run lock, `features` and the boundary index (Section 3, setup checks 1, 3 and 4). The checkpoint is kept, so rerunning the same command later continues from the last saved position; stderr says so after the error. A wrapper that reruns on 3 should cap how often it does: a wrong host or port also gives 3. `ENOTFOUND` counts as unreachable on purpose: a container name stops resolving while its container restarts.

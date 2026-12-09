@@ -13,7 +13,9 @@ import {
   type ThrowawayDatabase,
   throwawayDatabases,
 } from "../test/throwaway-db";
+import { readInstalledPackages } from "./adapter/installed-packages";
 import { createPostgresAdapter, LOCATOR_APPLICATION, LOCK_APPLICATION } from "./adapter/postgres";
+import { formatVersion } from "./main";
 
 const CLI = fileURLToPath(new URL("../dist/cli.mjs", import.meta.url));
 const PROCESS_TIMEOUT_MS = 60_000;
@@ -479,4 +481,15 @@ describe("the built CLI as a child process", () => {
     },
     PROCESS_TIMEOUT_MS + 10_000,
   );
+});
+
+describe("--version of the built command", () => {
+  it("lists the same packages as a run records, and exits 0", async () => {
+    const result = await runCli(["--version"]);
+    expect(result).toMatchObject({
+      code: 0,
+      stdout: formatVersion(readInstalledPackages()),
+      stderr: "",
+    });
+  });
 });
