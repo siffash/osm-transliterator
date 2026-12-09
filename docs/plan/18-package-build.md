@@ -2,7 +2,7 @@
 
 Spec: [3 Algorithm](../spec/03-algorithm.md), [3.3 Fill missing languages](../spec/03.3-fill-missing-languages.md), [4 Feature scope](../spec/04-feature-scope.md)
 
-- [ ] `npm run typecheck` passes, and `npx tsdown` produces working ESM output with correct type declaration files (`dist/index.d.mts`).
+- [ ] `npm run type-check` passes, and `npx tsdown` produces working ESM output with correct type declaration files (`dist/index.d.mts`).
 - [ ] The built CLI file (`dist/cli.mjs`, the one `bin` points at) starts with `#!/usr/bin/env node` and is executable. tsdown keeps the line and marks the file executable by itself.
 - [ ] Test the package the way a user gets it, not just from source: run `npm pack`, install the resulting tarball into an empty folder, and run its `osm-transliterator` command there with `--help`. This also checks the `bin`, `exports` and `files` entries of `package.json`.
 - [ ] In the same folder, use it as a library from an `.mts` file: `createLocator` on a `pg.Client` connected to the Task 10 database, then `transliterateFeature`, gives the README's Saint-Jérôme result, and `transliterateFeatures` gives the same for it in a list; the file typechecks with `tsc` against the installed `dist/index.d.mts`; and importing the package does not load `pg` (`dist/index.mjs` and its chunk import only `transliterate-any-to-any` and `@baxvis/serbian-transliteration`).

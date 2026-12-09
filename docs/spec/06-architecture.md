@@ -2,7 +2,7 @@
 
 - **Language**: TypeScript, two versions side by side (plan Task 1):
   - TypeScript 6 is the `typescript` package (an alias of `@typescript/typescript6`), which tsdown uses to build the type declarations.
-  - TypeScript 7 (`@typescript/native`, an alias of `typescript@7`) provides `tsc`. Neither tsdown nor vitest checks types, so type checking is its own step: `tsc`, run as `npm run typecheck`.
+  - TypeScript 7 (`@typescript/native`, an alias of `typescript@7`) provides `tsc`. Neither tsdown nor vitest checks types, so type checking is its own step: `tsc`, run as `npm run type-check`.
 - **Runtime**: Node.js, latest version, ESM.
 - **osm2pgsql**: latest version; at least 1.9, the first to write the `osm2pgsql_properties` table whose `current_timestamp` Section 3's setup check 2 reads and the checkpoint stores.
 - **`docs/tested-with.md`** (written in plan Task 10 and updated whenever something changes) records the exact versions the tool is built and tested against: Node.js, osm2pgsql, PostgreSQL, PostGIS, GEOS and osmium, plus where the country grid came from.

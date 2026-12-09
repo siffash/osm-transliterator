@@ -22,14 +22,13 @@ jobs:
         with:
           node-version: ${{ matrix.node-version }}
           cache: npm
-      # Node 22 bundles npm 10, which rejects this lockfile's optional TypeScript peers.
       - name: Set up npm 11 on Node 22
         if: matrix.node-version == '22.x'
         run: npm install --global npm@11.19.0
       - run: npm ci
       - run: npm run format:check
       - run: npm run lint
-      - run: npm run typecheck
+      - run: npm run type-check
       - run: npm run test:run
       - run: npm run build
 

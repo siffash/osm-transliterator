@@ -4,7 +4,7 @@ Build order for the spec in `docs/spec/`. Each task is in its own file in this f
 
 - "Section N" means the spec's Section N, in `docs/spec/` (one file per section).
 - Each task opens with a **Spec:** line linking every spec section it cites. Before starting a task, read those files and `docs/spec/README.md` (Terms).
-- Each task names what to build and the tests to write before moving on. Run `npm run typecheck` and `npx vitest run` at the end of every task (Task 1 sets them up); a task's `*.integration.test.ts` tests run through `npm run test:integration` instead (Task 1).
+- Each task names what to build and the tests to write before moving on. Run `npm run type-check` and `npx vitest run` at the end of every task (Task 1 sets them up); a task's `*.integration.test.ts` tests run through `npm run test:integration` instead (Task 1).
 - Library results quoted here were observed with the latest versions of `transliterate-any-to-any` and `@baxvis/serbian-transliteration`.
 
 ## Phase 0 — Setup & Validation
