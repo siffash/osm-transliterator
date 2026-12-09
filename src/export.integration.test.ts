@@ -330,7 +330,7 @@ describe("runExport", () => {
       const runLock = await other.lockRun();
       expect(runLock.acquired).toBe(true);
       await expect(runExport(optionsFor(nextOutput()), { postgres, osmium })).rejects.toThrow(
-        /^Another osm-transliterator run or export is already working on this database \(PostgreSQL backend pid \d+\)\./,
+        /^Another osm-transliterator run, export or country grid load is already working on this database \(PostgreSQL backend pid \d+\)\./,
       );
       if (runLock.acquired) await runLock.release();
       const first = await postgres.lockExport();

@@ -1,6 +1,6 @@
 # 5. CLI
 
-One command, run with the flags below, and one subcommand, `export`, given as the first argument, with flags of its own (Section 8):
+One command, run with the flags below, and two subcommands, each given as the first argument, with flags of its own: `export` (Section 8) and `load-country-grid` (below):
 
 | Flag                                    | Purpose                                                                                                                                                        | Default  |
 | --------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- |
@@ -8,10 +8,10 @@ One command, run with the flags below, and one subcommand, `export`, given as th
 | `--include-poi`                         | Also process POI classes (Section 4)                                                                                                                           | off      |
 | `--target-langs <comma-separated list>` | Restrict output to a subset of the 52                                                                                                                          | all 52   |
 | `--batch-size <n>`                      | Features per batch: a batch's names are transliterated and written together, in one statement, and the position is saved after each batch (Sections 3 and 3.3) | 500      |
-| `--concurrency <n>`                     | Worker threads for transliteration only; database writes are always one at a time (Section 3.3). `1` = no worker threads                                       | 2        |
-| `--help`                                | Print a short usage of these flags, and a line for `export`, and exit immediately, before any flag validation                                                  | —        |
+| `--concurrency <n>`                     | Worker threads for transliteration only; database writes are always one at a time (Section 3.3). `1` = no worker threads                                       | 4        |
+| `--help`                                | Print a short usage of these flags, a line for each subcommand, and exit immediately, before any flag validation                                               | —        |
 
-**`--db-url`**: a PostgreSQL connection string, read by `pg-connection-string` as `pg` reads it, for both the run and `export`.
+**`--db-url`**: a PostgreSQL connection string, read by `pg-connection-string` as `pg` reads it, for the run and both subcommands.
 
 - Its password, when it has one, is used first; otherwise `PGPASSWORD`, which `pg` reads itself; otherwise, only when the server asks for one, the password file (`~/.pgpass`, or `PGPASSFILE`), read with `pgpass`. Unlike libpq, `pgpass` skips the file while `PGPASSWORD` is set, even to an empty string, and for a Unix socket it matches the host field against the socket directory only, where libpq also takes `localhost` for its default socket directory. The adapter reads the file itself, through `pg`'s `password` function, because `pg`'s own reading of it prints a deprecation warning on stderr.
 - When the server asks for a password and none of them has one, the error says to set `PGPASSWORD` or add a line to `~/.pgpass` (exit 1), instead of `pg`'s `client password must be a string`.
@@ -34,7 +34,7 @@ One command, run with the flags below, and one subcommand, `export`, given as th
 **Other validation, errors and exit codes.**
 
 - `--batch-size` and `--concurrency` must be whole numbers of at least 1. Anything else is a startup error that names the flag, before the database is touched.
-- Unknown flags and stray positional arguments are errors. `export` counts as the subcommand only as the first argument; anywhere else it is a stray argument.
+- Unknown flags and stray positional arguments are errors. `export` and `load-country-grid` count as subcommands only as the first argument; anywhere else they are stray arguments.
 - Error messages go to stderr.
 - Exit codes, so that a wrapper script can tell what to do next. Skips never change the exit code.
   - **0**: a clean finish, or `--help`.
@@ -71,3 +71,10 @@ Progress: 1,500,000 of 12,000,000 features (12.5%), 250 features/second, about 1
   - Above 1, it is the time the loop waits for the batch before to finish (Section 3, "Checkpointing") while that batch is still being transliterated. The wait for its write and save is not counted.
   - It suggests no more workers than the machine has cores (`os.availableParallelism()`): when `--concurrency` is already that many or more, the line ends `(transliteration held it up 65% of the time; this machine has no core free for another worker)` instead. Other programs on the machine may still use the cores, so another worker helps only if a core is really free.
   - In the setup measured under `--concurrency` above, over the first 3 minutes of a run, the lines said 90–96% at `1`, 46–84% at `2`, 40–82% at `3`, 42–80% at `4` and 34–65% at `8`: at every value, transliteration sets the pace. At `8` on that 8-core machine it suggests no more workers.
+
+**`load-country-grid`** loads the country grid (Section 6) into `country_osm_grid`, so that setup needs no Python. Its flags, parsed with the same rules as `export`'s: `--db-url` (required), `--wheel <file>` (optional), `--help`.
+
+- On its own connection (`osm-transliterator load-country-grid`) it first takes the run lock in shared mode (`pg_try_advisory_lock_shared`, Section 3, setup check 1), and releases it once loaded or failed: while a run holds the lock it stops at once, and no run can start while it loads. It then checks that the database has PostGIS, no `country_osm_grid` (neither in `public` nor anywhere on the `search_path`, where runs look for it) and no checkpoint row (an unfinished run recorded that there was no grid, and would refuse to resume once one is loaded, Section 3, "Frozen inputs"). Each of these failures stops it before anything is downloaded (exit 1). It never drops or replaces the table.
+- It then reads the `nominatim-db` 5.3.3 wheel, from `--wheel` or by downloading its pinned PyPI URL with `fetch`, and refuses it unless its SHA-256 is the pinned one (exit 1). From the wheel (a zip file) it reads `nominatim_db/resources/country_osm_grid.sql.gz`, gunzips it, takes the data date from its header and the rows from its `COPY … FROM stdin` block, all in memory.
+- In one transaction (`lock_timeout` 10 seconds) it takes a transaction-level advisory lock of its own (`pg_advisory_xact_lock`, key `osmtgrid`), so that two loads at once wait for each other and the second finds the table instead of failing on PostgreSQL's catalog, then checks again, creates the table as Nominatim's file does (`country_code varchar(2)`, `area double precision`, `geometry geometry`), inserts the rows 500 at a time, creates `idx_country_osm_grid_geometry` (GiST), runs `ANALYZE` and commits. Any error or a stop signal rolls it back, so nothing is left behind.
+- stdout: `Loaded country_osm_grid: <n> rows from nominatim-db 5.3.3, data as of <date>.` Exit codes: 0, 1 as above, 2 for invalid flags, 3 when the database or PyPI cannot be reached (a system error from the download is kept in the cause chain) or PyPI answers 5xx or 429, 130 or 143 on SIGINT or SIGTERM.

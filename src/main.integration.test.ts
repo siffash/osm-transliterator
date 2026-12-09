@@ -594,7 +594,8 @@ describe("run", () => {
       ]);
       expect(NO_COUNTRY_GRID_WARNING).toBe(
         "This database has no country_osm_grid table, so a feature outside every complete country " +
-          "boundary in features gets no country (README, Setup step 3).",
+          "boundary in features gets no country. Load it with osm-transliterator load-country-grid " +
+          "(README, Setup step 3).",
       );
     });
   });
@@ -799,7 +800,7 @@ describe("run", () => {
         const locator = fakeLocator(FIVE_VILLAGES);
         const error = await rejection(run(runOptions(), depsFor(postgres, locator)));
         expect(error.message).toBe(
-          `Another osm-transliterator run or export is already working on this database (PostgreSQL backend pid ${rows[0].pid}). ` +
+          `Another osm-transliterator run, export or country grid load is already working on this database (PostgreSQL backend pid ${rows[0].pid}). ` +
             "A run needs the database to itself, and an export cannot start while a run is going: " +
             "wait for it to finish, or stop it, then rerun.",
         );
@@ -821,7 +822,7 @@ describe("run", () => {
         const locator = fakeLocator(FIVE_VILLAGES);
         const error = await rejection(run(runOptions(), depsFor(postgres, locator)));
         expect(error.message).toMatch(
-          /^Another osm-transliterator run or export is already working on this database \(PostgreSQL backend pid \d+\)\./,
+          /^Another osm-transliterator run, export or country grid load is already working on this database \(PostgreSQL backend pid \d+\)\./,
         );
         expect(locator.calls).toEqual([]);
       } finally {

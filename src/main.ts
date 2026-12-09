@@ -39,6 +39,7 @@ import {
   UsageError,
 } from "./cli-common";
 import { EXPORT_USAGE_LINE, mainExport } from "./export";
+import { LOAD_COUNTRY_GRID_USAGE_LINE, mainLoadCountryGrid } from "./load-country-grid";
 import { type Feature, planFeature, type PipelineResult } from "./index";
 import { lookAhead } from "./look-ahead";
 
@@ -68,13 +69,15 @@ export const DEFAULT_CONCURRENCY = 4;
 
 export const USAGE = `Usage: osm-transliterator --db-url <connection-string> [options]
        ${EXPORT_USAGE_LINE}
+       ${LOAD_COUNTRY_GRID_USAGE_LINE}
 
 Fills in missing names of OpenStreetMap features in a PostgreSQL database, under
 name:<lang>:x-translit (name:sr-Latn:x-translit for Serbian), so they stay apart from
 human ones. The region of each feature comes from the administrative boundaries in the
-same table, and its country also from a country_osm_grid table loaded into the same
-database (see the README, Setup). The export command writes the names into a copy of
-the .osm.pbf file; see osm-transliterator export --help.
+same table, and its country also from a country_osm_grid table, which the
+load-country-grid command loads into the same database once (see osm-transliterator
+load-country-grid --help). The export command writes the names into a copy of the
+.osm.pbf file; see osm-transliterator export --help.
 
 Flags:
   --db-url <connection-string>   PostgreSQL connection string (required); leave the
@@ -242,7 +245,8 @@ const INVALID_BOUNDARIES_LISTED = 20;
 
 export const NO_COUNTRY_GRID_WARNING =
   "This database has no country_osm_grid table, so a feature outside every complete country " +
-  "boundary in features gets no country (README, Setup step 3).";
+  "boundary in features gets no country. Load it with osm-transliterator load-country-grid " +
+  "(README, Setup step 3).";
 
 export const HELD_UP_HINT_PERCENT = 10;
 
@@ -908,6 +912,10 @@ export const main = async (
 ): Promise<void> => {
   if (args[0] === "export") {
     await mainExport(args.slice(1), io);
+    return;
+  }
+  if (args[0] === "load-country-grid") {
+    await mainLoadCountryGrid(args.slice(1), io);
     return;
   }
   let options: CliOptions;

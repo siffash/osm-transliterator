@@ -43,7 +43,7 @@ export const normalizeDate = (text: string): string | undefined => {
 
 export const lockedError = (holderPid: number | undefined): Error =>
   new Error(
-    "Another osm-transliterator run or export is already working on this database" +
+    "Another osm-transliterator run, export or country grid load is already working on this database" +
       (holderPid === undefined ? "" : ` (PostgreSQL backend pid ${holderPid})`) +
       ". A run needs the database to itself, and an export cannot start while a run is going: " +
       "wait for it to finish, or stop it, then rerun.",

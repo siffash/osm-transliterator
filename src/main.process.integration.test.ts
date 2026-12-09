@@ -320,7 +320,8 @@ describe("the built CLI as a child process", () => {
       expect(result.code).toBe(0);
       expect(result.stderr).toBe(
         "This database has no country_osm_grid table, so a feature outside every complete country " +
-          "boundary in features gets no country (README, Setup step 3).\n",
+          "boundary in features gets no country. Load it with osm-transliterator load-country-grid " +
+          "(README, Setup step 3).\n",
       );
       expect(result.stdout).toMatch(/\nFeatures without a country boundary: 1\n$/);
     },
