@@ -23,6 +23,7 @@ Spec: [3 Algorithm](../spec/03-algorithm.md), [6 Architecture](../spec/06-archit
   - Run `test/setup.sql` in a second throwaway database.
   - Compare the two `features` tables: columns, types and nullability (`information_schema.columns`); the geometry column's type and SRID (`geometry_columns`); and all indexes (`pg_indexes`; compare the indexed columns and the index method, not the generated name). Each table must have exactly one index, the `(osm_type, osm_id)` one.
   - The test fails on any difference. An index difference means the Lua config is what to fix (it must give exactly the one id index). For any other difference, fix `test/setup.sql` to match what `osm2pgsql` really builds. Also assert that `features` has no trigger left (`information_schema.triggers`); that proves nothing about lost rows, which only the "No row may be lost" check below catches.
+  - Only named objects and administrative boundaries are imported (Task 9). Also put into `tiny.osm` an unnamed `amenity=bench` node, a node with only `name:en` (no `name`), an unnamed closed `boundary=administrative` way and an unnamed closed `building=yes` way. Assert the exact list of imported `osm_type`/`osm_id`: the bench and the building are missing, the `name:en` node and the unnamed boundary are there, and so is every other named object.
   - Closed ways become polygons only when they are areas (Section 6; Task 9's `is_area`). Put into `tiny.osm`:
     - a named, closed, square `railway=rail` way with `area=no`;
     - the same without `area`;

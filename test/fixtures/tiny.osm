@@ -4,6 +4,13 @@
     <tag k="place" v="hamlet"/>
     <tag k="name" v="Tiny Hamlet"/>
   </node>
+  <node id="2" version="1" lat="45.5010" lon="-73.6010">
+    <tag k="amenity" v="bench"/>
+  </node>
+  <node id="3" version="1" lat="45.5020" lon="-73.6020">
+    <tag k="tourism" v="viewpoint"/>
+    <tag k="name:en" v="Tiny Lookout"/>
+  </node>
 
   <node id="11" version="1" lat="45.5100" lon="-73.6100"/>
   <node id="12" version="1" lat="45.5100" lon="-73.6000"/>
@@ -112,6 +119,25 @@
     <nd ref="73"/>
     <nd ref="74"/>
     <nd ref="71"/>
+  </way>
+
+  <way id="108" version="1">
+    <nd ref="51"/>
+    <nd ref="52"/>
+    <nd ref="53"/>
+    <nd ref="54"/>
+    <nd ref="51"/>
+    <tag k="boundary" v="administrative"/>
+    <tag k="admin_level" v="6"/>
+  </way>
+
+  <way id="109" version="1">
+    <nd ref="71"/>
+    <nd ref="72"/>
+    <nd ref="73"/>
+    <nd ref="74"/>
+    <nd ref="71"/>
+    <tag k="building" v="yes"/>
   </way>
 
   <relation id="201" version="1">

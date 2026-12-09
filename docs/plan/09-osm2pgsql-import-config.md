@@ -17,8 +17,12 @@ tables.features = osm2pgsql.define_table{
     indexes = {}
 }
 
-local function has_tags(tags)
-    return next(tags) ~= nil
+local function is_kept(tags)
+    if tags.boundary == 'administrative' then return true end
+    for key in pairs(tags) do
+        if key == 'name' or key:sub(1, 5) == 'name:' then return true end
+    end
+    return false
 end
 
 local area_values = {
@@ -50,12 +54,12 @@ local function is_area(tags)
 end
 
 function osm2pgsql.process_node(object)
-    if not has_tags(object.tags) then return end
+    if not is_kept(object.tags) then return end
     tables.features:insert({ tags = object.tags, geom = object:as_point() })
 end
 
 function osm2pgsql.process_way(object)
-    if not has_tags(object.tags) then return end
+    if not is_kept(object.tags) then return end
     local geom = (object.is_closed and is_area(object.tags))
         and object:as_polygon()
         or object:as_linestring()
@@ -63,7 +67,7 @@ function osm2pgsql.process_way(object)
 end
 
 function osm2pgsql.process_relation(object)
-    if not has_tags(object.tags) then return end
+    if not is_kept(object.tags) then return end
     local rtype = object.tags.type
     if rtype == 'multipolygon' or rtype == 'boundary' then
         tables.features:insert({ tags = object.tags, geom = object:as_multipolygon() })
@@ -80,7 +84,7 @@ What it does, and what must stay true if it is ever edited:
 - `projection = 4326` is required, not a style choice (Section 6). Task 10's smoke test guards this.
 - `create_index = 'always'` forces the `(osm_type, osm_id)` index even under the `--slim --drop` import (Task 10).
 - `indexes = {}` switches off the GIST index on `geom` that `osm2pgsql` would otherwise add (Section 6). The id index is still built, so `features` has exactly one index, the same as `test/setup.sql` (Task 10's smoke test checks both).
-- Objects with no tags are skipped.
+- Only objects with a `name` or a `name:*` key, or with `boundary=administrative`, are imported; every other object is skipped. That keeps every row a run reads (its scope needs a `name` or `name:*` key, Section 4), every boundary the boundary index copies (Section 7.1, named or not), and every row the export compares (those with a `name:*` key, Section 8). It leaves out the bulk of an extract (unnamed buildings, roads, address points and the like), which no part of the tool reads.
 - Nodes become points. Ways become lines, unless they are closed and `is_area` says they are an area: those become polygons. `is_area` honours an explicit `area=yes` or `area=no` first. Otherwise the tag rules decide: roads, railways, rivers, barriers, runways, running tracks, city walls, piers and the like stay lines, and everything else is an area, a closed `natural=coastline` (an island) and a closed `boundary=administrative` way included. Unlike osm2pgsql's example configs, which list the _area_ keys, this config lists the _linear_ keys and values, because every other in-scope class (Section 4) is drawn as an area. When unsure whether a value is linear, storing an area as a line is the smaller error (Section 6).
 - Relations are kept only for `type=boundary`, `type=multipolygon` and `type=waterway`; anything else is skipped.
 - `geom` can be NULL (a relation the extract cuts off, or a closed way whose outline crosses itself). Those rows are kept on purpose, with no `not_null` on `geom` (Section 6).

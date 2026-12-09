@@ -10,8 +10,12 @@ tables.features = osm2pgsql.define_table{
     indexes = {}
 }
 
-local function has_tags(tags)
-    return next(tags) ~= nil
+local function is_kept(tags)
+    if tags.boundary == 'administrative' then return true end
+    for key in pairs(tags) do
+        if key == 'name' or key:sub(1, 5) == 'name:' then return true end
+    end
+    return false
 end
 
 local area_values = {
@@ -43,12 +47,12 @@ local function is_area(tags)
 end
 
 function osm2pgsql.process_node(object)
-    if not has_tags(object.tags) then return end
+    if not is_kept(object.tags) then return end
     tables.features:insert({ tags = object.tags, geom = object:as_point() })
 end
 
 function osm2pgsql.process_way(object)
-    if not has_tags(object.tags) then return end
+    if not is_kept(object.tags) then return end
     local geom = (object.is_closed and is_area(object.tags))
         and object:as_polygon()
         or object:as_linestring()
@@ -56,7 +60,7 @@ function osm2pgsql.process_way(object)
 end
 
 function osm2pgsql.process_relation(object)
-    if not has_tags(object.tags) then return end
+    if not is_kept(object.tags) then return end
     local rtype = object.tags.type
     if rtype == 'multipolygon' or rtype == 'boundary' then
         tables.features:insert({ tags = object.tags, geom = object:as_multipolygon() })

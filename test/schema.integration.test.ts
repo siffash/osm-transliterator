@@ -232,14 +232,35 @@ describe("osm2pgsql_properties: osm2pgsql import vs test/setup.sql", () => {
   });
 });
 
+describe("import/features.lua filter", () => {
+  it("imports only objects with a name, a name:* key or boundary=administrative", async () => {
+    const { rows } = await imported.query(
+      `SELECT osm_type || osm_id AS id FROM features ORDER BY osm_type, osm_id`,
+    );
+    expect(rows.map(row => row.id)).toEqual([
+      "N1",
+      "N3",
+      "R201",
+      "W101",
+      "W102",
+      "W103",
+      "W104",
+      "W105",
+      "W106",
+      "W108",
+    ]);
+  });
+});
+
 describe("import/features.lua geometries", () => {
-  it("imports the tagged node and the small relation", async () => {
+  it("imports the named nodes and the small relation", async () => {
     const { rows } = await imported.query(
       `SELECT osm_type, osm_id::text AS osm_id, GeometryType(geom) AS geometry_type
          FROM features WHERE osm_type IN ('N', 'R') ORDER BY osm_type, osm_id`,
     );
     expect(rows).toEqual([
       { osm_type: "N", osm_id: "1", geometry_type: "POINT" },
+      { osm_type: "N", osm_id: "3", geometry_type: "POINT" },
       { osm_type: "R", osm_id: "201", geometry_type: "POLYGON" },
     ]);
   });
