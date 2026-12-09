@@ -141,6 +141,8 @@ After a folder install, use `npx osm-transliterator` from that folder in place o
 
 The database user in `--db-url` must be able to read and update `features`, and to create a table in the database (the checkpoint table, created on the first run).
 
+A `--db-url` with a NUL character (`%00`) anywhere in it is refused before connecting, with exit 1, for `export` too: `pg` would cut the value there and read the rest as another connection setting.
+
 ### Database password
 
 A password in `--db-url` (`postgresql://mapper:secret@db.example.org/osm`) shows in the process list (`ps`) for every user of the machine while the run goes, and it stays in your shell history. Leave it out of the URL, and give it the way `psql` takes it:

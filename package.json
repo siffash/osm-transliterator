@@ -61,7 +61,7 @@
     "pg": "^8.23.1",
     "pg-connection-string": "^2.14.1",
     "pgpass": "^1.0.5",
-    "transliterate-any-to-any": "^1.4.61"
+    "transliterate-any-to-any": "^1.4.62"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

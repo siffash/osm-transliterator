@@ -2,7 +2,7 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { connectionConfig, NO_PASSWORD_MESSAGE } from "./postgres";
+import { connectionConfig, NO_PASSWORD_MESSAGE, NUL_IN_CONNECTION_MESSAGE } from "./postgres";
 
 const directories: string[] = [];
 
@@ -47,6 +47,16 @@ describe("connectionConfig", () => {
       application_name: "mine",
     });
     expect(config.connectionString).toBeUndefined();
+  });
+
+  it.each([
+    "postgresql://mapper@db.example.org/osm%00?search_path=evil",
+    "postgresql://map%00per@db.example.org/osm",
+    "postgresql://mapper:se%00cret@db.example.org/osm",
+    "postgresql://mapper@db.example.org/osm?application_name=a%00search_path%00evil",
+    "postgresql://mapper@db.example.org/osm?options=-c%20a%00b",
+  ])("refuses a NUL character anywhere in the connection string: %s", url => {
+    expect(() => connectionConfig(url, {})).toThrow(NUL_IN_CONNECTION_MESSAGE);
   });
 
   it("leaves the password to PGPASSWORD when the connection string has none", () => {

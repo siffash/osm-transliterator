@@ -433,11 +433,17 @@ const passwordFromFile = async (lookup?: PasswordLookup): Promise<string> => {
   return password;
 };
 
+export const NUL_IN_CONNECTION_MESSAGE =
+  "The connection string has a NUL character (%00) in it, which PostgreSQL cannot take.";
+
 export const connectionConfig = (
   dbUrl: string,
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): pg.ClientConfig => {
   const config = parseIntoClientConfig(dbUrl);
+  if (Object.values(config).some(value => typeof value === "string" && value.includes("\0"))) {
+    throw new Error(NUL_IN_CONNECTION_MESSAGE);
+  }
   return config.password || env.PGPASSWORD ? config : { ...config, password: passwordFromFile };
 };
 

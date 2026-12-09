@@ -15,6 +15,7 @@ One command, run with the flags below, and one subcommand, `export`, given as th
 
 - Its password, when it has one, is used first; otherwise `PGPASSWORD`, which `pg` reads itself; otherwise, only when the server asks for one, the password file (`~/.pgpass`, or `PGPASSFILE`), read with `pgpass`. Unlike libpq, `pgpass` skips the file while `PGPASSWORD` is set, even to an empty string, and for a Unix socket it matches the host field against the socket directory only, where libpq also takes `localhost` for its default socket directory. The adapter reads the file itself, through `pg`'s `password` function, because `pg`'s own reading of it prints a deprecation warning on stderr.
 - When the server asks for a password and none of them has one, the error says to set `PGPASSWORD` or add a line to `~/.pgpass` (exit 1), instead of `pg`'s `client password must be a string`.
+- A NUL character (`%00`) anywhere in the connection string stops the run before it connects (exit 1). `pg-protocol` ends each startup parameter at the first NUL and has no fix, so a NUL in, say, the database name would let the rest of it set another parameter, such as `search_path`.
 - `--help` and the README say to leave the password out of `--db-url`: a password there shows in the process list for every user of the machine.
 
 **`--target-langs`**: base codes separated by commas, e.g. `fr,de,sr`.
