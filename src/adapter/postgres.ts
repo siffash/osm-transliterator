@@ -3,9 +3,17 @@ import { parseIntoClientConfig } from "pg-connection-string";
 import pgpass from "pgpass";
 import type { Feature, OsmType } from "../core/gap-analyzer";
 import type { Write, WriteBatch } from "../core/transliteration-engine";
-import { createBoundaryLocator, type Point, type Located } from "./boundaries";
+import {
+  createBoundaryLocator,
+  locatorGeometry,
+  longitudeSpan,
+  type Point,
+  type Located,
+} from "./boundaries";
 
 export type FeaturePosition = { osmType: OsmType; osmId: number };
+
+export type CheckpointPosition = FeaturePosition | null;
 
 export type FeatureRow = Feature & { lat: number | null; lon: number | null };
 
@@ -27,7 +35,7 @@ export type CheckpointFlags = {
 };
 
 export type Checkpoint = {
-  position: FeaturePosition;
+  position: CheckpointPosition;
   flags: CheckpointFlags;
   inputs: unknown;
   counts: unknown;
@@ -51,7 +59,7 @@ export type ExportLock =
 
 export type ExportSnapshot = {
   importInfo: ImportInfo;
-  checkpoint?: FeaturePosition;
+  checkpoint?: CheckpointPosition;
   readNamedFeatures: () => AsyncGenerator<Feature>;
   close: () => Promise<void>;
 };
@@ -73,7 +81,7 @@ export type PostgresAdapter = {
   createCheckpointTable: () => Promise<void>;
   readCheckpoint: () => Promise<Checkpoint | undefined>;
   saveCheckpoint: (
-    position: FeaturePosition,
+    position: CheckpointPosition,
     flags: CheckpointFlags,
     inputs: unknown,
     counts: unknown,
@@ -115,15 +123,13 @@ const classCondition = (includePoi: boolean): string =>
     ...(includePoi ? [`tags ?| ${sqlKeyArray(POI_CLASS_KEYS)}`] : []),
   ].join("\n         OR ");
 
-const POINT_EXPRESSION = `CASE WHEN ST_IsValid(geom) THEN
-             CASE
-               WHEN ST_XMax(geom) - ST_XMin(geom) <= 180 THEN ST_PointOnSurface(geom)
-               WHEN ST_XMax(ST_ShiftLongitude(geom)) - ST_XMin(ST_ShiftLongitude(geom)) <= 180
-                    AND ST_IsValid(ST_ShiftLongitude(geom))
-                 THEN ST_WrapX(ST_PointOnSurface(ST_ShiftLongitude(geom)), 180, -360)
-               ELSE ST_PointOnSurface(geom)
-             END
-           END`;
+const FEATURE_GEOMETRY = locatorGeometry(
+  "features.geom",
+  `CASE WHEN ST_IsValid(geom)
+         AND ${longitudeSpan("ST_ShiftLongitude(geom)")} <= 180
+         AND ST_IsValid(ST_ShiftLongitude(geom))
+        THEN ST_ShiftLongitude(geom) ELSE geom END`,
+);
 
 const CREATE_CHECKPOINT_TABLE_SQL = `CREATE TABLE IF NOT EXISTS osm_transliterator_checkpoint (
     id         smallint    PRIMARY KEY DEFAULT 1 CHECK (id = 1),
@@ -137,8 +143,16 @@ const CREATE_CHECKPOINT_TABLE_SQL = `CREATE TABLE IF NOT EXISTS osm_transliterat
 
 const READ_CHECKPOINT_SQL = `SELECT osm_type, osm_id, flags, inputs, counts FROM osm_transliterator_checkpoint WHERE id = 1`;
 
-const SAVE_CHECKPOINT_SQL = `INSERT INTO osm_transliterator_checkpoint (id, osm_type, osm_id, flags, inputs, counts)
-VALUES (1, $1, $2, $3::jsonb, $4::jsonb, $5::jsonb)
+const BEFORE_FIRST_FEATURE = "B";
+type StoredPosition = { osm_type: OsmType | typeof BEFORE_FIRST_FEATURE; osm_id: string };
+
+const checkpointPosition = ({ osm_type, osm_id }: StoredPosition): CheckpointPosition =>
+  osm_type === BEFORE_FIRST_FEATURE ? null : { osmType: osm_type, osmId: Number(osm_id) };
+
+const INSERT_CHECKPOINT_SQL = `INSERT INTO osm_transliterator_checkpoint (id, osm_type, osm_id, flags, inputs, counts)
+VALUES (1, $1, $2, $3::jsonb, $4::jsonb, $5::jsonb)`;
+
+const SAVE_CHECKPOINT_SQL = `${INSERT_CHECKPOINT_SQL}
 ON CONFLICT (id) DO UPDATE
   SET osm_type = EXCLUDED.osm_type,
       osm_id = EXCLUDED.osm_id,
@@ -380,11 +394,10 @@ export const buildCountQuery = (includePoi: boolean): string =>
 FROM features
 WHERE ${scopeConditions(includePoi).join("\n  AND ")}`;
 
-export const buildPageQuery = ({
-  includePoi,
-  after,
-  limit,
-}: PageQueryOptions): { text: string; values: (string | number)[] } => {
+export const buildPageQuery = (
+  { includePoi, after, limit }: PageQueryOptions,
+  { deferWideGeometry = false } = {},
+): { text: string; values: (string | number)[] } => {
   const conditions = scopeConditions(includePoi);
   const values: (string | number)[] = [];
   if (after) {
@@ -392,15 +405,20 @@ export const buildPageQuery = ({
     values.push(after.osmType, after.osmId);
   }
   values.push(limit);
-  const text = `SELECT osm_type, osm_id, tags, ST_Y(point) AS lat, ST_X(point) AS lon
+  const text = `SELECT osm_type, osm_id, tags, deferred, ST_Y(point) AS lat,
+       CASE WHEN ST_X(point) > 180 THEN ST_X(point) - 360 ELSE ST_X(point) END AS lon
 FROM (
-  SELECT osm_type, osm_id, tags,
-         ${POINT_EXPRESSION} AS point
+  SELECT osm_type, osm_id, tags, ${deferWideGeometry ? "features.geom" : FEATURE_GEOMETRY} AS geom,
+         ${deferWideGeometry ? `${longitudeSpan("features.geom")} > 180` : "false"} AS deferred
   FROM features
   WHERE ${conditions.join("\n    AND ")}
   ORDER BY osm_type, osm_id
   LIMIT $${values.length}
 ) AS page
+CROSS JOIN LATERAL (
+  SELECT CASE WHEN NOT deferred AND ST_IsValid(page.geom) THEN ST_PointOnSurface(page.geom) END AS point
+  OFFSET 0
+) AS surface
 ORDER BY osm_type, osm_id`;
   return { text, values };
 };
@@ -409,6 +427,7 @@ type PageRow = {
   osm_type: OsmType;
   osm_id: string;
   tags: Record<string, string>;
+  deferred: boolean | null;
   lat: number | null;
   lon: number | null;
 };
@@ -557,8 +576,11 @@ export const createPostgresAdapter = ({
   };
 
   const readPage = async (options: PageQueryOptions): Promise<FeatureRow[]> => {
-    const { rows } = await queryFeatures<PageRow>(buildPageQuery(options));
-    return rows.map(toFeatureRow);
+    const page = await queryFeatures<PageRow>(buildPageQuery(options, { deferWideGeometry: true }));
+    const resolved = page.rows.some(row => row.deferred)
+      ? await queryFeatures<PageRow>(buildPageQuery(options))
+      : page;
+    return resolved.rows.map(toFeatureRow);
   };
 
   async function* readFeatures({
@@ -645,27 +667,23 @@ export const createPostgresAdapter = ({
   };
 
   const readCheckpoint = async (): Promise<Checkpoint | undefined> => {
-    const { rows } = await pool.query<{
-      osm_type: OsmType;
-      osm_id: string;
-      flags: Checkpoint["flags"];
-      inputs: unknown;
-      counts: unknown;
-    }>(READ_CHECKPOINT_SQL);
+    const { rows } = await pool.query<StoredPosition & Omit<Checkpoint, "position">>(
+      READ_CHECKPOINT_SQL,
+    );
     if (rows.length === 0) return undefined;
-    const { osm_type, osm_id, flags, inputs, counts } = rows[0];
-    return { position: { osmType: osm_type, osmId: Number(osm_id) }, flags, inputs, counts };
+    const { flags, inputs, counts } = rows[0];
+    return { position: checkpointPosition(rows[0]), flags, inputs, counts };
   };
 
   const saveCheckpoint = async (
-    { osmType, osmId }: FeaturePosition,
+    position: CheckpointPosition,
     flags: CheckpointFlags,
     inputs: unknown,
     counts: unknown,
   ): Promise<void> => {
-    await pool.query(SAVE_CHECKPOINT_SQL, [
-      osmType,
-      osmId,
+    await pool.query(position === null ? INSERT_CHECKPOINT_SQL : SAVE_CHECKPOINT_SQL, [
+      position?.osmType ?? BEFORE_FIRST_FEATURE,
+      position?.osmId ?? 0,
       JSON.stringify(canonicalFlags(flags)),
       JSON.stringify(inputs),
       JSON.stringify(counts),
@@ -852,12 +870,10 @@ export const createPostgresAdapter = ({
       };
       const { rows } = await client.query<{ present: boolean }>(CHECKPOINT_EXISTS_SQL);
       if (rows[0].present) {
-        const saved = await client.query<{ osm_type: OsmType; osm_id: string }>(
-          READ_CHECKPOINT_POSITION_SQL,
-        );
+        const saved = await client.query<StoredPosition>(READ_CHECKPOINT_POSITION_SQL);
         const row = saved.rows[0];
         if (row !== undefined) {
-          snapshot.checkpoint = { osmType: row.osm_type, osmId: Number(row.osm_id) };
+          snapshot.checkpoint = checkpointPosition(row);
         }
       }
       return snapshot;

@@ -92,7 +92,7 @@ The database user must be able to read and update `features` and to create a tab
 | `--help`                | Print usage and exit 0                                                                 |          |
 | `--version`             | Print the version, and those of the packages a resume compares, and exit 0             |          |
 
-A progress line updates every 30 seconds.
+The CLI reports progress every 30 seconds. During setup it names the current step, including when it is waiting for the `SHARE` lock on `features`.
 
 | Exit code | Meaning                                                                                | What to do                                           |
 | --------- | -------------------------------------------------------------------------------------- | ---------------------------------------------------- |

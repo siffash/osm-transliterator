@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import type pg from "pg";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { throwawayDatabases, type ThrowawayDatabase } from "../test/throwaway-db";
 import { FileMismatchError } from "./adapter/opl";
 import { createOsmiumAdapter, type OsmiumAdapter } from "./adapter/osmium";
@@ -45,11 +45,15 @@ let outputCount = 0;
 
 const osmiumCat = (args: string[]): string => execFileSync("osmium", args, { encoding: "utf8" });
 
-const opl = (file: string): string[] =>
-  osmiumCat(["cat", "-f", "opl", "-o", "-", file]).trimEnd().split("\n");
+const opl = (file: string, format = "opl"): string[] =>
+  osmiumCat(["cat", "-f", format, "-o", "-", file]).trimEnd().split("\n");
 
 const fileHeader = (file: string) =>
-  (JSON.parse(osmiumCat(["fileinfo", "-j", file])) as { header: Record<string, unknown> }).header;
+  (
+    JSON.parse(osmiumCat(["fileinfo", "-j", file])) as {
+      header: { option: Record<string, string> };
+    }
+  ).header;
 
 const importInto = async (target: ThrowawayDatabase, file: string): Promise<void> => {
   await target.client.query("DROP TABLE IF EXISTS features, osm2pgsql_properties");
@@ -157,7 +161,9 @@ describe("runExport", () => {
       "w10 v3 dV c0 t2025-05-05T05:05:05Z i0 u Thighway=residential,name=Улица,name:sr=Улица," +
         "name:en=Ulitsa,name:en:x-translit=Ulitsa,name:sr-Latn=Ulica,name:sr-Latn:x-translit=Ulica Nn2,n4",
     );
-    expect(fileHeader(output)).toEqual({
+    const header = fileHeader(output);
+    expect(Object.values(header.option)).not.toContain("LocationsOnWays");
+    expect(header).toEqual({
       boxes: [[-73.8, 45.4, -73.4, 45.7]],
       with_history: false,
       option: expect.objectContaining({
@@ -175,6 +181,32 @@ describe("runExport", () => {
     expect(rows[0].value).toBe("2026-12-04T21:19:52Z");
     expect(leftovers()).toEqual([]);
   }, 60_000);
+
+  it.each(["pbf", "xml", "opl"])("keeps coordinates stored only on a way from %s", async format => {
+    const located = join(workDir, `located.${format === "xml" ? "osm" : format}`);
+    osmiumCat(["add-locations-to-ways", input, "-f", format, "-o", located]);
+    await importInto(db, located);
+    await simulateRun(db.client);
+
+    const output = nextOutput();
+    await runExport({ ...optionsFor(output), input: located }, { postgres, osmium });
+    const original = opl(located, "opl,locations_on_ways");
+    const written = opl(output, "opl,locations_on_ways");
+    expect(original.some(line => /^(n2|n4) /.test(line))).toBe(false);
+    expect(original.find(line => line.startsWith("w10 "))).toContain(
+      " Nn2x-73.61y45.51,n4x-73.6y45.53",
+    );
+    expect(written.map(fieldsWithoutTags)).toEqual(original.map(fieldsWithoutTags));
+    expect(written.find(line => line.startsWith("w10 "))).toContain("name:en=Ulitsa");
+    expect(Object.values(fileHeader(output).option)).toContain("LocationsOnWays");
+  });
+
+  it("exports ordinary XML with reference-only ways as ordinary PBF", async () => {
+    const output = nextOutput();
+    await runExport({ ...optionsFor(output), input: FIXTURE }, { postgres, osmium });
+    expect(opl(output).map(fieldsWithoutTags)).toEqual(opl(FIXTURE).map(fieldsWithoutTags));
+    expect(Object.values(fileHeader(output).option)).not.toContain("LocationsOnWays");
+  });
 
   it("reads all of osmium's output even when osmium ends before the first row arrives", async () => {
     const slowStart: PostgresAdapter["openExportSnapshot"] = async () => {
@@ -213,7 +245,24 @@ describe("runExport", () => {
     expect(existsSync(`${output}.tmp`)).toBe(false);
   };
 
-  it("refuses while a run is unfinished", async () => {
+  it("refuses an incomplete set of embedded way coordinates without publishing a file", async () => {
+    const partial = join(workDir, "partial.osm");
+    writeFileSync(
+      partial,
+      readFileSync(FIXTURE, "utf8").replace(
+        '<nd ref="4"/>',
+        '<nd ref="4" lon="-73.6" lat="45.53"/>',
+      ),
+    );
+    await importInto(db, partial);
+    const output = nextOutput();
+    await expect(
+      runExport({ ...optionsFor(output), input: partial }, { postgres, osmium }),
+    ).rejects.toThrow("Way W10 has a node reference without embedded coordinates");
+    expectNoOutput(output);
+  });
+
+  it("reports an unfinished run before scanning XML ways", async () => {
     await postgres.createCheckpointTable();
     await postgres.saveCheckpoint(
       { osmType: "W", osmId: 10 },
@@ -221,8 +270,15 @@ describe("runExport", () => {
       {},
       {},
     );
+    const xml = join(workDir, "invalid-way.osm");
+    writeFileSync(
+      xml,
+      '<osm version="0.6"><node id="1" lat="0" lon="0"/><way id="invalid"/></osm>',
+    );
     const output = nextOutput();
-    await expect(runExport(optionsFor(output), { postgres, osmium })).rejects.toThrow(
+    await expect(
+      runExport({ ...optionsFor(output), input: xml }, { postgres, osmium }),
+    ).rejects.toThrow(
       "A run is unfinished: its checkpoint in osm_transliterator_checkpoint is at W10, " +
         "so features holds only part of the names. Rerun the same osm-transliterator command " +
         "to finish the run, then export.",
@@ -324,14 +380,20 @@ describe("runExport", () => {
     rmSync(`${output}.tmp`);
   });
 
-  it("cannot start while a run holds the database, and keeps runs out while it works", async () => {
+  it("checks the run lock before scanning OPL ways and keeps runs out while exporting", async () => {
     const other = createPostgresAdapter({ dbUrl: db.url });
     try {
       const runLock = await other.lockRun();
       expect(runLock.acquired).toBe(true);
-      await expect(runExport(optionsFor(nextOutput()), { postgres, osmium })).rejects.toThrow(
+      const invalidOpl = join(workDir, "invalid-way.opl");
+      writeFileSync(invalidOpl, "n1 x0 y0\nw2 Nninvalid\n");
+      const output = nextOutput();
+      await expect(
+        runExport({ ...optionsFor(output), input: invalidOpl }, { postgres, osmium }),
+      ).rejects.toThrow(
         /^Another osm-transliterator run, export or country grid load is already working on this database \(PostgreSQL backend pid \d+\)\./,
       );
+      expectNoOutput(output);
       if (runLock.acquired) await runLock.release();
       const first = await postgres.lockExport();
       const second = await other.lockExport();
@@ -384,8 +446,8 @@ describe("runExport", () => {
     let readerDone: Promise<void> | undefined;
     const broken: OsmiumAdapter = {
       ...osmium,
-      startReader: (path, signal) => {
-        const reader = osmium.startReader(path, signal);
+      startReader: (...args) => {
+        const reader = osmium.startReader(...args);
         readerDone = reader.done;
         return reader;
       },
@@ -401,13 +463,82 @@ describe("runExport", () => {
     expectNoOutput(output);
   });
 
+  it("reports progress during the first database check and stops reporting if it fails", async () => {
+    const lines: string[] = [];
+    const failure = new Error("could not connect");
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      await expect(
+        runExport(optionsFor(nextOutput()), {
+          postgres: {
+            ...postgres,
+            lockExport: async () => {
+              vi.advanceTimersByTime(29_999);
+              expect(lines).toEqual([]);
+              vi.advanceTimersByTime(30_001);
+              throw failure;
+            },
+          },
+          osmium,
+          progress: line => lines.push(line),
+        }),
+      ).rejects.toBe(failure);
+      vi.advanceTimersByTime(60_000);
+      expect(lines).toEqual([
+        "Progress: acquiring the shared run lock",
+        "Progress: acquiring the shared run lock",
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["xml", "opl"])("reports the %s way scan and then the copy counts", async format => {
+    const source = format === "xml" ? FIXTURE : join(workDir, "progress.opl");
+    if (format === "opl") osmiumCat(["cat", FIXTURE, "-o", source]);
+    const lines: string[] = [];
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      await runExport(
+        { ...optionsFor(nextOutput()), input: source },
+        {
+          postgres,
+          osmium: {
+            ...osmium,
+            hasLocationsOnWays: (...args) => {
+              const scanning = osmium.hasLocationsOnWays(...args);
+              vi.advanceTimersByTime(29_999);
+              expect(lines).toEqual([]);
+              vi.advanceTimersByTime(30_001);
+              return scanning;
+            },
+            startWriter: (...args) => {
+              const writer = osmium.startWriter(...args);
+              writer.stdin?.once("finish", () => vi.advanceTimersByTime(30_000));
+              return writer;
+            },
+          },
+          progress: line => lines.push(line),
+        },
+      );
+      vi.advanceTimersByTime(60_000);
+      expect(lines).toEqual([
+        "Progress: scanning ways for embedded coordinates",
+        "Progress: scanning ways for embedded coordinates",
+        "Progress: 7 objects copied (now at relations), 4 of them with new names so far",
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("reports progress while it copies", async () => {
     const lines: string[] = [];
     const reading = new PassThrough();
     const slow: OsmiumAdapter = {
       ...osmium,
-      startReader: (path, signal) => {
-        const real = osmium.startReader(path, signal);
+      startReader: (...args) => {
+        const real = osmium.startReader(...args);
         real.stdout.pipe(reading, { end: false });
         real.stdout.once("end", () => setTimeout(() => reading.end(), 250));
         return { stdout: reading, done: real.done };

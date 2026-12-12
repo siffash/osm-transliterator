@@ -1,4 +1,8 @@
 import os from "node:os";
+import type { CheckpointPosition } from "./adapter/postgres";
+
+export const describeCheckpointPosition = (position: CheckpointPosition): string =>
+  position === null ? "before the first feature" : `at ${position.osmType}${position.osmId}`;
 
 export const STOP_SIGNALS = ["SIGINT", "SIGTERM"] as const;
 

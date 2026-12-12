@@ -564,9 +564,9 @@ describe("formatProgress", () => {
     );
   });
 
-  it("never shows more done than in scope", () => {
-    expect(formatProgress({ ...state, done: 12, total: 10, processedThisRun: 12 })).toBe(
-      "Progress: 12 of 12 features (100.0%), 0.4 features/second, less than a minute left",
+  it.each([10, 12])("omits the ETA for 12 planned features when the total is %i", total => {
+    expect(formatProgress({ ...state, done: 12, total, processedThisRun: 12 })).toBe(
+      "Progress: 12 features planned, 0.4 features/second",
     );
   });
 

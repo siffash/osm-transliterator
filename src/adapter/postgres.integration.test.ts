@@ -605,6 +605,36 @@ describe("adapter/postgres openLocator", () => {
       )
     ).rows.map(row => row.application_name);
 
+  it.each([
+    [
+      "islands at the dateline and Greenwich",
+      "MULTIPOLYGON(((178 0,-175 0,-175 4,178 4,178 0)),((-2 10,2 10,2 14,-2 14,-2 10)))",
+    ],
+    [
+      "a hole crossing the dateline",
+      "POLYGON((178 0,-175 0,-175 4,178 4,178 0),(179 1,-179 1,-179 3,179 3,179 1))",
+    ],
+  ])("locates the CLI feature point inside its country with %s", async (_description, wkt) => {
+    await insertRows(db.client, [
+      relation(
+        1,
+        { name: "Islands", boundary: "administrative", admin_level: "2", "ISO3166-1": "FJ" },
+        wkt,
+      ),
+    ]);
+    const [{ lat, lon }] = await readAll(db.adapter, false);
+    expect(lat).not.toBeNull();
+    expect(lon).not.toBeNull();
+    const locator = await db.adapter.openLocator();
+    try {
+      expect(await locator.locate([{ lat: lat!, lon: lon! }])).toEqual([
+        { location: { chain: [{ id: "R1" }], countryCode: "fj" }, withoutCountry: false },
+      ]);
+    } finally {
+      await locator.close();
+    }
+  });
+
   it("builds the index on a connection of its own, which it closes, while the run holds features", async () => {
     const lock = await db.adapter.lockRun();
     if (!lock.acquired) throw new Error("expected the lock");

@@ -419,7 +419,7 @@ describe("the built CLI as a child process", () => {
       const tags = (await readAllTags(db.client)).N1;
       expect(tags["name:de:x-translit"]).toBeUndefined();
       expect(tags["name:ru:x-translit"]).toBeUndefined();
-      expect(await readCheckpointRows(db.client)).toEqual([]);
+      expect(await readCheckpointRows(db.client)).toHaveLength(1);
     },
     PROCESS_TIMEOUT_MS + 10_000,
   );

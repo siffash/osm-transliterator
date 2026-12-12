@@ -5,6 +5,7 @@ import type { Located } from "./adapter/boundaries";
 import { readInstalledPackages } from "./adapter/installed-packages";
 import {
   type CheckpointFlags,
+  type CheckpointPosition,
   createPostgresAdapter,
   type FeaturePosition,
   type FeatureRow,
@@ -23,6 +24,7 @@ import {
   type Warn,
 } from "./core/transliteration-engine";
 import {
+  describeCheckpointPosition,
   endOfFlags,
   errorMessage,
   EXIT_CODES,
@@ -235,6 +237,7 @@ export type ProgressState = {
   done: number;
   total?: number;
   counting: boolean;
+  finishingBatch?: boolean;
   processedThisRun: number;
   elapsedMs: number;
   heldUpShare?: number;
@@ -292,12 +295,12 @@ const describeFlags = ({ includePoi, targetLangs }: CheckpointFlags): string =>
   ].join(", ");
 
 const flagMismatchError = (
-  position: FeaturePosition,
+  position: CheckpointPosition,
   saved: CheckpointFlags,
   current: CheckpointFlags,
 ): Error =>
   new UsageError(
-    `The saved checkpoint in ${CHECKPOINT_TABLE} (at ${position.osmType}${position.osmId}) was made with different flags.\n` +
+    `The saved checkpoint in ${CHECKPOINT_TABLE} (${describeCheckpointPosition(position)}) was made with different flags.\n` +
       `  Saved:    ${describeFlags(saved)}\n` +
       `  This run: ${describeFlags(current)}\n` +
       `Either rerun with the original flags to resume, or delete the checkpoint row ` +
@@ -490,9 +493,9 @@ const RESTART_ADVICE =
 const inputsChangedError = (context: string, changes: string[]): Error =>
   new Error(`${context}:\n${changes.map(change => `  ${change}\n`).join("")}${RESTART_ADVICE}`);
 
-const unreadableCheckpointError = ({ osmType, osmId }: FeaturePosition): Error =>
+const unreadableCheckpointError = (position: CheckpointPosition): Error =>
   new Error(
-    `The saved checkpoint in ${CHECKPOINT_TABLE} (at ${osmType}${osmId}) has inputs or counts that cannot be read, ` +
+    `The saved checkpoint in ${CHECKPOINT_TABLE} (${describeCheckpointPosition(position)}) has inputs or counts that cannot be read, ` +
       "so the run cannot resume from it. Delete the checkpoint row " +
       `(DELETE FROM ${CHECKPOINT_TABLE};) and run again on a fresh import of features.`,
   );
@@ -613,6 +616,7 @@ export const formatProgress = ({
   done,
   total,
   counting,
+  finishingBatch = false,
   processedThisRun,
   elapsedMs,
   heldUpShare,
@@ -620,20 +624,24 @@ export const formatProgress = ({
   cores,
 }: ProgressState): string => {
   const parts: string[] = [];
-  if (total === undefined) {
+  const hasRemaining = !finishingBatch && total !== undefined && done < total;
+  if (hasRemaining) {
+    const percent = Math.floor((done * 1000) / total) / 10;
+    parts.push(`${formatCount(done)} of ${formatCount(total)} features (${percent.toFixed(1)}%)`);
+  } else if (finishingBatch || total !== undefined) {
+    parts.push(`${formatCount(done)} ${done === 1 ? "feature" : "features"} planned`);
+  } else {
     parts.push(
       `${formatCount(done)} features done${counting ? " (still counting the features in scope)" : ""}`,
     );
-  } else {
-    const whole = Math.max(total, done);
-    const percent = whole === 0 ? 100 : Math.floor((done * 1000) / whole) / 10;
-    parts.push(`${formatCount(done)} of ${formatCount(whole)} features (${percent.toFixed(1)}%)`);
   }
   const perSecond = elapsedMs > 0 ? (processedThisRun * 1000) / elapsedMs : 0;
-  if (perSecond > 0) {
+  if (finishingBatch) {
+    parts.push("finishing the final batch");
+  } else if (perSecond > 0) {
     parts.push(describeRate(perSecond));
-    if (total !== undefined) {
-      parts.push(describeTimeLeft((Math.max(total - done, 0) / perSecond) * 1000));
+    if (hasRemaining) {
+      parts.push(describeTimeLeft(((total - done) / perSecond) * 1000));
     }
   }
   const line = `Progress: ${parts.join(", ")}`;
@@ -646,14 +654,24 @@ export const formatProgress = ({
   return `${held}: try --concurrency ${concurrency + 1})`;
 };
 
+type RunProgress = { line: () => string };
+
 export const run = async (options: RunOptions, deps: RunDeps): Promise<RunSummary> => {
-  const { postgres } = deps;
-  const lock = await postgres.lockRun();
-  if (!lock.acquired) throw lockedError(lock.holderPid);
+  const { postgres, progress } = deps;
+  const status: RunProgress = { line: () => "Progress: acquiring the advisory run lock" };
+  const timer = progress && setInterval(() => progress(status.line()), PROGRESS_INTERVAL_MS);
+  timer?.unref();
   try {
-    return await runLocked(options, deps, lock);
+    const lock = await postgres.lockRun();
+    if (!lock.acquired) throw lockedError(lock.holderPid);
+    try {
+      return await runLocked(options, deps, lock, status);
+    } finally {
+      status.line = () => "Progress: releasing the database locks";
+      await lock.release().catch(() => undefined);
+    }
   } finally {
-    await lock.release().catch(() => undefined);
+    clearInterval(timer);
   }
 };
 
@@ -661,14 +679,18 @@ const runLocked = async (
   options: RunOptions,
   deps: RunDeps,
   lock: Pick<Extract<RunLock, { acquired: true }>, "holdFeatures" | "confirm">,
+  status: RunProgress,
 ): Promise<RunSummary> => {
   const { postgres } = deps;
   const flags = checkpointFlagsOf(options);
+  status.line = () => "Progress: checking the database import";
   const inputs: RunInputs = {
     ...(await readDataInputs(deps)),
     packages: [...deps.installedPackages],
   };
+  status.line = () => "Progress: waiting for the SHARE lock on features";
   await lock.holdFeatures();
+  status.line = () => "Progress: checking the saved checkpoint";
   await postgres.createCheckpointTable();
   const checkpoint = await postgres.readCheckpoint();
   if (checkpoint && !sameFlags(checkpoint.flags, flags)) {
@@ -682,18 +704,32 @@ const runLocked = async (
     }
     const changes = inputChanges(checkpoint.inputs, inputs);
     if (changes.length > 0) {
-      const { osmType, osmId } = checkpoint.position;
       throw inputsChangedError(
-        `The saved checkpoint in ${CHECKPOINT_TABLE} (at ${osmType}${osmId}) was made with different inputs`,
+        `The saved checkpoint in ${CHECKPOINT_TABLE} (${describeCheckpointPosition(checkpoint.position)}) was made with different inputs`,
         changes,
       );
     }
     saved = savedCounts;
   }
+  status.line = () => "Progress: building the boundary index";
   const locator = await postgres.openLocator();
   try {
-    return await runLocated(options, deps, lock, { checkpoint, saved, flags, inputs, locator });
+    if (!checkpoint) {
+      status.line = () => "Progress: saving the initial checkpoint";
+      await confirmDataUnchanged(deps, inputs);
+      await lock.confirm();
+      await postgres.saveCheckpoint(null, flags, inputs, NO_COUNTS);
+    }
+    return await runLocated(options, deps, lock, {
+      checkpoint,
+      saved,
+      flags,
+      inputs,
+      locator,
+      status,
+    });
   } finally {
+    status.line = () => "Progress: closing the boundary index";
     await locator.close().catch(() => undefined);
   }
 };
@@ -704,13 +740,14 @@ type RunStart = {
   flags: CheckpointFlags;
   inputs: RunInputs;
   locator: RunLocator;
+  status: RunProgress;
 };
 
 const runLocated = async (
   options: RunOptions,
   deps: RunDeps,
   lock: Pick<Extract<RunLock, { acquired: true }>, "confirm">,
-  { checkpoint, saved, flags, inputs, locator }: RunStart,
+  { checkpoint, saved, flags, inputs, locator, status }: RunStart,
 ): Promise<RunSummary> => {
   const { postgres, stopSignal } = deps;
   const progress = deps.progress ?? (() => undefined);
@@ -795,13 +832,34 @@ const runLocated = async (
   const pipelineOptions = { targetLangs: options.targetLangs };
   const startedAt = now();
   let lastReport = { at: startedAt, heldMs: 0 };
-  let nextReportAt = startedAt + PROGRESS_INTERVAL_MS;
   let processed = 0;
+  let finishingBatch = false;
+  status.line = () => {
+    const time = now();
+    const heldMs = heldUp.heldMs(time);
+    const sinceLastReport = time - lastReport.at;
+    const heldUpShare = sinceLastReport > 0 ? (heldMs - lastReport.heldMs) / sinceLastReport : 0;
+    lastReport = { at: time, heldMs };
+    return formatProgress({
+      done: saved.processed + processed,
+      total: inScope,
+      counting: inScope === undefined && !countFailed,
+      finishingBatch,
+      processedThisRun: processed,
+      elapsedMs: time - startedAt,
+      heldUpShare,
+      concurrency: options.concurrency,
+      cores: deps.cores ?? availableParallelism(),
+    });
+  };
   let unsaved: FeaturePosition | undefined;
   let stopped = false;
   const located = lookAhead(
     inBatches(
-      postgres.readFeatures({ includePoi: options.includePoi, after: checkpoint?.position }),
+      postgres.readFeatures({
+        includePoi: options.includePoi,
+        after: checkpoint?.position ?? undefined,
+      }),
       LOCATE_BATCH_SIZE,
     ),
     BATCHES_LOCATED_AHEAD + 1,
@@ -853,30 +911,12 @@ const runLocated = async (
           await startCommit(unsaved);
           unsaved = undefined;
         }
-        const time = now();
-        if (time >= nextReportAt) {
-          const heldMs = heldUp.heldMs(time);
-          const sinceLastReport = time - lastReport.at;
-          progress(
-            formatProgress({
-              done: saved.processed + processed,
-              total: inScope,
-              counting: inScope === undefined && !countFailed,
-              processedThisRun: processed,
-              elapsedMs: time - startedAt,
-              heldUpShare: sinceLastReport > 0 ? (heldMs - lastReport.heldMs) / sinceLastReport : 0,
-              concurrency: options.concurrency,
-              cores: deps.cores ?? availableParallelism(),
-            }),
-          );
-          lastReport = { at: time, heldMs };
-          nextReportAt = time + PROGRESS_INTERVAL_MS;
-        }
       }
     }
-    await finishCommit();
-    if (!stopped) await commit(undefined, takeBatch());
-    else if (unsaved) await commit(unsaved, takeBatch());
+    finishingBatch = true;
+    await heldUp.waitFor(finishCommit());
+    if (!stopped) await heldUp.waitFor(commit(undefined, takeBatch()));
+    else if (unsaved) await heldUp.waitFor(commit(unsaved, takeBatch()));
   } catch (error) {
     await committing?.catch(() => undefined);
     throw commitFailure?.error ?? error;

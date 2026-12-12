@@ -160,18 +160,17 @@ Features without a country boundary: 2
 
 ### Progress
 
-Every 30 seconds, a line on stderr says how far the run is:
+Every 30 seconds, the run prints a line on stderr. During setup it names the current step, for example `Progress: waiting for the SHARE lock on features`. Once feature processing begins, the line shows counts even while the run waits for a lookup or a write.
 
 ```
 Progress: 1,500,000 of 12,000,000 features (12.5%), 250 features/second, about 11 h 40 min left
 ```
 
-- The first number counts the features done, those before a resume included; the second, the features in scope. The rate is this run's average, and the time left is worked out from it.
+- The first number counts features planned, including those saved before a resume. The rate is this run's average, and it estimates the time left while features remain. During the final write, the line reads `Progress: 1,500,000 features planned, finishing the final batch`.
 - The features in scope are counted in the background when the run starts (about 12 seconds on Quebec). Until then the line reads `Progress: 600 features done (still counting the features in scope), 20 features/second`. If the count fails, a line says so, and the next lines give no total and no time left.
-- No line comes while the run waits, such as for a write or for the boundaries of the next 1,000 features.
 - When transliteration held the run up for at least 10% of the time since the line before, the line ends with a hint: `(transliteration held it up 39% of the time: try --concurrency 3)`. The hint never suggests more workers than the machine has cores (it then says that no core is free), but other programs may use them too, so check the features/second after the change. No hint means the database sets the pace, and more workers would only cost memory.
 
-The tool also saves its position after each batch of `--batch-size` features in a one-row table:
+After setup, the tool records the start of the run in a one-row table. Its initial position is `B`, ID `0`, meaning “before the first feature.” Each saved batch replaces that position with its last feature. If the first batch is interrupted before its position is saved, export refuses to write a file. Rerunning the same command scans from the beginning.
 
 ```sh
 psql -d osm -c 'SELECT osm_type, osm_id, flags, updated_at FROM osm_transliterator_checkpoint;'
@@ -250,6 +249,8 @@ What the output holds:
 
 The `:x-translit` key stays beside each plain key the export adds, so a style can still tell generated names from human ones. The database keeps only the `:x-translit` keys, so later runs never take them as sources.
 
+Some extracts store coordinates directly on a way's node references and omit the corresponding node objects. Export preserves these coordinates in the output PBF using `LocationsOnWays`.
+
 Checks before the file is written (exit 1 when one fails):
 
 - **The right file.** The newest object in the input must have the time of `osm2pgsql_properties.current_timestamp`. Every feature in `features` that has a `name:*` key must be in the file, with the same tags apart from the `:x-translit` names a run added. The file must be sorted by type and ID, as osm2pgsql needs it to be. Otherwise the export stops, naming the first feature that differs.
@@ -267,7 +268,7 @@ Name tags added: <:x-translit keys added>
 Plain name tags added: <plain keys added>
 ```
 
-For scale: Quebec (149 million objects) takes about 8 minutes and 300 MB of memory. On stderr, every 30 seconds: `Progress: 102,316,592 objects copied (now at nodes), 51,442 of them with new names so far`.
+Quebec (149 million objects) takes about 8 minutes and 300 MB of memory. Export reports progress on stderr every 30 seconds. For XML or OPL input, `Progress: scanning ways for embedded coordinates` means the export is checking the way references. Once copying begins, the line shows counts, for example `Progress: 102,316,592 objects copied (now at nodes), 51,442 of them with new names so far`.
 
 | Exit code | Meaning                                                                                                                    | What to do                            |
 | --------- | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------- |

@@ -69,7 +69,7 @@ const afterSaving = (
   ...postgres,
   saveCheckpoint: async (position, flags, inputs, counts) => {
     await postgres.saveCheckpoint(position, flags, inputs, counts);
-    if (`${position.osmType}${position.osmId}` === id) await action();
+    if (position && `${position.osmType}${position.osmId}` === id) await action();
   },
 });
 
@@ -276,6 +276,22 @@ describe("run", () => {
   };
 
   describe("on startup", () => {
+    it("leaves all names untouched when the initial checkpoint cannot be saved", async () => {
+      await seed(FIVE_VILLAGES);
+      const before = await readAllTags(db.client);
+      const failing = {
+        ...postgres,
+        saveCheckpoint: async () => {
+          throw new Error("checkpoint write failed");
+        },
+      };
+      await expect(run(runOptions(), depsFor(failing, fakeLocator(FIVE_VILLAGES)))).rejects.toThrow(
+        "checkpoint write failed",
+      );
+      expect(await readAllTags(db.client)).toEqual(before);
+      expect(await postgres.readCheckpoint()).toBeUndefined();
+    });
+
     it("creates a missing checkpoint table and starts from the beginning", async () => {
       await seed(FIVE_VILLAGES);
       expect(await checkpointTableExists(db.client)).toBe(false);
@@ -961,7 +977,10 @@ describe("run", () => {
       expect(error.message).toBe("Finding the boundaries of N1 to N5: out of memory");
       expect(exitCodeFor(error)).toBe(1);
       expect(vi.mocked(pipeline.planFeature)).not.toHaveBeenCalled();
-      expect(await readCheckpointRows(db.client)).toEqual([]);
+      expect(await postgres.readCheckpoint()).toMatchObject({
+        position: null,
+        counts: { processed: 0 },
+      });
     });
 
     it("gives exit code 3 when the locator's connection is lost", async () => {
@@ -1228,7 +1247,7 @@ describe("run", () => {
       expect(Object.keys(tags.N3)).toEqual(["name", "place"]);
     });
 
-    it("processes no feature, locates nothing and saves nothing when it comes before the first one", async () => {
+    it("keeps the initial checkpoint when stopped before the first feature", async () => {
       await seed(FIVE_VILLAGES);
       const stop = new AbortController();
       stop.abort(stopReason);
@@ -1239,7 +1258,10 @@ describe("run", () => {
       );
       expect(locator.calls).toEqual([]);
       expect(stopped).toMatchObject({ stopped: true, resumed: false, processed: 0 });
-      expect(await readCheckpointRows(db.client)).toEqual([]);
+      expect(await postgres.readCheckpoint()).toMatchObject({
+        position: null,
+        counts: { processed: 0 },
+      });
     });
 
     it("keeps a saved position and its counts when it comes before the first feature of a resume", async () => {
@@ -1272,14 +1294,24 @@ describe("run", () => {
   });
 
   describe("progress lines", () => {
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
     const clockedDeps = (
       locator: FakeLocator,
       count: RunDeps["postgres"]["countFeatures"] = async () => 5,
     ) => {
-      let time = 1_000_000;
       const lines: string[] = [];
+      vi.mocked(pipeline.planFeature).mockImplementation((...args) => {
+        vi.advanceTimersByTime(10_000);
+        return actualPlanFeature(...args);
+      });
       const deps = depsFor({ ...postgres, countFeatures: count }, locator, {
-        now: () => (time += 10_000),
         progress: line => lines.push(line),
       });
       return { deps, lines };
@@ -1291,14 +1323,12 @@ describe("run", () => {
       features: SeedFeature[],
       takes: () => Promise<void>,
     ): { deps: RunDeps; lines: string[] } => {
-      let time = 1_000_000;
       const lines: string[] = [];
       const deps = depsFor(postgres, fakeLocator(features), {
-        now: () => time,
         progress: line => lines.push(line),
         getTransliterate: () => async (texts, options) => {
           await takes();
-          time += 20_000;
+          vi.advanceTimersByTime(20_000);
           return libraryTransliterateFunction(texts, options);
         },
       });
@@ -1307,15 +1337,92 @@ describe("run", () => {
 
     const SEVEN_VILLAGES = [...FIVE_VILLAGES, village(6, "Westwood"), village(7, "Eastgate")];
 
+    it("names the features lock while maintenance holds it and keeps reporting during lookup", async () => {
+      await seed(FIVE_VILLAGES);
+      await db.client.query("BEGIN; LOCK TABLE features IN SHARE UPDATE EXCLUSIVE MODE");
+      const lines: string[] = [];
+      const locator = fakeLocator(FIVE_VILLAGES, {
+        onLocate: id => {
+          if (id === "N1") vi.advanceTimersByTime(28_000);
+        },
+      });
+      const startedAt = Date.now();
+      const running = run(
+        oneBatch(),
+        depsFor({ ...postgres, countFeatures: async () => 5 }, locator, {
+          progress: line => lines.push(line),
+        }),
+      );
+      try {
+        await expect
+          .poll(async () => {
+            const waiting = await db.client.query(
+              `SELECT 1 FROM pg_locks WHERE database = ${THIS_DATABASE} AND relation = 'features'::regclass
+                 AND mode = 'ShareLock' AND NOT granted`,
+            );
+            return waiting.rowCount;
+          })
+          .toBe(1);
+        vi.advanceTimersByTime(startedAt + 29_999 - Date.now());
+        expect(lines).toEqual([]);
+        vi.advanceTimersByTime(32_001);
+        expect(lines).toEqual(Array(2).fill("Progress: waiting for the SHARE lock on features"));
+      } finally {
+        await db.client.query("ROLLBACK");
+        await running;
+      }
+      expect(lines[2]).toBe("Progress: 0 of 5 features (0.0%)");
+      vi.advanceTimersByTime(60_000);
+      expect(lines).toHaveLength(3);
+    });
+
+    it("clears the timer when setup fails", async () => {
+      const progress = vi.fn();
+      const failing = {
+        ...postgres,
+        lockRun: async () => {
+          throw new Error("could not connect");
+        },
+      };
+      await expect(
+        run(oneBatch(), depsFor(failing, fakeLocator([]), { progress })),
+      ).rejects.toThrow("could not connect");
+      vi.advanceTimersByTime(60_000);
+      expect(progress).not.toHaveBeenCalled();
+    });
+
     it("go out every 30 seconds with the total, the rate and the time left", async () => {
       await seed(SEVEN_VILLAGES);
       const { deps, lines } = clockedDeps(fakeLocator(SEVEN_VILLAGES), async () => 7);
       await run(oneBatch(), deps);
       expect(lines).toEqual([
-        "Progress: 3 of 7 features (42.8%), 0.1 features/second, about 1 min left",
-        "Progress: 6 of 7 features (85.7%), 0.1 features/second, less than a minute left",
+        "Progress: 2 of 7 features (28.5%), under 0.1 features/second, about 1 min left",
+        "Progress: 5 of 7 features (71.4%), under 0.1 features/second, less than a minute left",
       ]);
       expect(deps.warnings).toEqual([NO_COUNTRY_GRID_WARNING]);
+    });
+
+    it.each([5, 6])("reports a pending final write with batch size %i", async batchSize => {
+      await seed(FIVE_VILLAGES);
+      const progress = vi.fn();
+      const slowWrite: PostgresAdapter = {
+        ...postgres,
+        countFeatures: async () => FIVE_VILLAGES.length,
+        write: async batch => {
+          await new Promise<void>(resolve => setImmediate(resolve));
+          vi.advanceTimersByTime(90_000);
+          return postgres.write(batch);
+        },
+      };
+      const summary = await run(
+        runOptions({ batchSize }),
+        depsFor(slowWrite, fakeLocator(FIVE_VILLAGES), { progress }),
+      );
+      expect(progress.mock.calls.flat()).toEqual(
+        Array(3).fill("Progress: 5 features planned, finishing the final batch"),
+      );
+      expect(summary.processed).toBe(5);
+      expect(await postgres.readCheckpoint()).toBeUndefined();
     });
 
     it("count the features done before a resume as done", async () => {
@@ -1324,7 +1431,7 @@ describe("run", () => {
       const { deps, lines } = clockedDeps(fakeLocator(FIVE_VILLAGES));
       await run(oneBatch(), deps);
       expect(lines).toEqual([
-        "Progress: 5 of 5 features (100.0%), 0.1 features/second, less than a minute left",
+        "Progress: 4 of 5 features (80.0%), under 0.1 features/second, less than a minute left",
       ]);
     });
 
@@ -1336,7 +1443,7 @@ describe("run", () => {
       await run(oneBatch(), deps);
       expect(lines).toEqual([
         "Progress: could not count the features in scope, so the progress lines give no total: canceling statement due to lock timeout",
-        "Progress: 3 features done, 0.1 features/second",
+        "Progress: 2 features done, under 0.1 features/second",
       ]);
     });
 
@@ -1354,7 +1461,7 @@ describe("run", () => {
       const summary = await run(oneBatch(), deps);
       expect(summary.processed).toBe(5);
       expect(lines).toEqual([
-        "Progress: 3 features done (still counting the features in scope), 0.1 features/second",
+        "Progress: 2 features done (still counting the features in scope), under 0.1 features/second",
       ]);
       expect(signals.map(signal => signal.aborted)).toEqual([true]);
     });
@@ -1378,7 +1485,7 @@ describe("run", () => {
       expect(lines.length).toBeGreaterThan(0);
       for (const line of lines) {
         expect(line).toMatch(
-          /\d features\/second.* \(transliteration held it up 100% of the time: try --concurrency 2\)$/,
+          /\(transliteration held it up 100% of the time: try --concurrency 2\)$/,
         );
       }
     });
@@ -1393,7 +1500,7 @@ describe("run", () => {
       expect(lines.length).toBeGreaterThan(0);
       for (const line of lines) {
         expect(line).toMatch(
-          /\d features\/second.* \(transliteration held it up 100% of the time: try --concurrency 3\)$/,
+          /\(transliteration held it up 100% of the time: try --concurrency 3\)$/,
         );
       }
     });
@@ -1580,9 +1687,11 @@ describe("run", () => {
       const checking: PostgresAdapter = {
         ...postgres,
         saveCheckpoint: async (position, flags, inputs, counts) => {
-          const id = `${position.osmType}${position.osmId}`;
-          positions.push(id);
-          await checkUpTo(features.findIndex(f => `${f.osmType}${f.osmId}` === id) + 1);
+          if (position) {
+            const id = `${position.osmType}${position.osmId}`;
+            positions.push(id);
+            await checkUpTo(features.findIndex(f => `${f.osmType}${f.osmId}` === id) + 1);
+          }
           return postgres.saveCheckpoint(position, flags, inputs, counts);
         },
         deleteCheckpoint: async () => {
@@ -1615,7 +1724,7 @@ describe("run", () => {
           return postgres.write(batch);
         },
         saveCheckpoint: async (position, ...rest) => {
-          events.push(`save ${position.osmType}${position.osmId}`);
+          events.push(position ? `save ${position.osmType}${position.osmId}` : "start");
           return postgres.saveCheckpoint(position, ...rest);
         },
         deleteCheckpoint: async () => {
@@ -1625,6 +1734,7 @@ describe("run", () => {
       };
       const summary = await run(runOptions(), depsFor(recording, fakeLocator(FIVE_VILLAGES)));
       expect(events).toEqual([
+        "start",
         "write N1,N2",
         "save N2",
         "write N3,N4",

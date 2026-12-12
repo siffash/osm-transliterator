@@ -1,8 +1,10 @@
 import { type ChildProcess, execFile, spawn } from "node:child_process";
+import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import type { BoundingBox } from "./pbf-header";
 
 export type OsmiumFileInfo = {
+  format?: string;
   withHistory: boolean;
   box?: BoundingBox;
   options: Record<string, string>;
@@ -15,9 +17,18 @@ export type OsmiumProcess = {
 };
 
 export type OsmiumAdapter = {
-  readFileInfo: (path: string) => Promise<OsmiumFileInfo>;
-  startReader: (input: string, signal: AbortSignal) => OsmiumProcess;
-  startWriter: (headerOptions: Record<string, string>, signal: AbortSignal) => OsmiumProcess;
+  readFileInfo: (path: string, signal?: AbortSignal) => Promise<OsmiumFileInfo>;
+  hasLocationsOnWays: (
+    path: string,
+    info: OsmiumFileInfo,
+    signal?: AbortSignal,
+  ) => Promise<boolean>;
+  startReader: (input: string, signal: AbortSignal, locationsOnWays: boolean) => OsmiumProcess;
+  startWriter: (
+    headerOptions: Record<string, string>,
+    signal: AbortSignal,
+    locationsOnWays: boolean,
+  ) => OsmiumProcess;
 };
 
 export const OSMIUM_COMMAND = "osmium";
@@ -67,19 +78,24 @@ const trimmed = (text: string): string => {
   return clean.length > STDERR_LIMIT ? `…${clean.slice(-STDERR_LIMIT)}` : clean;
 };
 
-const run = (args: string[]): Promise<string> =>
+const run = (args: string[], signal?: AbortSignal): Promise<string> =>
   new Promise((resolve, reject) => {
-    execFile(OSMIUM_COMMAND, args, { maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
-      if (error === null) {
-        resolve(stdout);
-        return;
-      }
-      if (isMissingCommand(error)) {
-        reject(new OsmiumMissingError(error));
-        return;
-      }
-      reject(new OsmiumFailedError(args[0], trimmed(stderr) || error.message));
-    });
+    execFile(
+      OSMIUM_COMMAND,
+      args,
+      { maxBuffer: 16 * 1024 * 1024, signal },
+      (error, stdout, stderr) => {
+        if (error === null) {
+          resolve(stdout);
+          return;
+        }
+        if (isMissingCommand(error)) {
+          reject(new OsmiumMissingError(error));
+          return;
+        }
+        reject(new OsmiumFailedError(args[0], trimmed(stderr) || error.message));
+      },
+    );
   });
 
 const isBox = (value: unknown): value is BoundingBox =>
@@ -88,7 +104,10 @@ const isBox = (value: unknown): value is BoundingBox =>
   value.every(item => typeof item === "number" && Number.isFinite(item));
 
 export const parseFileInfo = (json: string): OsmiumFileInfo => {
-  const parsed = JSON.parse(json) as { header?: Record<string, unknown> };
+  const parsed = JSON.parse(json) as {
+    file?: { format?: string };
+    header?: Record<string, unknown>;
+  };
   const header = parsed.header ?? {};
   const options: Record<string, string> = {};
   if (typeof header.option === "object" && header.option !== null) {
@@ -97,7 +116,11 @@ export const parseFileInfo = (json: string): OsmiumFileInfo => {
     }
   }
   const boxes = Array.isArray(header.boxes) ? header.boxes : [];
-  const info: OsmiumFileInfo = { withHistory: header.with_history === true, options };
+  const info: OsmiumFileInfo = {
+    format: parsed.file?.format,
+    withHistory: header.with_history === true,
+    options,
+  };
   if (isBox(boxes[0])) info.box = boxes[0];
   return info;
 };
@@ -132,16 +155,53 @@ const start = (what: string, args: string[], withStdin: boolean, signal: AbortSi
   return process;
 };
 
+const scanWayLocations = async (path: string, signal?: AbortSignal): Promise<boolean> => {
+  const stop = new AbortController();
+  const reader = start(
+    "cat (checking for coordinates on ways)",
+    ["cat", "--no-progress", "-t", "way", "-f", "opl,locations_on_ways", "--", path],
+    false,
+    signal ? AbortSignal.any([signal, stop.signal]) : stop.signal,
+  );
+  try {
+    const lines = createInterface({ input: reader.stdout });
+    for await (const line of lines) {
+      if (/ N\S*x[-\d]/.test(line)) return true;
+    }
+    await reader.done;
+    return false;
+  } finally {
+    stop.abort();
+    await reader.done.catch(() => undefined);
+  }
+};
+
 export const createOsmiumAdapter = (): OsmiumAdapter => ({
-  readFileInfo: async path => parseFileInfo(await run(["fileinfo", "-j", "--", path])),
-  startReader: (input, signal) =>
+  readFileInfo: async (path, signal) =>
+    parseFileInfo(await run(["fileinfo", "-j", "--", path], signal)),
+  hasLocationsOnWays: async (path, { format, options }, signal) => {
+    if (format === "XML" || format === "OPL") return scanWayLocations(path, signal);
+    return Object.entries(options).some(
+      ([key, value]) => /^pbf_optional_feature_\d+$/.test(key) && value === "LocationsOnWays",
+    );
+  },
+  startReader: (input, signal, locationsOnWays) =>
     start(
       "cat (reading the input file)",
-      ["cat", "--no-progress", "-f", "opl", "-o", "-", "--", input],
+      [
+        "cat",
+        "--no-progress",
+        "-f",
+        locationsOnWays ? "opl,locations_on_ways" : "opl",
+        "-o",
+        "-",
+        "--",
+        input,
+      ],
       false,
       signal,
     ),
-  startWriter: (headerOptions, signal) =>
+  startWriter: (headerOptions, signal, locationsOnWays) =>
     start(
       "cat (writing the output file)",
       [
@@ -150,7 +210,7 @@ export const createOsmiumAdapter = (): OsmiumAdapter => ({
         "-F",
         "opl",
         "-f",
-        "pbf",
+        locationsOnWays ? "pbf,locations_on_ways" : "pbf",
         "-o",
         "-",
         ...Object.entries(headerOptions).map(([name, value]) => `--output-header=${name}=${value}`),

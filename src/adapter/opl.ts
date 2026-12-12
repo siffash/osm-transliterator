@@ -12,6 +12,7 @@ export type OplMergeStats = {
 
 export type OplMergeOptions = {
   features: AsyncIterator<Feature>;
+  locationsOnWays?: boolean;
   beforeEnd?: () => Promise<void>;
 };
 
@@ -135,7 +136,11 @@ export const readingAtOnce = <T>(source: AsyncIterable<T>): AsyncIterable<T> => 
   };
 };
 
-export const createOplMerge = ({ features, beforeEnd }: OplMergeOptions): OplMerge => {
+export const createOplMerge = ({
+  features,
+  locationsOnWays,
+  beforeEnd,
+}: OplMergeOptions): OplMerge => {
   const stats: OplMergeStats = { objects: 0, changed: 0, added: 0, plain: 0 };
   let newest: Buffer | undefined;
   let last: { position: Position; type: OsmType; id: number } | undefined;
@@ -221,12 +226,21 @@ export const createOplMerge = ({ features, beforeEnd }: OplMergeOptions): OplMer
     last = { position, type: osmType, id };
     stats.objects++;
     stats.lastType = osmType;
-    readTimestamp(buffer.subarray(start, end));
+    const line = buffer.subarray(start, end);
+    readTimestamp(line);
+    if (locationsOnWays && osmType === "W") {
+      const nodes = line.lastIndexOf(" N");
+      if (nodes !== -1 && line.includes("xy", nodes + 2)) {
+        throw new Error(
+          `Way W${id} has a node reference without embedded coordinates. Export needs a complete set of way coordinates for LocationsOnWays output.`,
+        );
+      }
+    }
     if (next !== undefined && comparePositions(positionOf(next), position) < 0) {
       throw missingError(next);
     }
     if (next === undefined || comparePositions(positionOf(next), position) !== 0) return undefined;
-    const merged = mergeLine(buffer.subarray(start, end), next);
+    const merged = mergeLine(line, next);
     await advance();
     return merged;
   };

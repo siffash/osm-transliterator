@@ -39,17 +39,73 @@ const ISO_CODE = `lower(coalesce(nullif(btrim(tags->>'ISO3166-1:alpha2'), ''), n
 
 const DROP_TABLES_SQL = `DROP TABLE IF EXISTS pg_temp.${ADMIN_TABLE}, pg_temp.${BOUNDARY_TABLE}, pg_temp.${GRID_TABLE}`;
 
-const POLYGONAL = `geom IS NOT NULL AND ST_GeometryType(geom) IN ('ST_Polygon', 'ST_MultiPolygon') AND NOT ST_IsEmpty(geom)`;
+const POLYGONAL = `features.geom IS NOT NULL AND ST_GeometryType(features.geom) IN ('ST_Polygon', 'ST_MultiPolygon') AND NOT ST_IsEmpty(features.geom)`;
+
+export const longitudeSpan = (geom: string): string => `(ST_XMax(${geom}) - ST_XMin(${geom}))`;
+
+const unwrapPolygon = (western: boolean): string => `WITH vertices AS (
+  SELECT path[1] AS ring, path[2] AS vertex, geom,
+         ST_X(geom) - lag(ST_X(geom)) OVER (PARTITION BY path[1] ORDER BY path[2]) AS jump
+  FROM ST_DumpPoints(part.geom)
+), offsets AS (
+  SELECT *, sum(CASE WHEN jump > 180 THEN -360 WHEN jump < -180 THEN 360 ELSE 0 END)
+            OVER (PARTITION BY ring ORDER BY vertex) AS dx
+  FROM vertices
+), bounds AS (
+  SELECT ring, min(x) AS west, max(x) AS east, (min(x) + max(x)) / 2 AS center
+  FROM (SELECT ring, ST_X(geom) + dx AS x FROM offsets) AS longitudes
+  GROUP BY ring
+), ring_offsets AS (
+  SELECT b.ring, 360 * round((shell.center - b.center) / 360)
+                 + CASE WHEN ${western ? "shell.east > 180 THEN -360" : "shell.west < -180 THEN 360"} ELSE 0 END AS ring_dx
+  FROM bounds AS b CROSS JOIN bounds AS shell WHERE shell.ring = 1
+), aligned AS (
+  SELECT ring, ST_MakeLine(ST_Translate(geom, dx + ring_dx, 0) ORDER BY vertex) AS line
+  FROM offsets JOIN ring_offsets USING (ring) GROUP BY ring
+), polygon_rings AS (
+  SELECT array_agg(line ORDER BY ring) AS lines,
+         bool_and(ST_NPoints(line) >= 4 AND ST_IsClosed(line)) AS can_make_polygon
+  FROM aligned
+)
+SELECT CASE WHEN can_make_polygon THEN ST_MakePolygon(lines[1], lines[2:]) END FROM polygon_rings`;
+
+const unwrappedPolygons = (geom: string, western = false): string => `(
+  SELECT ST_CollectionExtract(ST_Collect(
+    CASE WHEN ${longitudeSpan("unwrapped.geom")} < 360 AND ST_IsValid(unwrapped.geom)
+         THEN unwrapped.geom ELSE ${western ? "NULL" : "part.geom"} END
+  ), 3)
+  FROM ST_Dump(${geom}) AS part
+  CROSS JOIN LATERAL (
+    SELECT CASE WHEN ${longitudeSpan("part.geom")} > 180 THEN (${unwrapPolygon(western)}) END AS geom
+    OFFSET 0
+  ) AS unwrapped
+  ${western ? "WHERE ST_XMin(unwrapped.geom) <= -180" : ""}
+)`;
+
+export const locatorGeometry = (geom: string, wideNonPolygon = geom): string => `CASE
+  WHEN ${longitudeSpan(geom)} > 180 THEN CASE
+    WHEN ST_GeometryType(${geom}) IN ('ST_Polygon', 'ST_MultiPolygon') THEN ${unwrappedPolygons(geom)}
+    ELSE ${wideNonPolygon} END
+  ELSE ${geom} END`;
+
+const indexGeometry = (geom: string): string => `LATERAL (
+  SELECT normalized.geom, CASE WHEN ST_XMax(normalized.geom) > 180
+         AND ST_GeometryType(${geom}) IN ('ST_Polygon', 'ST_MultiPolygon')
+         THEN ${unwrappedPolygons(geom, true)} END AS west_geom
+  FROM (SELECT ${locatorGeometry(geom)} AS geom OFFSET 0) AS normalized
+) AS shapes`;
 
 const COPY_ADMIN_SQL = `CREATE TEMP TABLE ${ADMIN_TABLE} AS
-SELECT osm_type, osm_id, tags, geom, level, polygonal,
+SELECT osm_type, osm_id, tags, geom, west_geom, level, polygonal,
        tags->>'default_language' AS default_language,
        CASE WHEN level = 2 AND ${ISO_CODE} ~ '^[a-z]{2}$' THEN ${ISO_CODE} END AS country_code,
        CASE WHEN polygonal THEN ST_Area(geom) END AS area
 FROM (
-  SELECT osm_type, osm_id, tags, geom, ${LEVEL} AS level, ${POLYGONAL} AS polygonal
-  FROM features
+  SELECT osm_type, osm_id, tags, shapes.geom, shapes.west_geom,
+         ${LEVEL} AS level, ${POLYGONAL} AS polygonal
+  FROM features CROSS JOIN ${indexGeometry("features.geom")}
   WHERE tags->>'boundary' = 'administrative'
+  OFFSET 0
 ) AS admin`;
 
 const INVALID_SQL = `SELECT osm_type || osm_id AS id
@@ -59,9 +115,10 @@ ORDER BY osm_type, osm_id`;
 
 export const BUILD_BOUNDARIES_SQL = `CREATE TEMP TABLE ${BOUNDARY_TABLE} AS
 SELECT osm_type, osm_id, level, default_language, country_code, area,
-       ST_Subdivide(geom, ${SUBDIVIDE_VERTICES}) AS geom
-FROM ${ADMIN_TABLE}
-WHERE level IS NOT NULL AND polygonal AND ST_IsValid(geom)`;
+       ST_Subdivide(indexed.geom, ${SUBDIVIDE_VERTICES}) AS geom
+FROM ${ADMIN_TABLE} AS admin
+CROSS JOIN LATERAL (VALUES (admin.geom), (admin.west_geom)) AS indexed(geom)
+WHERE level IS NOT NULL AND polygonal AND ST_IsValid(admin.geom) AND indexed.geom IS NOT NULL`;
 
 const INDEX_BOUNDARIES_SQL = `CREATE INDEX ON ${BOUNDARY_TABLE} USING gist (geom); ANALYZE ${BOUNDARY_TABLE}`;
 
@@ -76,14 +133,27 @@ const DROP_ADMIN_SQL = `DROP TABLE ${ADMIN_TABLE}`;
 const HAS_GRID_SQL = `SELECT to_regclass('${SOURCE_GRID_TABLE}') IS NOT NULL AS present`;
 
 const BUILD_GRID_SQL = `CREATE TEMP TABLE ${GRID_TABLE} AS
-SELECT lower(btrim(country_code)) AS country_code, area, geometry AS geom
+SELECT lower(btrim(country_code)) AS country_code, area, indexed.geom
 FROM ${SOURCE_GRID_TABLE}
-WHERE geometry IS NOT NULL AND lower(btrim(country_code)) ~ '^[a-z]{2}$'`;
+CROSS JOIN ${indexGeometry("geometry")}
+CROSS JOIN LATERAL (VALUES (shapes.geom), (shapes.west_geom)) AS indexed(geom)
+WHERE geometry IS NOT NULL AND lower(btrim(country_code)) ~ '^[a-z]{2}$' AND indexed.geom IS NOT NULL`;
 
 const INDEX_GRID_SQL = `CREATE INDEX ON ${GRID_TABLE} USING gist (geom); ANALYZE ${GRID_TABLE}`;
 
-const GRID_COUNTRY = `(SELECT g.country_code FROM ${GRID_TABLE} AS g
-     WHERE ST_Covers(g.geom, p.point)
+const datelineExtent = (
+  table: string,
+): string => `(SELECT ST_Extent(geom)::geometry::text FROM ${table}
+  WHERE geom && 'SRID=4326;LINESTRING(180 -90, 180 90)'::geometry)`;
+
+const matchingRows = (table: string, predicate: string, extent: string): string => `(
+  SELECT * FROM ${table} WHERE ${predicate}(geom, p.point)
+  UNION ALL
+  SELECT * FROM ${table}
+  WHERE p.east_dateline && ${extent}::geometry AND ${predicate}(geom, p.east_dateline)
+)`;
+
+const GRID_COUNTRY = `(SELECT g.country_code FROM ${matchingRows(GRID_TABLE, "ST_Covers", "$4")} AS g
      ORDER BY g.area, g.country_code LIMIT 1)`;
 
 export const buildLocateQuery = (hasGrid: boolean): string => `SELECT p.i,
@@ -94,12 +164,15 @@ export const buildLocateQuery = (hasGrid: boolean): string => `SELECT p.i,
             'countryCode', b.country_code)
           ORDER BY b.level DESC, b.area, b.osm_type, b.osm_id), '[]'::jsonb)
    FROM (SELECT DISTINCT osm_type, osm_id, level, default_language, country_code, area
-         FROM ${BOUNDARY_TABLE}
-         WHERE ST_Intersects(geom, p.point)) AS b) AS boundaries,
+         FROM ${matchingRows(BOUNDARY_TABLE, "ST_Intersects", "$3")} AS matches) AS b) AS boundaries,
   ${hasGrid ? GRID_COUNTRY : "NULL::text"} AS grid_country
 FROM (
-  SELECT u.i, ST_SetSRID(ST_MakePoint(u.lon, u.lat), 4326) AS point
+  SELECT u.i, ST_SetSRID(ST_MakePoint(c.lon, u.lat), 4326) AS point,
+         CASE WHEN c.lon = -180 THEN ST_SetSRID(ST_MakePoint(180, u.lat), 4326) END AS east_dateline
   FROM unnest($1::float8[], $2::float8[]) WITH ORDINALITY AS u(lat, lon, i)
+  CROSS JOIN LATERAL (
+    SELECT CASE WHEN u.lon = 180 THEN -180 WHEN u.lon BETWEEN -180 AND 180 THEN u.lon END AS lon
+  ) AS c
 ) AS p
 ORDER BY p.i`;
 
@@ -157,9 +230,10 @@ const oneConnectionNeeded = (error: unknown): unknown =>
     : error;
 
 export const createBoundaryLocator = (client: LocatorClient): BoundaryLocator => {
-  let ready: Promise<Prepared & { hasGrid: boolean }> | undefined;
+  type PreparedIndex = Prepared & { locateQuery: string; datelineExtents: (string | null)[] };
+  let ready: Promise<PreparedIndex> | undefined;
 
-  const build = async (): Promise<Prepared & { hasGrid: boolean }> => {
+  const build = async (): Promise<PreparedIndex> => {
     await client.query(DROP_TABLES_SQL);
     await client.query(COPY_ADMIN_SQL);
     const invalid = (await client.query(INVALID_SQL)).rows.map(row => (row as { id: string }).id);
@@ -180,10 +254,15 @@ export const createBoundaryLocator = (client: LocatorClient): BoundaryLocator =>
       await client.query(BUILD_GRID_SQL);
       await client.query(INDEX_GRID_SQL);
     }
-    return { countries, invalid, hasGrid };
+    const tables = hasGrid ? [BOUNDARY_TABLE, GRID_TABLE] : [BOUNDARY_TABLE];
+    const extents = await client.query(
+      `SELECT ARRAY[${tables.map(datelineExtent).join(", ")}] AS extents`,
+    );
+    const { extents: datelineExtents } = extents.rows[0] as { extents: (string | null)[] };
+    return { countries, invalid, locateQuery: buildLocateQuery(hasGrid), datelineExtents };
   };
 
-  const prepared = (): Promise<Prepared & { hasGrid: boolean }> => {
+  const prepared = (): Promise<PreparedIndex> => {
     if (ready === undefined) {
       const started = build().catch((error: unknown) => {
         throw oneConnectionNeeded(error);
@@ -202,14 +281,15 @@ export const createBoundaryLocator = (client: LocatorClient): BoundaryLocator =>
   };
 
   const locate = async (points: readonly Point[]): Promise<Located[]> => {
-    const { countries, hasGrid } = await prepared();
+    const { countries, locateQuery, datelineExtents } = await prepared();
     if (points.length === 0) return [];
     let rows: LocateRow[];
     try {
       rows = (
-        await client.query(buildLocateQuery(hasGrid), [
+        await client.query(locateQuery, [
           points.map(point => point.lat),
           points.map(point => point.lon),
+          ...datelineExtents,
         ])
       ).rows as LocateRow[];
     } catch (error) {

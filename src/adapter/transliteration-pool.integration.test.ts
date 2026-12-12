@@ -274,6 +274,7 @@ describe("the pool behind the engine", () => {
         createCheckpointTable: async () => undefined,
         readCheckpoint: async () => undefined,
         saveCheckpoint: async position => {
+          if (position === null) return;
           checkpoints++;
           checkSettled(position.osmId);
         },

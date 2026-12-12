@@ -454,7 +454,7 @@ describe("adapter/postgres checkpoint", () => {
       inputs,
       counts,
     });
-    expect(typeof checkpoint?.position.osmId).toBe("number");
+    expect(typeof checkpoint?.position?.osmId).toBe("number");
   });
 
   it("stores a null targetLangs as null", async () => {

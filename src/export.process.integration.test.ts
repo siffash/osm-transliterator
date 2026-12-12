@@ -80,7 +80,9 @@ afterAll(async () => {
 });
 
 beforeEach(async () => {
-  await db.client.query("DROP TABLE IF EXISTS features, osm2pgsql_properties");
+  await db.client.query(
+    "DROP TABLE IF EXISTS features, osm2pgsql_properties, osm_transliterator_checkpoint",
+  );
   execFileSync(
     "osm2pgsql",
     ["-O", "flex", "-S", LUA_CONFIG, "--slim", "--drop", "-d", db.name, input],
@@ -117,6 +119,60 @@ describe("osm-transliterator export, as a process", () => {
       stderr:
         "Error: Missing required flag --db-url\nRun osm-transliterator export --help to see the usage.\n",
     });
+  });
+
+  it("blocks a partial export after the first batch is written and allows it after resume", async () => {
+    const postgres = createPostgresAdapter({ dbUrl: db.url });
+    const args = [
+      "--db-url",
+      db.url,
+      "--target-langs",
+      "de",
+      "--batch-size",
+      "1",
+      "--concurrency",
+      "1",
+    ];
+    const output = nextOutput();
+    try {
+      await postgres.createCheckpointTable();
+      await db.client.query(`ALTER TABLE osm_transliterator_checkpoint
+        ADD CONSTRAINT fail_progress_save CHECK (counts->>'processed' = '0')`);
+
+      const failed = await runCli(args);
+      expect(failed.code).toBe(1);
+      expect(failed.stderr).toContain("fail_progress_save");
+      const { rows } = await db.client.query(
+        "SELECT osm_type, osm_id FROM features WHERE tags ? 'name:de:x-translit'",
+      );
+      expect(rows).toEqual([{ osm_type: "N", osm_id: "1" }]);
+      expect(await postgres.readCheckpoint()).toMatchObject({
+        position: null,
+        counts: { processed: 0 },
+      });
+
+      const refused = await runCli(exportArgs(output));
+      expect(refused.code).toBe(1);
+      expect(refused.stderr).toContain("before the first feature");
+      expect(existsSync(output)).toBe(false);
+      expect(existsSync(`${output}.tmp`)).toBe(false);
+      expect((await runCli([...args, "--include-poi"])).code).toBe(2);
+
+      await db.client.query(
+        "ALTER TABLE osm_transliterator_checkpoint DROP CONSTRAINT fail_progress_save",
+      );
+      const resumed = await runCli(args);
+      expect(resumed.code).toBe(0);
+      expect(resumed.stdout).toContain("Features processed: 4\n");
+      expect(await postgres.readCheckpoint()).toBeUndefined();
+      expect((await runCli(exportArgs(output))).code).toBe(0);
+      const tags = execFileSync("osmium", ["getid", "-f", "opl", output, "w10"], {
+        encoding: "utf8",
+      });
+      expect(tags).toContain("name:de=");
+    } finally {
+      await postgres.close();
+    }
   });
 
   it("exits 1 when the file does not match features", async () => {

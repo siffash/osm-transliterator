@@ -14,11 +14,13 @@ import { createOplMerge, FileMismatchError, type OplMergeStats } from "./adapter
 import { createBoundingBoxPatch } from "./adapter/pbf-header";
 import {
   createPostgresAdapter,
+  type ExportLock,
   type ExportSnapshot,
   type ImportInfo,
   type PostgresAdapter,
 } from "./adapter/postgres";
 import {
+  describeCheckpointPosition,
   endOfFlags,
   errorMessage,
   EXIT_CODES,
@@ -192,9 +194,8 @@ const checkImport = (info: ImportInfo): string => {
 
 const checkNoUnfinishedRun = (snapshot: ExportSnapshot): void => {
   if (snapshot.checkpoint === undefined) return;
-  const { osmType, osmId } = snapshot.checkpoint;
   throw new Error(
-    `A run is unfinished: its checkpoint in osm_transliterator_checkpoint is at ${osmType}${osmId}, ` +
+    `A run is unfinished: its checkpoint in osm_transliterator_checkpoint is ${describeCheckpointPosition(snapshot.checkpoint)}, ` +
       "so features holds only part of the names. Rerun the same osm-transliterator command " +
       "to finish the run, then export.",
   );
@@ -247,12 +248,14 @@ type CopyPlan = {
   file: WriteStream;
   snapshot: ExportSnapshot;
   headerOptions: Record<string, string>;
+  locationsOnWays: boolean;
   box: Parameters<typeof createBoundingBoxPatch>[0];
+  status: { line: () => string };
 };
 
 const copy = async (
   deps: ExportDeps,
-  { input, file, snapshot, headerOptions, box }: CopyPlan,
+  { input, file, snapshot, headerOptions, locationsOnWays, box, status }: CopyPlan,
 ): Promise<OplMergeStats> => {
   const { stopSignal } = deps;
   const controller = new AbortController();
@@ -263,22 +266,18 @@ const copy = async (
     errors.push(error);
     controller.abort(error);
   };
-  const progress = deps.progress ?? (() => undefined);
-  let merge: ReturnType<typeof createOplMerge> | undefined;
-  const timer = setInterval(() => {
-    if (merge !== undefined) progress(formatExportProgress(merge.stats));
-  }, deps.progressIntervalMs ?? EXPORT_PROGRESS_INTERVAL_MS);
-  timer.unref();
   try {
     if (stopSignal?.aborted) throw stopSignal.reason;
-    const reader = deps.osmium.startReader(input, controller.signal);
-    const writer = deps.osmium.startWriter(headerOptions, controller.signal);
+    const reader = deps.osmium.startReader(input, controller.signal, locationsOnWays);
+    const writer = deps.osmium.startWriter(headerOptions, controller.signal, locationsOnWays);
     const stdin = writer.stdin;
     if (stdin === undefined) throw new Error("osmium cat (writing the output file) has no input");
-    merge = createOplMerge({
+    const merge = createOplMerge({
       features: snapshot.readNamedFeatures(),
+      locationsOnWays,
       beforeEnd: () => reader.done,
     });
+    status.line = () => formatExportProgress(merge.stats);
     const tasks = [
       pipeline(reader.stdout, merge.transform, stdin, { signal: controller.signal }),
       pipeline(writer.stdout, createBoundingBoxPatch(box), file, { signal: controller.signal }),
@@ -290,7 +289,6 @@ const copy = async (
     if (errors.length > 0) throw errors.find(isProcessFailure) ?? errors[0];
     return merge.stats;
   } finally {
-    clearInterval(timer);
     stopSignal?.removeEventListener("abort", stop);
     controller.abort();
     if (!file.closed) {
@@ -322,9 +320,9 @@ export const runExport = async (
   options: ExportOptions,
   deps: ExportDeps,
 ): Promise<ExportSummary> => {
-  const { stopSignal } = deps;
+  const { stopSignal, progress, progressIntervalMs = EXPORT_PROGRESS_INTERVAL_MS } = deps;
   const paths = await checkFiles(options);
-  const info = await deps.osmium.readFileInfo(paths.input);
+  const info = await deps.osmium.readFileInfo(paths.input, stopSignal);
   if (info.withHistory) {
     throw new Error(
       `--input ${options.input} is a history file (several versions of each object): ` +
@@ -337,15 +335,24 @@ export const runExport = async (
     if (value !== undefined) headerOptions[name] = value;
   }
   stopSignal?.throwIfAborted();
-  const lock = await deps.postgres.lockExport();
-  if (!lock.acquired) throw lockedError(lock.holderPid);
+  const status = { line: () => "Progress: acquiring the shared run lock" };
+  const timer = progress && setInterval(() => progress(status.line()), progressIntervalMs);
+  timer?.unref();
+  let lock: ExportLock | undefined;
   let snapshot: ExportSnapshot | undefined;
   let created = false;
   try {
+    lock = await deps.postgres.lockExport();
+    if (!lock.acquired) throw lockedError(lock.holderPid);
+    status.line = () => "Progress: checking the database import and checkpoint";
     snapshot = await deps.postgres.openExportSnapshot();
     const dataDate = checkImport(snapshot.importInfo);
     checkNoUnfinishedRun(snapshot);
     stopSignal?.throwIfAborted();
+    status.line = () => "Progress: scanning ways for embedded coordinates";
+    const locationsOnWays = await deps.osmium.hasLocationsOnWays(paths.input, info, stopSignal);
+    stopSignal?.throwIfAborted();
+    status.line = () => "Progress: opening the temporary output file";
     const file = await createTemporary(paths.temporary);
     created = true;
     const stats = await copy(deps, {
@@ -353,10 +360,13 @@ export const runExport = async (
       file,
       snapshot,
       headerOptions,
+      locationsOnWays,
       box: info.box,
+      status,
     });
     checkSameData(stats, dataDate);
     stopSignal?.throwIfAborted();
+    status.line = () => "Progress: publishing the output file";
     await publish(paths, options.output);
     created = false;
     return {
@@ -367,9 +377,10 @@ export const runExport = async (
       plain: stats.plain,
     };
   } finally {
+    clearInterval(timer);
     if (created) await removeQuietly(paths.temporary);
     await snapshot?.close().catch(() => undefined);
-    await lock.release().catch(() => undefined);
+    if (lock?.acquired) await lock.release().catch(() => undefined);
   }
 };
 

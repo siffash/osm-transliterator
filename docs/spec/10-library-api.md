@@ -8,8 +8,11 @@ The package also works as a library, with no worker threads. It does for your fe
 
 Section 7.1 has the exact interfaces.
 
+For the first example, install the library, the PostgreSQL client for Node.js, and the client's TypeScript declarations.
+
 ```sh
-npm install osm-transliterator
+npm install osm-transliterator pg
+npm install --save-dev @types/pg
 ```
 
 The examples are ES modules with top-level `await` (for example `.mts` files).
@@ -27,7 +30,7 @@ const { tags, added, noPrimarySource } = await transliterateFeature(feature, loc
 await client.end();
 ```
 
-`pg` is the PostgreSQL client for Node.js (`npm install pg`). With a Quebec database set up as in the README, `location` is `{ chain: [{ id: "R7698652" }, { id: "R7698648" }, { id: "R8098885" }, { id: "R61549", defaultLanguage: "fr" }, { id: "R1428125", defaultLanguage: "en" }], countryCode: "ca" }`: the town, its regional county, its region, Quebec and Canada. Quebec's `default_language=fr` makes `name` French. Then `noPrimarySource === false`, `added` holds 52 `:x-translit` keys, among them `"name:fr:x-translit": "Saint-Jérôme"`, `"name:ru:x-translit": "Сен-Жером"` and `"name:sr-Latn:x-translit": "Sen Žerom"`, and `tags` is the feature's own tags plus `added`.
+With a Quebec database set up as in the README, `location` is `{ chain: [{ id: "R7698652" }, { id: "R7698648" }, { id: "R8098885" }, { id: "R61549", defaultLanguage: "fr" }, { id: "R1428125", defaultLanguage: "en" }], countryCode: "ca" }`: the town, its regional county, its region, Quebec and Canada. Quebec's `default_language=fr` makes `name` French. Then `noPrimarySource === false`, `added` holds 52 `:x-translit` keys, among them `"name:fr:x-translit": "Saint-Jérôme"`, `"name:ru:x-translit": "Сен-Жером"` and `"name:sr-Latn:x-translit": "Sen Žerom"`, and `tags` is the feature's own tags plus `added`.
 
 To fill many features, locate them, then pass them to `transliterateFeatures` a few hundred at a time (`myFeatures` stands for your own list of features with their coordinates):
 

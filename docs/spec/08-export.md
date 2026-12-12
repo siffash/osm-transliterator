@@ -20,6 +20,7 @@ The names a run writes stay in `features`, a table no other tool knows. `osm-tra
 - For each marker among the object's resulting tags, the plain key (`name:<lang>`, and `name:sr-Latn`) is added with the marker's value when the object has no such key. The marker stays. A marker the file already had counts too. An existing plain key, human or not, is never replaced.
 - Every other object keeps its tags exactly, in their order and with their values.
 - The header keeps the input's bounding box and its replication timestamp, sequence number and base URL, and says the file is sorted by type and ID.
+- When ways carry coordinates on their node references, the output preserves those coordinates and declares the PBF `LocationsOnWays` extension. This also works for extracts that omit the corresponding node objects. If a reference is missing its coordinates in this mode, export stops and identifies the way.
 
 **The features compared.** Every row of `features` that has at least one `name:*` key: a row without one has no marker, so a run wrote nothing to it. For each, the object of the same type and ID in the file must:
 
@@ -45,6 +46,7 @@ Checks 1 to 5 fail with exit code 1; a lost or refused database connection gives
 - Merge (`adapter/opl`): reads the lines, keeps the newest timestamp, checks the order, and walks the cursor's rows alongside: a row before the current line is missing from the file; a row at the current line is compared and merged. A changed line keeps every field but the tag field (`T…`), which is rebuilt. It starts reading the reader's output before it waits for the first row: Node discards a child process's unread output once the child exits.
 - OPL escaping, as `osmium` writes it: every character outside `U+0021–U+0024`, `U+0026–U+002B`, `U+002D–U+003C`, `U+003E–U+003F`, `U+0041–U+007E`, `U+00A1–U+00AC` and `U+00AE–U+05FF` is written as `%<hex>%`, lower-case hex, at least 2 digits up to `U+00FF`, 4 up to `U+FFFF`, and as many as needed above. Decoding accepts any `%<hex>%`.
 - Writer: `osmium cat --no-progress -F opl -f pbf -o - --output-header=sorting=Type_then_ID` plus `--output-header` for each of the three replication options the input has, reading the merged lines from stdin.
+- For PBF input, `osmium fileinfo -j` reports `LocationsOnWays` among its optional features. For XML and OPL, export scans ways for embedded coordinates after it acquires the shared run lock and checks the import and checkpoint. The scan stops at the first embedded coordinate or the end of the file. When coordinates are present, the reader uses `-f opl,locations_on_ways` and the writer uses `-f pbf,locations_on_ways`.
 - Header (`adapter/pbf-header`): OPL carries no bounding box and `osmium` has no option to set one, so the tool adds the input's first box (from `osmium fileinfo -j`) to the first block of the writer's output, the `OSMHeader` block: it inflates the block's data, appends a `HeaderBBox` field (left, right, top, bottom, in nanodegrees, zigzag-encoded), and writes the block back zlib-compressed. A header that already has a box is left as it is; other blocks pass through.
 - Memory stays flat: no stage holds more than a chunk of the stream and a page of rows.
 
@@ -62,6 +64,6 @@ Name tags added: <markers added from features>
 Plain name tags added: <plain keys added>
 ```
 
-stderr: every 30 seconds while copying, `Progress: 10,468,105 objects copied (now at nodes), 4,948 of them with new names so far`; errors.
+Export reports progress on stderr every 30 seconds from the database checks through publication of the output file. During the XML or OPL scan it prints `Progress: scanning ways for embedded coordinates`. During the copy it reports counts, for example `Progress: 10,468,105 objects copied (now at nodes), 4,948 of them with new names so far`. Errors also go to stderr.
 
 **Error priority.** The copy runs four things at once (the two `osmium` processes and the two streams between them). The first failure stops all four; the error reported is a failed or missing `osmium`, if there is one, otherwise the first failure, so that a broken input file is reported as `osmium`'s own message rather than as a missing feature. A stop signal takes precedence over both.

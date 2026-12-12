@@ -30,6 +30,7 @@ const box = (west: number, south: number, east: number, north: number): string =
 const BIG = box(-10, -10, 10, 10);
 const MIDDLE = box(-5, -5, 5, 5);
 const SMALL = box(-1, -1, 1, 1);
+const ACROSS_DATELINE = box(179, 10, -179, 12);
 const BOWTIE = "POLYGON((0 0, 1 1, 1 0, 0 1, 0 0))";
 
 type Row = { type?: "N" | "W" | "R"; id: number; tags: Record<string, string>; wkt: string | null };
@@ -156,10 +157,136 @@ describe("the boundary chain", () => {
     expect(found.location.chain.map(item => item.id)).toEqual(["W3", "R8"]);
   });
 
+  it("reports short rings in dateline boundaries and still locates valid neighbors", async () => {
+    await insert(boundary(1, "4", ACROSS_DATELINE));
+    await db.client.query(`INSERT INTO features (osm_type, osm_id, tags, geom)
+      SELECT 'R', id, '{"boundary":"administrative","admin_level":"8"}', ST_GeomFromGeoJSON(shape)
+      FROM (VALUES
+        (2, '{"type":"Polygon","coordinates":[[[179,11],[-179,11],[179,11]]]}'),
+        (3, '{"type":"Polygon","coordinates":[[[178,9],[-178,9],[-178,13],[178,13],[178,9]],
+                                              [[179,11],[-179,11],[179,11]]]}')
+      ) AS malformed(id, shape)`);
+
+    const locator = createBoundaryLocator(client);
+    expect((await locator.prepare()).invalid).toEqual(["R2", "R3"]);
+    const [found] = await locator.locate([{ lat: 11, lon: 179.5 }]);
+    expect(found.location.chain).toEqual([{ id: "R1" }]);
+  });
+
   it("counts a point on a boundary's edge as inside", async () => {
     await insert(boundary(1, "8", SMALL), boundary(2, "8", box(1, -1, 3, 1)));
     const { location } = await locationAt(0, 1);
     expect(location.chain.map(item => item.id)).toEqual(["R1", "R2"]);
+  });
+
+  it("finds an unsplit dateline country on both sides and orders it by its local area", async () => {
+    await insert(
+      boundary(1, "2", ACROSS_DATELINE, { "ISO3166-1": "FJ", default_language: "fj" }),
+      boundary(2, "2", box(175, 9, 180, 13), { "ISO3166-1": "NZ" }),
+    );
+    const locate = createLocator({ client });
+    const fiji = { id: "R1", defaultLanguage: "fj" };
+    expect(await locate(11, 179.5)).toEqual({ chain: [fiji, { id: "R2" }], countryCode: "fj" });
+    for (const lon of [-179.5, -179]) {
+      expect(await locate(11, lon)).toEqual({ chain: [fiji], countryCode: "fj" });
+    }
+    expect((await locate(11, 180)).chain).toEqual([fiji, { id: "R2" }]);
+    expect(await locate(11, -180)).toEqual(await locate(11, 180));
+    expect(await locate(11, 0)).toEqual({ chain: [] });
+  });
+
+  it("keeps holes, distant islands and boundaries already split at the dateline", async () => {
+    await insert(
+      boundary(
+        1,
+        "4",
+        `MULTIPOLYGON(
+        ((177 0,-177 0,-177 4,177 4,177 0), (179 1,-179 1,-179 3,179 3,179 1)),
+        ((-2 0,2 0,2 4,-2 4,-2 0)))`,
+      ),
+      boundary(
+        2,
+        "8",
+        `MULTIPOLYGON(
+        ((179 1,180 1,180 3,179 3,179 1)), ((-180 1,-179 1,-179 3,-180 3,-180 1)))`,
+      ),
+    );
+    const found = await locateAt([2, 178], [2, -178], [2, 179.5], [2, -179.5], [2, 0], [2, 90]);
+    expect(found.map(({ location }) => location.chain.map(item => item.id))).toEqual([
+      ["R1"],
+      ["R1"],
+      ["R2"],
+      ["R2"],
+      ["R1"],
+      [],
+    ]);
+  });
+
+  it("keeps a wide boundary whose edges run through Greenwich", async () => {
+    await insert(boundary(1, "2", "POLYGON((-150 0,0 0,150 0,150 10,0 10,-150 10,-150 0))"));
+    const found = await locateAt([5, 0], [5, 120], [5, -120], [5, 179]);
+    expect(found.map(({ location }) => location.chain.length)).toEqual([1, 1, 1, 0]);
+  });
+
+  it("includes the exact edge after unwrapping without including the next OSM coordinate outside", async () => {
+    await insert(
+      boundary(
+        1,
+        "4",
+        `POLYGON((
+      -171.8647198 10,100 10,3.1352802 10,3.1352802 12,100 12,-171.8647198 12,-171.8647198 10
+    ))`,
+      ),
+    );
+    const found = await locateAt([11, 3.1352801], [11, 3.1352802], [11, 3.1352803]);
+    expect(found.map(({ location }) => location.chain.length)).toEqual([0, 1, 1]);
+  });
+
+  it("finds the sloping edge of a dateline boundary and grid cell at its native longitude", async () => {
+    const shape = "POLYGON((179 0,-128 0,-127.4 2,179 2,179 0))";
+    await insert(boundary(1, "4", shape, { default_language: "en" }));
+    await createGrid(["us", 1, shape]);
+
+    const found = await locateAt([1, -127.7000001], [1, -127.7], [1, -127.6999999]);
+    const inside = { chain: [{ id: "R1", defaultLanguage: "en" }], countryCode: "us" };
+    expect(found.map(({ location }) => location)).toEqual([inside, inside, { chain: [] }]);
+  });
+
+  it("finds a western polygon whose first vertex is written at +180", async () => {
+    const shape = "POLYGON((180 0,-128 0,-127.4 2,180 2,180 0))";
+    await insert(boundary(1, "4", shape));
+    const found = await locateAt([1, 180], [1, -180], [1, -179], [1, -127.7], [1, 179]);
+    expect(found.map(({ location }) => location.chain.length)).toEqual([1, 1, 1, 1, 0]);
+  });
+
+  it.each([
+    [90, 150, -150, -90],
+    [80, 140, -160, -80],
+    [-20, 100, -160, -100],
+  ])("follows the edges of a wide dateline boundary starting at %i degrees", async (...lons) => {
+    const shell = [
+      ...lons.map(x => `${x} 10`),
+      ...[...lons].reverse().map(x => `${x} 14`),
+      `${lons[0]} 10`,
+    ];
+    const wkt = `POLYGON((${shell.join(",")}),(-179 11,179 11,179 13,-179 13,-179 11))`;
+    await insert(boundary(1, "2", wkt));
+    const found = await locateAt(
+      [10.5, 179],
+      [10.5, -179],
+      [12, -179.5],
+      [12, 179.5],
+      [12, -60],
+      [12, 0],
+    );
+    expect(found.map(({ location }) => location.chain.length)).toEqual([
+      1,
+      1,
+      0,
+      0,
+      0,
+      lons[0] < 0 ? 1 : 0,
+    ]);
   });
 
   it("finds a boundary much larger than one piece of its index once", async () => {
@@ -198,6 +325,36 @@ describe("the boundary chain", () => {
     ]);
     expect(await locateAt()).toEqual([]);
   });
+
+  it.each([
+    ["regional", SMALL, SMALL, 3, 3],
+    ["dateline", ACROSS_DATELINE, box(179, -12, -179, -10), 3, 4],
+  ] as const)(
+    "only probes relevant longitudes in each %s index",
+    async (_, boundaryWkt, gridWkt, boundaryScans, gridScans) => {
+      await insert(boundary(1, "4", boundaryWkt));
+      await createGrid(["fj", 1, gridWkt]);
+      const locator = createBoundaryLocator(client);
+      await locator.prepare();
+      await client.query("BEGIN");
+      try {
+        await client.query("SET LOCAL enable_seqscan = off");
+        await locator.locate([
+          { lat: 11, lon: -179.5 },
+          { lat: -11, lon: -179.5 },
+          { lat: -10, lon: 180 },
+        ]);
+        const { rows } =
+          await client.query(`SELECT idx_scan::int AS scans FROM pg_stat_xact_user_tables
+        WHERE relid IN ('pg_temp.osm_transliterator_boundaries'::regclass,
+                        'pg_temp.osm_transliterator_country_grid'::regclass)
+        ORDER BY relname`);
+        expect(rows).toEqual([{ scans: boundaryScans }, { scans: gridScans }]);
+      } finally {
+        await client.query("ROLLBACK");
+      }
+    },
+  );
 
   it("sees what features held when it was built, not later changes", async () => {
     await insert(boundary(1, "8", SMALL));
@@ -256,6 +413,23 @@ describe("the country", () => {
   });
 
   describe("from country_osm_grid", () => {
+    it("matches an unsplit dateline cell only near the dateline", async () => {
+      await createGrid(["fj", 10, ACROSS_DATELINE], ["gh", 20, box(-1, 10, 1, 12)]);
+      const found = await locateAt([11, 179.5], [11, -179.5], [11, 0], [11, 90]);
+      expect(found.map(({ location }) => location.countryCode)).toEqual([
+        "fj",
+        "fj",
+        "gh",
+        undefined,
+      ]);
+    });
+
+    it("uses the same grid cells at both representations of the dateline", async () => {
+      await createGrid(["fj", 10, box(179, 10, 180, 12)], ["nz", 20, box(-180, 10, -179, 12)]);
+      const found = await locateAt([11, -180], [11, 180], [11, -179.5], [11, 179.5]);
+      expect(found.map(({ location }) => location.countryCode)).toEqual(["fj", "fj", "nz", "fj"]);
+    });
+
     it("takes the code of the smallest country whose cell covers the point", async () => {
       await createGrid(["cn", 900, BIG], ["hk", 1, SMALL], [" FR", 5, box(20, 20, 21, 21)]);
       const found = await locateAt([0, 0], [5, 5], [20.5, 20.5], [50, 50]);

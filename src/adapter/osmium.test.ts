@@ -19,6 +19,7 @@ describe("parseFileInfo", () => {
       },
     });
     expect(parseFileInfo(json)).toEqual({
+      format: "PBF",
       withHistory: false,
       box: [-79.840396, 44.958969, -57.089082, 62.626196],
       options: {
