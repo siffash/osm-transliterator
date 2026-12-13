@@ -1,6 +1,6 @@
 {
   "name": "osm-transliterator",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "JS/TS plugin that fills in missing name translations for geographic features from OpenStreetMap (OSM) data",
   "keywords": [
     "OpenStreetMap",
