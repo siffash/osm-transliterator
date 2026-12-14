@@ -1,0 +1,16 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "osm-transliterator"
+type: software
+authors:
+  - family-names: "Sivashtenko"
+    given-names: "Anton"
+    orcid: "https://orcid.org/0009-0006-9176-2829"
+repository-code: "https://github.com/siffash/osm-transliterator"
+license: Apache-2.0
+keywords:
+  - OpenStreetMap
+  - transliteration
+  - toponyms
+  - multilingual names
+  - TypeScript

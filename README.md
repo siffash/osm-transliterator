@@ -154,3 +154,12 @@ The `docs/` folder is not in the npm package; these links go to the GitHub repos
 - [Operations reference](https://github.com/siffash/osm-transliterator/blob/main/docs/spec/09-operations.md): install options, flag rules, summary and progress lines, the checks the tool makes and its locks, export details, notes for AI agents.
 - [Library API](https://github.com/siffash/osm-transliterator/blob/main/docs/spec/10-library-api.md).
 - [Specification](https://github.com/siffash/osm-transliterator/blob/main/docs/spec/README.md): the exact rules.
+
+## Contributing and support
+
+- Report a bug in [Issues](https://github.com/siffash/osm-transliterator/issues), ask questions in [Discussions](https://github.com/siffash/osm-transliterator/discussions).
+- See [CONTRIBUTING.md](https://github.com/siffash/osm-transliterator/blob/main/.github/CONTRIBUTING.md) for how to contribute and [CODE_OF_CONDUCT.md](https://github.com/siffash/osm-transliterator/blob/main/.github/CODE_OF_CONDUCT.md) for the code of conduct.
+
+## Citation
+
+If you use this tool in research, please cite it using [CITATION.cff](https://github.com/siffash/osm-transliterator/blob/main/CITATION.cff) (GitHub's "Cite this repository" button).
